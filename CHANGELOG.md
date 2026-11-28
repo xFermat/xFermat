@@ -1,0 +1,114 @@
+# Changelog
+
+Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU kernels, LLM quantization surgery engine, and CLI.
+
+---
+
+## `v0.7.0` — 2026-11-26
+
+**Camera-Ready Rigorous Benchmark Suite, Signed 150-Bit Garner CRT, 16K GQA-Packed KIVI KV-Cache, 3B Swap-Cliff Recovery & 3-Stage MOHAWK Hybrid Distillation**
+
+- **Rigorous Empirical Verification Suite & Full-Rank Streamed Calibration ([`scripts/bench_v07_rigorous.py`](scripts/bench_v07_rigorous.py), [`benchmarks/v07_rigorous_results.json`](benchmarks/v07_rigorous_results.json))**:
+  - Expanded calibration corpus to $16,384 > D_{\text{max}}$ streamed tokens (`--calib-tokens 16384`, `n_gt_d_verified=True`, `damp=0.05`), ensuring full-rank Cholesky Hessian across all 4 models ($D_{\text{max}} \le 11,008$ on `Qwen2.5-3B`).
+  - Replaced 3,064-token evaluation slices with full $301,680$-token WikiText-2 test splits on 0.5B and $65,504$-token splits on 1.1B, 1.5B, and 3B models across 2048-token contexts (`wikitext2_ctx: 2048`).
+  - Standardized all timings and throughput onto 5-run median $\pm$ IQR statistics (5 trials post-warmup) and instituted transparent dual bit-width accounting (`linear_bpw` and `model_bpw`).
+  - Integrated 4 standardized downstream multiple-choice reasoning benchmarks ($n=100 \pm \text{stderr}$): ARC-Easy, ARC-Challenge, PIQA, and HellaSwag.
+  - Expanded automated unit and integration tests from 36/36 to **59/59 passing tests** across 6 dedicated suites (`test_academic_fixes_v07.py`, `test_api_v07.py`, `test_kivi_v07.py`, `test_quant_v07.py`, `test_surgery_v07.py`, and `test_fermat.py`).
+
+- **Pillar 1: Exact Signed 150-Bit Garner CRT & GPU Sliced GEMM ([`src/fermat/rns_ozaki.py`](src/fermat/rns_ozaki.py))**:
+  - Upgraded modular FP64 GEMM from unguarded 120-bit limbs to signed 150-bit Garner CRT ($3 \times 50$-bit integer limbs with Knuth two-sum combination), eliminating floating-point cancellation loss across large dynamic ranges.
+  - Implemented all-GPU `ozaki_crt_sliced`: signed 150-bit Garner delivers `0.0` / $<1\times 10^{-15}$ relative error across exponent shifts $p \in \{25, 28, 30, 40, 45\}$, while GPU dynamic-range slicing (`ozaki_crt_sliced`) achieves exact `0.0` relative error vs 50-digit reference on ill-conditioned $\kappa=10^{12}$ without CPU round-trips.
+
+- **Pillar 4: GQA-Packed KIVI KV Cache Holding 5/5 Passkey through 16K Context ([`src/fermat/kv_quant.py`](src/fermat/kv_quant.py))**:
+  - Added native Grouped-Query Attention (GQA) packing for mixed-precision KIVI KV caches (`k_outlier_ratio=0.625`: 62.5% of key channels per $G=64$ block promoted to 4-bit, remaining keys and all values in 2-bit with a 64-token FP16 recent tail, $3.16\text{ bpw}$), tested through $16K$ context ($16,384$ tokens).
+  - Achieved $5/5$ ($100\%$) Passkey retrieval across $4K$, $8K$, and $16K$ contexts, cutting $16K$ KV memory **$5.06\times$** ($88.59\text{ MB}$ vs $448.0\text{ MB}$ FP16) with perplexity holding flat ($11.14$ vs $10.58$ at 4K; $10.51$ vs $9.93$ at 8K).
+  - Isolated 4-bit fused Metal GQA kernel microbenchmarks outperform Apple Silicon SDPA by up to **$2.34\times$** at $G=7, D=64, L=4096$ ($0.0843\text{ ms}$ vs $0.1973\text{ ms}$, where 16K 4-bit Passkey drops to $1/5$), whereas the $5/5$-Passkey $G=6, D=128$ mixed path trades kernel latency ($0.41\text{--}0.67\times$ SDPA) for $5.06\times$ memory savings while sustaining live `1.5B` generation parity ($42.9$ vs $51.9\text{ tok/s}$ at 4K; $43.3$ vs $43.6\text{ tok/s}$ at 8K).
+
+- **Hardware Working Set Realities & Genuine 3B Swap-Cliff Recovery ([`benchmarks/v07_rigorous_results.json`](benchmarks/v07_rigorous_results.json))**:
+  - Unlocked `Qwen/Qwen2.5-3B-Instruct` on `Apple Silicon Unified GPU (applegpu_g14g, 8 GB)`: while BF16 static weights ($5,886\text{ MB} \approx 5.75\text{ GiB}$) exceed the $5.33\text{ GiB}$ OS working set limit triggering severe memory swap exhaustion / OOM, xFermat compresses 3B into $1,804\text{ MB}$ 4-bit ($9.43$ WT2 PPL, $27.83 \pm 3.14\text{ tok/s}$), $1,474\text{ MB}$ 3-bit ($10.42$ WT2 PPL, $29.10 \pm 2.16\text{ tok/s}$), and $1,193\text{ MB}$ mixed 2/3-bit ($16.01$ WT2 PPL, $56.94 \pm 0.34\text{ tok/s}$), enabling smooth local execution without swap thrashing.
+  - Formally resolved the memory working set model: `1.5B` BF16 ($2,944.4\text{ MB} \approx 2.88\text{ GiB}$) runs within safe limits at $25.84 \pm 0.11\text{ tok/s}$ ($79.78\text{ GB/s}$ sustained streaming bandwidth), whereas `3B` represents the genuine hardware swap cliff.
+
+- **Untied Vocabulary Head Acceleration Lifting TinyLlama-1.1B Internal Decode +59.5% & Sub-3-Bit VPTQ Stability ([`src/fermat/surgery.py`](src/fermat/surgery.py), [`src/fermat/cli.py`](src/fermat/cli.py))**:
+  - Added `--head-bits 8` (`xfermat_3bit_head8`), quantizing untied vocabulary projections to 8-bit. Lifts `TinyLlama-1.1B` 3-bit decode throughput internally by **$+59.5\%$** over unquantized-head `xfermat_3bit` ($61.41 \pm 4.47\text{ tok/s}$ at $38.38\text{ GB/s}$ $\rightarrow$ **$97.97 \pm 6.69\text{ tok/s}$** at $55.22\text{ GB/s}$) with identical perplexity ($9.618$ vs $9.619$ WT2 PPL), though `mlx_lm.awq` remains fastest overall at $120.7\text{ tok/s}$ ($10.50$ WT2 PPL).
+  - Hardened `finetune_vq_blocks` and `pv_tune_vq_blocks` with `math.isfinite` loss/gradient guards and NaN-safe rollback (`(not math.isfinite(final_mse)) or final_mse > init_mse * 1.001`), achieving **$16.63$ WikiText-2 PPL** on `Qwen2.5-1.5B` `xfermat_vptq_2bit` ($589.0\text{ MB}$, $5.00\times$ compression, $2.26/3.20\text{ bpw}$, $34.35 \pm 3.86\text{ tok/s}$, $51.0\%$ avg 4-task MC accuracy) — beating `mlx_native_3bit` on WT2 PPL ($16.63$ vs $17.75$ at $783.4\text{ MB}$), while native 3-bit retains lower held-out KL ($0.985$ vs $1.779$), higher MC avg ($58.0\%$ vs $51.0\%$), and faster decode ($49.2$ vs $34.4\text{ tok/s}$).
+
+- **Pillar 3: Structured Microkernels & Zero-Pad Kronecker-Paley Ternary ([`src/fermat/structured.py`](src/fermat/structured.py), [`src/fermat/ternary.py`](src/fermat/ternary.py))**:
+  - Implemented zero-pad 4864 Kronecker-Paley ternary linear layers (`pad_dim: 4865` with 1 alignment dimension, $0.0\%$ Hadamard pad waste vs 8192, $1.60\text{ bpw}$ 1-slice, $3.21\text{ bpw}$ 2-slice), eliminating the $40.6\%$ memory waste of 8192 power-of-2 zero-padding.
+  - Built zero-barrier register-shuffle Metal FWHT delivering **$4.60\times$** speedup over dense baseline ($0.192\text{ ms}$ vs $0.884\text{ ms}$) and **$1.69\times$–$1.72\times$** over 8-barrier SRAM ($0.0936\text{ ms}$ vs $0.1611\text{ ms}$).
+  - Built fused SwiGLU + RHT kernel (`fused_swiglu_rht`) delivering **$2.14\times$** speedup ($0.181\text{ ms}$ vs $0.388\text{ ms}$) and reducing peak intermediate allocations from $156.95\text{ MB}$ to $86.95\text{ MB}$.
+  - Built vectorized VQ4 Metal GEMV delivering **$3.81\times$** speedup at $M=1$ ($0.104\text{ ms}$ vs $0.398\text{ ms}$ FP16, $45.36\text{ GB/s}$) and **$2.61\times$** at $M=4$.
+
+- **Pillar 5: Leakage-Free 3-Stage MOHAWK Distillation & Pretrained LLM Conversion ([`src/fermat/distill.py`](src/fermat/distill.py))**:
+  - Fixed evaluation cosine leakage with a genuine 3-stage MOHAWK pipeline (Stage 0 matrix orientation warm-start, Stage 1 hidden-state alignment, Stage 2 end-to-end logit distillation).
+  - Synthetic equal-compute benchmark: MOHAWK 3-stage achieves **$3.71$** val PPL ($0.320$ KL) vs **$5.54$** val PPL ($2.757$ KL) for scratch training on dense 3:1 hybrid; and $4.88$ vs $5.98$ PPL on Monarch 3:1 hybrid.
+  - Real pretrained LLM conversion (`Qwen/Qwen2.5-0.5B-Instruct` 3:1 hybrid): replaces 6 of 24 attention layers with Mamba-2 SSD mixers, recovering validation perplexity on $3 \times 256$ subsets from $129.96$ student initialization down to **$14.46$** final PPL (near teacher $12.50$, $0.575$ KL), saving **$-24.56\%$** KV cache memory at 8K context ($72.42\text{ MB}$ vs $96.0\text{ MB}$).
+
+- **`v0.6.0` vs. `v0.7.0` KPI, Kernel & Methodological Progression**:
+
+| Dimension / Metric | `v0.6.0` Baseline | `v0.7.0` Verified Advance | Architectural & Methodological Impact |
+| :--- | :--- | :--- | :--- |
+| **Protocol & Calibration** | `2,539` cal tok ($N < D_{\max}=4864$); single-trial speed; `3,064`-tok WT2 slice | **16,384 cal tok** ($N > D_{\max}$, `damp=0.05`); **5-run median ± IQR**; **301k / 65.5k full WT2** | Eliminates Hessian rank deficiency, single-run thermal noise, and slice bias |
+| **`0.5B` 4-Bit & 3-Bit (vs. BF16 Ratio)** | WT2 slice: 4b `23.61` (`1.104×` BF16), 3b `34.50` (`1.613×`), `"1.47× vs AWQ"` | Full WT2: **4b `15.20` (`1.054×`)**, **3b `17.99` (`1.248×`)**, `143.0 tok/s`, **53.0% MC** | Protocol-normalized gap drops `1.613× → 1.248×`; speed over AWQ formally withdrawn (`comparable MC`) |
+| **Zero-Shot Reasoning & Bit Accounting** | Nominal bits only; no MC reasoning suite | **4 MC benchmarks ($n=100 \pm \text{stderr}$)** + dual **`linear_bpw` & `model_bpw`** | Full transparency on embeddings, untied heads, scales, and downstream reasoning |
+| **Automated Test Suite** | 36/36 tests (`test_fermat.py`) | **59/59 tests** across 6 dedicated test suites | Comprehensive academic regression coverage of numerical edge cases and kernels |
+| **Modular Exact GEMM** | Unguarded 120-bit CRT (fails at $p \ge 28$, $2.5\text{e-}9$ err) | **Signed 150-bit Garner CRT** ($0.0$ / $<1\text{e-}15$, $p=25..45$) + **GPU sliced** ($0.0$ @ $\kappa=10^{12}$) | Multi-exponent IEEE-754 dynamic range with zero floating-point cancellation |
+| **KV-Cache Compression** | 8K single-head prototype ($D=128$, 3.16 MB) | **GQA-packed mixed KIVI (`3.16 bpw`)**: `5/5` Passkey @ 16K (`88.6 MB`) | `5.06×` KV cut; isolated `4b G=7,D=64` up to `2.34×` vs SDPA; live 1.5B parity (`43.3 tok/s` @ 8K) |
+| **Hardware Working Set** | 1.5B BF16 mislabeled as "swap-limited at 21.3 tok/s" | **Genuine `Qwen2.5-3B` swap cliff** (`5,886 MB > 5.33 GiB` unlocked to `1,474 MB` 3b / `1,193 MB` mixed) | Resolves physical memory model; unlocks 3B parameter models on 8 GB systems |
+| **Untied Head & 2b VPTQ** | Tied/FP16 head (`61.4 tok/s` internal); 1.5B VPTQ untested on full WT2 | **`--head-bits 8` (`98.0 tok/s`, `+59.5%` internal)**; **1.5B `vptq_2bit` `16.63` WT2 PPL (`589 MB`)** | Unlocks faster internal untied-head decode (`AWQ 120.7`) and finite NaN-safe 2-bit VPTQ |
+| **Structured Microkernels** | 8192 pow2 pad waste on 4864 ($40.6\%$ waste); 8-barrier FWHT | **Zero-pad 4864 ternary (`0.0%` pad)**, **shuffle FWHT `4.60×`**, **fused SwiGLU `2.14×`**, **VQ4 `3.81×`** | Eliminates padding memory waste and register round-trips via fused kernels |
+| **SSM Distillation** | Train-target cosine leakage during evaluation | **3-stage MOHAWK**: syn $3.71$ vs $5.54$ PPL; real 0.5B $129.96 \rightarrow 14.46$ PPL | Clean progressive knowledge distillation saving -24.56% 8K KV cache on real LLM |
+
+- **Explicit Withdrawal of Earlier Unverified Claims**:
+  - *Withdrawal of `"1.47x faster than AWQ"`*: In `v0.6.0`, an uncalibrated single-run benchmark reported AWQ 3-bit at $98.3\text{ tok/s}$ vs xFermat at $144.1\text{ tok/s}$. Under standardized 5-run median testing in `v0.7.0`, `mlx_lm.awq` 3-bit decodes at $147.73 \pm 5.42\text{ tok/s}$ ($44.52\text{ GB/s}$) while `xfermat_3bit` decodes at $143.02 \pm 5.69\text{ tok/s}$ ($43.13\text{ GB/s}$). Both kernels are tightly memory-bandwidth bound at ~43–45 GB/s. The speedup claim is formally withdrawn. xFermat 3-bit instead provides a verified quality advantage: **$17.99$ vs $23.27$ WikiText-2 PPL** ($-22.7\%$) and **$0.606$ vs $0.848$ KL divergence** ($-28.5\%$), alongside comparable 4-task MC reasoning accuracy (`53.0%` vs `49.8%` avg).
+  - *Withdrawal of `"1.5B BF16 swap-limited"`*: In `v0.6.0`, the 1.5B BF16 baseline ($2,944.4\text{ MB}$) was characterized as "swap-limited at 21.3 tok/s" on 8 GB systems. In reality, $2,944.4\text{ MB}$ ($\approx 2.88\text{ GiB}$) is well within the $5.33\text{ GiB}$ recommended working set limit. The steady-state throughput of $25.84 \pm 0.11\text{ tok/s}$ represents continuous memory streaming ($2.944\text{ GB} \times 25.84\text{ tok/s} \approx 76.08\text{ GB/s}$ payload, $79.78\text{ GB/s}$ effective bandwidth within the observed $\sim 63\text{--}84\text{ GB/s}$ sustained streaming range). The claim of swap throttling on 1.5B is formally withdrawn. The genuine memory cliff occurs on `Qwen2.5-3B-Instruct` ($5,886\text{ MB} \approx 5.75\text{ GiB} > 5.33\text{ GiB}$ working set limit), which triggers severe swap activity and OOM under BF16, but runs smoothly under xFermat 3-bit/4-bit/mixed quantization.
+
+---
+
+## `v0.6.0` — 2026-11-25
+
+**De-Conflicted MAP 4D VQ (`4.85×` Faster Surgery), Differentiable Block Reconstruction (`159.1` PPL @ `145.2 tok/s`) & Live Pretrained KIVI KV Cache (`--kv-bits 4|2`)**
+
+- **Contention-Free GPU M-Step & MAP + Gauss-Newton Polish ([`src/fermat/codebook.py`](src/fermat/codebook.py), [`src/fermat/structured.py`](src/fermat/structured.py))**: Replaced `.at[pair_k].add(...)` atomic scatter contention with row-tiled SRAM Metal kernels (`fermat_vq4_mstep_reduce`, `fermat_vq4_fit_scales`, `fermat_vq4_mahalanobis_assign`), Bayesian MAP Tikhonov regularization toward Gaussian priors, and 2-step damped full-Hessian Gauss-Newton post-GPTQ polish (`_full_h_gn_polish`). Cuts `Qwen2.5-0.5B` `vptq_2bit` compression time **`4.85×`** (`572.38 s → 117.95 s`), improves out-of-domain `WikiText-2` PPL (`120.69 → 106.47`, beating `v0.4.0` `110.31`), and lifts prompt logit cosine from `34.1%` to **`52.0%`**. Standalone vectorized VQ4 Metal GEMV runs **`1.15×`** faster at `M=1, 4096²` (`0.286 ms`) and **`1.41×`** faster at `M=4, 4096²` (`0.646 ms`).
+- **Differentiable Block-Wise VQ Reconstruction ([`src/fermat/surgery.py`](src/fermat/surgery.py), [`src/fermat/cli.py`](src/fermat/cli.py))**: Added `finetune_vq_blocks` (`block_ft_steps`, CLI `--block-ft-steps`) using `mx.value_and_grad` + `AdamW` over frozen discrete `uint8` indices to jointly tune antipodal centroids, scales, and `RMSNorm`s per Transformer block against BF16 outputs. With `block_ft_steps=40` (`135.08 s`), `vptq_2bit_ft` cuts `Qwen2.5-0.5B` in-domain PPL to **`159.12`** (**`15.3×`** below scalar 2-bit `R1+R4+GPTQ` `2,434.93`; KL `1.281`; `WikiText-2` `108.45`; **`66.38%`** logit cosine) at **`145.16 tok/s`** (`234.61 MB` total; coherent production 2-bit LLMs still require QAT).
+- **Live Pretrained `mlx_lm` KIVI Cache & Stage-1 Metal Kernel Tuning ([`src/fermat/kv_quant.py`](src/fermat/kv_quant.py), [`src/fermat/cli.py`](src/fermat/cli.py))**: Aliased Stage-1 SRAM buffers and cached dispatch metadata in `QuantizedKVCache`, speeding `8K D=128` 2-bit KIVI decode from `0.8340 ms` to **`0.7102 ms`** (`5.06×` KV cut, `0.912–0.927` cosine vs. SDPA). Added `FermatKIVICache` + `make_kivi_prompt_cache` and wired `--kv-bits 4|2` into `xfermat run` & `xfermat compress`: live `Qwen2.5-0.5B` (`424` tokens) cuts KV memory **`2.86×`** at 4-bit (`65.45 tok/s`) and **`3.66×`** at 2-bit (`62.49 tok/s` vs. `66.95` BF16 KV).
+- **Unthrottled Frontier Decode Benchmarks ([`scripts/bench_v04_frontier.py`](scripts/bench_v04_frontier.py))**: Restored MLX cache limit prior to `_run_generation`, lifting clipped `R1+R4+Clip-GPTQ` 3-bit decode to **`144.13 tok/s`** (`57.39 s`) and 4-bit to **`150.43 tok/s`** (`71.56 s`).
+
+---
+
+## `v0.5.0` — 2026-11-24
+
+**Block-Grouped 2-Bit KIVI (`0.912–0.927` Cosine), Adaptive M-Step + Vectorized VQ4 Metal GEMV & User-POV Pipeline**
+
+- **Block-Grouped 2-Bit KIVI KV Cache ([`src/fermat/kv_quant.py`](src/fermat/kv_quant.py))**: Upgraded asymmetric per-channel Key quantization to block-grouped `k_group_size=64` along time chunks inside the fused Metal FlashDecode-KIVI kernel (`QuantizedKVCache(bits=2)`), lifting RoPE-outlier decode cosine similarity vs. FP16 SDPA from `0.574–0.692` to **`0.912–0.927`** (`0.92748` at `4K D=64`, `0.91234` at `4K D=128`, `0.92322` at `8K D=128` vs. `0.485–0.557` naive per-token 2-bit) at **`5.06×` KV compression** (`3.164 MB` vs. `16.0 MB` at `8K`, `0.834 ms`; `0.475 ms` at `4K D=128`).
+- **Adaptive Antipodal M-Step & Vectorized `uint32`/`float4` VQ4 Metal GEMV ([`src/fermat/codebook.py`](src/fermat/codebook.py))**: Added per-layer Hessian-weighted least-squares centroid updates (`m_steps=2`) preserving exact antipodal zero-mean symmetry (`cb[0] == 0`, `cb[128:] == -cb[:128]`), paired with a vectorized `uint32` packed-index + `float4` activation SRAM Metal GEMV kernel (`fermat_vq4_gemv`). Cuts `Qwen2.5-0.5B` `vptq_2bit` in-domain PPL from `206.57` to **`184.22`** (**`13.2×`** lower than scalar 2-bit `R1+R4+GPTQ` `2,434.93`; KL **`1.5036`**, `-63%`; `120.69` `WikiText-2` PPL) while raising decode speed to **`90.91 tok/s`** (`234.61 MB` total, `96.58 MB` linear; coherent production 2-bit LLMs still require QAT).
+- **Website Architecture & User-POV Latency Screen (Interactive Pipeline Spec)**: Redesigned the architecture diagram into a sequential 3-stage `You → xFermat Engine → Compressed Qwen` translation pipeline, added an interactive side-by-side User-POV prompt streaming latency screen, and adopted the frameless 25-dot `5×5` Fermat eigen-wave matrix mark.
+
+---
+
+## `v0.4.0` — 2026-11-24
+
+**4D Vector Quantization, Scale-Clipped GPTQ, KIVI KV Cache, Split-KV FlashDecode & Teacher Distillation**
+
+- **4D Vector Quantization (`--method vptq_2bit`, [`src/fermat/codebook.py`](src/fermat/codebook.py))**: Added 256×4 antipodal Gaussian Lloyd-Max vector centroids (`build_gaussian_4d_codebook`), compiled Block-4 Cholesky GPU GPTQ (`quantize_vq4_gptq`), and a threadgroup-SRAM Metal GEMV kernel (`FermatVectorQuantLinear`), integrated into [`surgery.py`](src/fermat/surgery.py), [`persistence.py`](src/fermat/persistence.py), and [`cli.py`](src/fermat/cli.py). Compresses `Qwen/Qwen2.5-0.5B-Instruct` to `234.61 MB` (`96.58 MB` linear layers), cutting in-domain perplexity **`11.8×`** vs. scalar 2-bit GPTQ (`206.57` vs. `2,434.93`; `110.31` `WikiText-2` PPL; `1.56586` KL vs. `4.02688`; `71.75 tok/s`; QAT still needed at 2-bit).
+- **Hessian-Weighted Per-Row Scale Clipping ([`src/fermat/structured.py`](src/fermat/structured.py))**: Added weighted group scale search inside `_gpu_gptq_quantize_weights`: 4-bit `R1+Clip-GPTQ` beats `mlx_lm.awq` on `Qwen2.5-0.5B` (`50.49` vs. `54.26` in-domain PPL; `23.61` vs. `23.86` `WikiText-2` PPL; `0.09978` KL, `-25%` vs. AWQ), and 3-bit `R1+R4+Clip-GPTQ` cuts in-domain KL `-47%` vs. AWQ (`0.42316` vs. `0.79175`; `34.50` `WikiText-2` PPL).
+- **Split-KV `L_q=1` Metal FlashDecode & KIVI `QuantizedKVCache` ([`src/fermat/io_algebra.py`](src/fermat/io_algebra.py), [`src/fermat/kv_quant.py`](src/fermat/kv_quant.py), [`src/fermat/model.py`](src/fermat/model.py))**: Split-KV single-token Metal GQA FlashDecode hits `0.4840 ms` at `8K` (`16×4`, `D=128`), matching Apple Silicon SDPA (`0.4843 ms`, `cos = 1.0`). Added asymmetric per-channel Key + per-token Value `QuantizedKVCache` with fused Metal decode (64-token streaming tail, zero FP16 DRAM dequantization), shrinking `8K` KV memory `6.40×` at 2-bit (`2.50 MB`, `0.526 ms`) and `3.56×` at 4-bit (`4.50 MB`, `0.980–0.985` cosine).
+- **Progressive Attention-to-SSD Teacher Distillation ([`src/fermat/distill.py`](src/fermat/distill.py))**: Added MambaInLlama matrix warm-start (`init_hybrid_from_attention_teacher`) and two-stage MOHAWK alignment + logit KL/CE training (`distill_attention_to_ssd`), raising SSD mixer cosine `0.0193 → 0.9269` and reaching `52.929` val PPL vs. `179.092` equal-step scratch hybrid (`3.38×` lower PPL on `D=128, 4L, RoPE, d_conv=4`).
+
+---
+
+## `v0.3.1` — 2026-11-24
+
+**Offline R1 Folding, Sharded Safetensors Persistence & Hardware Autotuning**
+
+- **Offline Hadamard R1 Folding & Safety Guard**: Folded orthogonal random block-Hadamard `R1` rotations directly into embeddings, `RMSNorm`s, and projections (zero online Hadamard overhead at 4-bit), with `fold_r1="auto"` disabling R1 automatically when `calibration_inputs is None`.
+- **Sharded Safetensors Persistence ([`src/fermat/persistence.py`](src/fermat/persistence.py))**: Added `save_compressed_model` and `load_compressed_model` with 4 GB sharding and `xfermat_quant_config.json`, achieving `~0.70–0.87 s` cold reloads on `Qwen2.5-1.5B` and `0.5B`.
+- **Shape Autotuning & SDPA Routing**: Added `FermatEngine(mode="auto")` median benchmarking (10% hysteresis margin) and `flash_tiled_attention(..., backend="auto")` native SDPA routing alongside fair `PreallocatedKVCache` `O(1)` 8K hybrid decode (`3.99×` smaller cache, `1.21×` faster decode).
+
+---
+
+## `v0.3.0` — 2026-11-24
+
+**Initial Five-Pillar Apple Silicon Metal Engine & `xfermat` CLI**
+
+- **Core Pure-Math GPU Stack**: Released exact 120-bit CRT-Ozaki II FP64 GEMM (`rns_ozaki.py`, `7.56e-16` rel. err.), AlphaEvolve `<4,4,4>` rank-48 / AlphaTensor / Winograd-Strassen bilinear matmul (`bilinear.py`), `MonarchLinear` + Metal SRAM FWHT + 1.58-bit/2-slice T-MAC ternary LUT kernels (`structured.py`, `ternary.py`), `simdgroup_float8x8`/`half8x8` FlashAttention & Winograd `Conv2d` (`io_algebra.py`), and 3:1 Mamba-2 SSD forward/reverse-scan Metal kernels (`ssd_mamba.py`, `model.py`).
+- **Packaged Wheel & CLI**: Shipped `fermat-0.3.0-py3-none-any.whl` with the `xfermat` / `fermat` CLI, three bundled `.npz` bilinear tensor archives, and Qwen2.5 3-bit/4-bit quantization surgery (`surgery.py`).
