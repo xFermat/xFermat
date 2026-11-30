@@ -1,0 +1,210 @@
+"""Verification suite for the xFermat v1.1.0 Open Runtime package (excludes private compiler IP)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+from fermat import (
+    CRTModularGEMM,
+    FermatConfig,
+    FermatEngine,
+    FermatKIVICache,
+    FermatModel,
+    FermatRegisterQuantLinear,
+    HadamardQuantLinear,
+    MonarchLinear,
+    QuantizedKVCache,
+    SSDLayer,
+    WinogradConv2d,
+    __version__,
+    alphaevolve_4x4_complex_matmul,
+    chunked_prefill_with_cache,
+    flash_tiled_attention,
+    fused_swiglu_rht,
+    kronecker_hadamard_factor,
+    load_alphaevolve_tensors,
+    load_alphatensor_factorizations,
+    load_compressed_model,
+    register_quantized_matmul,
+    save_compressed_model,
+)
+from fermat.cli import main as cli_main
+
+
+def test_private_compiler_modules_excluded() -> None:
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "fermat"
+    for secret_mod in (
+        "surgery.py",
+        "codebook.py",
+        "distill.py",
+        "speculative.py",
+        "studio_server.py",
+        "specialist_router.py",
+        "workspace_index.py",
+    ):
+        assert not (pkg_dir / secret_mod).exists(), f"Private module leaked: {secret_mod}"
+
+
+def test_bundled_tensors_and_bilinear_kernels() -> None:
+    ae = load_alphaevolve_tensors()
+    assert set(ae.keys()) == {"ae_245_r32", "ae_333_r23", "ae_444_r48", "ae_445_r61", "ae_555_r93"}
+    at = load_alphatensor_factorizations()
+    assert len(at) >= 90
+
+    a_re = mx.random.normal((64, 64)).astype(mx.float32)
+    a_im = mx.random.normal((64, 64)).astype(mx.float32)
+    b_re = mx.random.normal((64, 64)).astype(mx.float32)
+    b_im = mx.random.normal((64, 64)).astype(mx.float32)
+    c_re, c_im = alphaevolve_4x4_complex_matmul(a_re, a_im, b_re, b_im)
+    ref_re = a_re @ b_re - a_im @ b_im
+    ref_im = a_re @ b_im + a_im @ b_re
+    mx.eval(c_re, c_im, ref_re, ref_im)
+    assert float(mx.max(mx.abs(c_re - ref_re)).item()) < 1e-3
+    assert float(mx.max(mx.abs(c_im - ref_im)).item()) < 1e-3
+
+
+def test_crt_ozaki_fp64_and_autotuner() -> None:
+    rng = np.random.default_rng(7)
+    a64 = rng.standard_normal((64, 64), dtype=np.float64)
+    b64 = rng.standard_normal((64, 64), dtype=np.float64)
+    ref = a64 @ b64
+    crt = CRTModularGEMM(backend="gpu_120bit")
+    out = crt.matmul(a64, b64, scheme="ozaki2")
+    assert float(np.linalg.norm(out - ref) / np.linalg.norm(ref)) < 1e-14
+
+    engine = FermatEngine()
+    a16 = mx.random.normal((128, 128)).astype(mx.float16)
+    b16 = mx.random.normal((128, 128)).astype(mx.float16)
+    y = engine.matmul(a16, b16, mode="auto")
+    mx.eval(y)
+    assert y.shape == (128, 128)
+
+
+def test_kivi_kv_cache_and_flash_attention() -> None:
+    q = mx.random.normal((1, 4, 256, 64)).astype(mx.float16)
+    k = mx.random.normal((1, 4, 256, 64)).astype(mx.float16)
+    v = mx.random.normal((1, 4, 256, 64)).astype(mx.float16)
+    out = flash_tiled_attention(q, k, v, causal=True, backend="auto")
+    mx.eval(out)
+    assert out.shape == q.shape
+
+    kv = QuantizedKVCache(bits=4, k_group_size=64, residual_len=64)
+    k_step = mx.random.normal((1, 4, 1, 64)).astype(mx.float16)
+    v_step = mx.random.normal((1, 4, 1, 64)).astype(mx.float16)
+    k_all, v_all = kv.update_and_fetch(k_step, v_step)
+    assert k_all.shape[2] == 1 and v_all.shape[2] == 1
+
+    # D=128 GQA SIMDgroup Mixed-KIVI decode + O(1) trim verification (v0.8.0+)
+    kv128 = QuantizedKVCache(bits=2, k_group_size=64, residual_len=64, k_outlier_ratio=0.625)
+    k_pre = mx.random.normal((1, 2, 128, 128)).astype(mx.float16)
+    v_pre = mx.random.normal((1, 2, 128, 128)).astype(mx.float16)
+    kv128.update(k_pre, v_pre)
+    q_dec = mx.random.normal((1, 12, 1, 128)).astype(mx.float16)
+    out_dec = kv128.decode_attention(q_dec, gqa_packed=True)
+    mx.eval(out_dec)
+    assert out_dec.shape == (1, 12, 1, 128)
+    assert kv128.trim(4) == 4 and kv128.offset == 124
+
+
+def test_hadamard_persistence_roundtrip(tmp_path: Path) -> None:
+    w = (mx.random.normal((128, 128)) * 0.05).astype(mx.float16)
+    hq = HadamardQuantLinear.from_linear(w, bits=4, group_size=64, seed=42, two_sided=False)
+    x = mx.random.normal((4, 128)).astype(mx.float16)
+    y_before = hq(x)
+    mx.eval(y_before)
+
+    cfg = FermatConfig(
+        d_model=64, d_ff=128, n_layers=2, n_heads=2, out_dim=64, vocab_size=64, mixer_type="hybrid_ssd_flash"
+    )
+    model = FermatModel(cfg)
+    save_dir = save_compressed_model(model, tmp_path / "ckpt")
+    reloaded, _ = load_compressed_model(save_dir)
+    out = reloaded(mx.array([[1, 2, 3]], dtype=mx.int32))
+    mx.eval(out)
+    assert out.shape == (1, 3, 64)
+
+
+def test_structured_ssd_conv_and_cli() -> None:
+    assert __version__ == "1.1.0"
+    assert kronecker_hadamard_factor(1536) == (12, 128)
+    gate = mx.random.normal((2, 256)).astype(mx.float16)
+    up = mx.random.normal((2, 256)).astype(mx.float16)
+    rht_out = fused_swiglu_rht(gate, up, seed=7, block_size=256)
+    mx.eval(rht_out)
+    assert rht_out.shape == (2, 256)
+
+    monarch = MonarchLinear(64, 64)
+    ssd = SSDLayer(d_model=64, n_heads=2, state_dim=8, chunk_size=16)
+    conv = WinogradConv2d(in_channels=4, out_channels=4)
+    x = mx.random.normal((1, 16, 64)).astype(mx.float16)
+    y_m = monarch(x)
+    y_s = ssd(x)
+    img = mx.random.normal((1, 8, 8, 4)).astype(mx.float16)
+    y_c = conv(img)
+    mx.eval(y_m, y_s, y_c)
+    assert y_m.shape == (1, 16, 64)
+    assert y_s.shape == (1, 16, 64)
+    assert y_c.shape == (1, 8, 8, 4)
+
+    assert cli_main(["info"]) == 0
+    assert cli_main(["bench", "--json"]) == 0
+    assert cli_main(["compress"]) == 2
+
+    # Register 2/3-bit GEMV + chunked prefill verification (v0.9.0+)
+    ql3 = nn.QuantizedLinear(192, 64, bias=False, group_size=64, bits=3)
+    ql3.set_dtype(mx.float16)
+    xr = mx.random.normal((2, 192)).astype(mx.float16)
+    mx.eval(ql3.parameters(), xr)
+    yr_ref = ql3(xr)
+    yr_reg = register_quantized_matmul(xr, ql3.weight, ql3.scales, ql3.biases, bits=3, group_size=64, mode="auto")
+    mx.eval(yr_ref, yr_reg)
+    assert float(mx.max(mx.abs(yr_ref.astype(mx.float32) - yr_reg.astype(mx.float32))).item()) < 2e-3
+
+    # Verify chunked_prefill_with_cache on hybrid FermatModel
+    hc_cfg = FermatConfig(d_model=64, d_ff=128, n_layers=4, n_heads=2, out_dim=64, vocab_size=64, mixer_type="hybrid_ssd_flash")
+    hc_m = FermatModel(hc_cfg)
+    mx.eval(hc_m.parameters())
+    hc_lg, _ = chunked_prefill_with_cache(hc_m, mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32), chunk_size=2)
+    mx.eval(hc_lg)
+    assert tuple(hc_lg.shape) == (1, 1, 64)
+
+    # Persistent hardware-keyed autotune cache roundtrip (v1.0.0+)
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_file = Path(td) / "autotune_cache.json"
+        eng_cold = FermatEngine(cache_path=cache_file)
+        _ = eng_cold.quantized_matmul(
+            xr, ql3.weight, ql3.scales, ql3.biases, bits=3, group_size=64, mode="auto", min_autotune_elems=1
+        )
+        assert cache_file.exists()
+        eng_warm = FermatEngine(cache_path=cache_file)
+        assert eng_warm.autotune_cache_stats()["quant_gemv"] >= 1
+
+    # v1.1.0: M=5 speculative-verify & bfloat16 vectorized register GEMV parity
+    x_m5 = mx.random.normal((5, 192)).astype(mx.float16)
+    y_m5 = register_quantized_matmul(
+        x_m5, ql3.weight, ql3.scales, ql3.biases, bits=3, group_size=64, mode="register_gemv_sg2"
+    )
+    ref_m5 = mx.quantized_matmul(x_m5, ql3.weight, ql3.scales, ql3.biases, transpose=True, group_size=64, bits=3)
+    mx.eval(y_m5, ref_m5)
+    assert y_m5.shape == (5, 64)
+    assert float(mx.max(mx.abs(y_m5 - ref_m5)).item()) < 5e-2
+
+    x_bf = x_m5.astype(mx.bfloat16)
+    w_bf = nn.QuantizedLinear(192, 64, bits=3, group_size=64, bias=False)
+    w_bf.set_dtype(mx.bfloat16)
+    mx.eval(w_bf.parameters(), x_bf)
+    y_bf = register_quantized_matmul(
+        x_bf, w_bf.weight, w_bf.scales, w_bf.biases, bits=3, group_size=64, mode="register_gemv_sg2"
+    )
+    ref_bf = mx.quantized_matmul(x_bf, w_bf.weight, w_bf.scales, w_bf.biases, transpose=True, group_size=64, bits=3)
+    mx.eval(y_bf, ref_bf)
+    assert y_bf.dtype == mx.bfloat16
+    assert y_bf.shape == (5, 64)
+    assert float(mx.max(mx.abs(y_bf.astype(mx.float32) - ref_bf.astype(mx.float32))).item()) < 5e-2
