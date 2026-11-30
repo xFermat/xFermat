@@ -1,0 +1,134 @@
+{
+  "device": "Device(gpu, 0)",
+  "dispatch_mode": "uncompiled_eager",
+  "kv_cache": "PreallocatedKVCache(step=256)",
+  "attn_backend": "auto (mx.fast.scaled_dot_product_attention)",
+  "config": {
+    "d_model": 256,
+    "d_ff": 512,
+    "n_layers": 4,
+    "n_heads": 4,
+    "ssd_state_dim": 16,
+    "ssd_chunk_size": 64,
+    "ssd_d_conv": 4,
+    "vocab_size": 1024,
+    "decode_steps": 64
+  },
+  "lengths": {
+    "L=512": {
+      "flash_only": {
+        "prefill_ms": 6.75,
+        "cache_kb_allocated": 4096.0,
+        "cache_kb_used": 4096.0,
+        "decode_ms_per_tok": 1.46,
+        "decode_tok_s": 686.6,
+        "cache_kb_allocated_after_decode": 6144.0,
+        "cache_kb_used_after_decode": 4608.0
+      },
+      "hybrid_3_1": {
+        "prefill_ms": 6.81,
+        "cache_kb_allocated": 1085.5,
+        "cache_kb_used": 1085.5,
+        "decode_ms_per_tok": 1.5,
+        "decode_tok_s": 665.4,
+        "cache_kb_allocated_after_decode": 1597.5,
+        "cache_kb_used_after_decode": 1213.5
+      },
+      "cache_used_reduction_x": 3.77,
+      "cache_allocated_reduction_x": 3.77,
+      "decode_speedup_x": 0.97
+    },
+    "L=1024": {
+      "flash_only": {
+        "prefill_ms": 16.47,
+        "cache_kb_allocated": 8192.0,
+        "cache_kb_used": 8192.0,
+        "decode_ms_per_tok": 1.1,
+        "decode_tok_s": 909.3,
+        "cache_kb_allocated_after_decode": 10240.0,
+        "cache_kb_used_after_decode": 8704.0
+      },
+      "hybrid_3_1": {
+        "prefill_ms": 7.97,
+        "cache_kb_allocated": 2109.5,
+        "cache_kb_used": 2109.5,
+        "decode_ms_per_tok": 1.23,
+        "decode_tok_s": 815.6,
+        "cache_kb_allocated_after_decode": 2621.5,
+        "cache_kb_used_after_decode": 2237.5
+      },
+      "cache_used_reduction_x": 3.88,
+      "cache_allocated_reduction_x": 3.88,
+      "decode_speedup_x": 0.9
+    },
+    "L=2048": {
+      "flash_only": {
+        "prefill_ms": 19.82,
+        "cache_kb_allocated": 16384.0,
+        "cache_kb_used": 16384.0,
+        "decode_ms_per_tok": 1.11,
+        "decode_tok_s": 902.8,
+        "cache_kb_allocated_after_decode": 18432.0,
+        "cache_kb_used_after_decode": 16896.0
+      },
+      "hybrid_3_1": {
+        "prefill_ms": 14.82,
+        "cache_kb_allocated": 4157.5,
+        "cache_kb_used": 4157.5,
+        "decode_ms_per_tok": 1.05,
+        "decode_tok_s": 956.3,
+        "cache_kb_allocated_after_decode": 4669.5,
+        "cache_kb_used_after_decode": 4285.5
+      },
+      "cache_used_reduction_x": 3.94,
+      "cache_allocated_reduction_x": 3.94,
+      "decode_speedup_x": 1.06
+    },
+    "L=4096": {
+      "flash_only": {
+        "prefill_ms": 44.89,
+        "cache_kb_allocated": 32768.0,
+        "cache_kb_used": 32768.0,
+        "decode_ms_per_tok": 1.38,
+        "decode_tok_s": 723.6,
+        "cache_kb_allocated_after_decode": 34816.0,
+        "cache_kb_used_after_decode": 33280.0
+      },
+      "hybrid_3_1": {
+        "prefill_ms": 31.82,
+        "cache_kb_allocated": 8253.5,
+        "cache_kb_used": 8253.5,
+        "decode_ms_per_tok": 1.2,
+        "decode_tok_s": 835.7,
+        "cache_kb_allocated_after_decode": 8765.5,
+        "cache_kb_used_after_decode": 8381.5
+      },
+      "cache_used_reduction_x": 3.97,
+      "cache_allocated_reduction_x": 3.97,
+      "decode_speedup_x": 1.15
+    },
+    "L=8192": {
+      "flash_only": {
+        "prefill_ms": 112.24,
+        "cache_kb_allocated": 65536.0,
+        "cache_kb_used": 65536.0,
+        "decode_ms_per_tok": 2.64,
+        "decode_tok_s": 378.7,
+        "cache_kb_allocated_after_decode": 67584.0,
+        "cache_kb_used_after_decode": 66048.0
+      },
+      "hybrid_3_1": {
+        "prefill_ms": 73.31,
+        "cache_kb_allocated": 16445.5,
+        "cache_kb_used": 16445.5,
+        "decode_ms_per_tok": 2.19,
+        "decode_tok_s": 457.4,
+        "cache_kb_allocated_after_decode": 16957.5,
+        "cache_kb_used_after_decode": 16573.5
+      },
+      "cache_used_reduction_x": 3.99,
+      "cache_allocated_reduction_x": 3.99,
+      "decode_speedup_x": 1.21
+    }
+  }
+}
