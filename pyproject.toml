@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xfermat"
+version = "1.3.0"
+description = "Apple Silicon Metal GPU inference runtime: fused 2-bit/4-bit KIVI KV-cache, sub-second Safetensors loading, SDPA/FlashDecode, Mamba-2 SSD hybrids, and CRT-Ozaki II FP64"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Aris Nikolaou (aopas software development)", email = "ask@xfermat.com" }]
+keywords = ["mlx", "apple-silicon", "metal", "llm", "inference", "quantization", "kv-cache", "kivi", "mamba2", "safetensors"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: GPU",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: Other/Proprietary License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mlx>=0.20.0",
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+]
+
+[project.urls]
+Homepage = "https://xfermat.com"
+Documentation = "https://xfermat.com/docs"
+Whitepaper = "https://xfermat.com/whitepaper"
+Repository = "https://github.com/xFermat/xFermat"
+Issues = "https://github.com/xFermat/xFermat/issues"
+
+[project.optional-dependencies]
+llm = ["mlx-lm>=0.20.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+xfermat = "fermat.cli:main"
+fermat = "fermat.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fermat"]
+exclude = [
+    "/src/fermat/surgery.py",
+    "/src/fermat/codebook.py",
+    "/src/fermat/distill.py",
+    "/src/fermat/studio_server.py",
+    "/src/fermat/specialist_router.py",
+    "/src/fermat/workspace_index.py",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+    "/SECURITY.md",
+    "/pyproject.toml",
+]
+exclude = [
+    "/src/fermat/surgery.py",
+    "/src/fermat/codebook.py",
+    "/src/fermat/distill.py",
+    "/src/fermat/studio_server.py",
+    "/src/fermat/specialist_router.py",
+    "/src/fermat/workspace_index.py",
+    "/desktop",
+    "/marketing",
+    "/website",
+    "/papers",
+    "/saved_models",
+    "/tests/test_surgery*",
+    "/tests/test_quant*",
+    "/tests/test_studio*",
+    "/tests/test_academic*",
+    "/tests/test_api*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
