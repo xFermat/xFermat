@@ -1,0 +1,3772 @@
+"""Post-11-Paper Pillar: KIVI-style 2-bit / 4-bit Asymmetric KV Cache with Fused Metal Decode.
+
+Implements:
+- Liu et al. (2024), "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache":
+  per-channel Key quantization along time chunks (eliminating rotary/channel outliers)
+  paired with per-token Value quantization along head_dim, plus a full-precision
+  streaming residual buffer of length R=64.
+- Custom Metal FlashDecode-KIVI kernels that keep all packed uint32 keys and values
+  compressed in DRAM and unpack 2-bit / 4-bit integers on the fly in registers during
+  single-token autoregressive decoding (L_q == 1), without materializing FP16 KV tensors.
+"""
+
+from __future__ import annotations
+
+import math
+import platform
+import time
+from typing import Any, Callable, Optional
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from fermat.io_algebra import flash_tiled_attention
+
+_KIVI_STAGE1_CACHE: dict[tuple[int, int, int, int, int, int], object] = {}
+_KIVI_GQA_STAGE1_CACHE: dict[tuple[int, int, int, int, int, str, int, int], object] = {}
+_KIVI_REDUCE_CACHE: dict[tuple[int, bool, bool, str], object] = {}
+_KIVI_FLASH_PREFILL_CACHE: dict[tuple[int, int, int, int, int, int], object] = {}
+_KIVI_FLASH_SIMD_PREFILL_CACHE: dict[tuple[int, int, int, int, int, int], object] = {}
+_KIVI_QUANT_K_CACHE: dict[tuple[int, int, int, float], object] = {}
+_KIVI_QUANT_V_CACHE: dict[tuple[int, int], object] = {}
+_KIVI_SPLITK_AUTOTUNE_CACHE: dict[tuple, int] = {}
+_KIVI_SPLITK_ON_UPDATE: Optional[Callable[[tuple, int], None]] = None
+_KIVI_CHIP_NAME_CACHE: Optional[str] = None
+_KIVI_DUMMY_U32: Optional[mx.array] = None
+_KIVI_DUMMY_U8: Optional[mx.array] = None
+_KIVI_DUMMY_F32: Optional[mx.array] = None
+
+
+def _kivi_chip_name() -> str:
+    global _KIVI_CHIP_NAME_CACHE
+    if _KIVI_CHIP_NAME_CACHE is not None:
+        return _KIVI_CHIP_NAME_CACHE
+    chip = platform.processor() or platform.machine() or "unknown"
+    try:
+        info = mx.device_info()
+        if isinstance(info, dict):
+            dev = str(info.get("device_name") or "").strip()
+            arch = str(info.get("architecture") or "").strip()
+            if dev and arch:
+                chip = f"{dev} ({arch})"
+            elif dev or arch:
+                chip = dev or arch
+    except Exception:
+        pass
+    _KIVI_CHIP_NAME_CACHE = chip
+    return chip
+
+
+def _kivi_block_bucket(n_blocks: int) -> int:
+    if n_blocks < 48:
+        return 0
+    if n_blocks < 96:
+        return 64
+    if n_blocks < 192:
+        return 128
+    if n_blocks < 384:
+        return 256
+    return 512
+
+
+def _bench_kivi_pair_ms(
+    fn_base: Callable[[], mx.array],
+    fn_cand: Callable[[], mx.array],
+    *,
+    warmup: int = 2,
+    trials: int = 5,
+    inner: int = 8,
+) -> tuple[float, float]:
+    """Interleaved ABBA paired median latency (ms) for Split-K candidate selection."""
+    for _ in range(warmup):
+        mx.eval(fn_base())
+        mx.eval(fn_cand())
+    mx.synchronize()
+    base_times: list[float] = []
+    cand_times: list[float] = []
+    for t in range(trials):
+        order = (fn_base, fn_cand) if (t & 1) == 0 else (fn_cand, fn_base)
+        res: list[float] = []
+        for fn in order:
+            t0 = time.perf_counter()
+            for _ in range(inner):
+                mx.eval(fn())
+            mx.synchronize()
+            res.append(((time.perf_counter() - t0) / inner) * 1000.0)
+        if (t & 1) == 0:
+            base_times.append(res[0])
+            cand_times.append(res[1])
+        else:
+            cand_times.append(res[0])
+            base_times.append(res[1])
+    base_times.sort()
+    cand_times.sort()
+    mid = len(base_times) // 2
+    return base_times[mid], cand_times[mid]
+
+
+def _pack_bits_u32(q_int: mx.array, bits: int) -> mx.array:
+    """Pack uint32 integer codes in ``[0, 2^bits - 1]`` along the last axis into uint32 words."""
+    group_len = q_int.shape[-1]
+    packs = 32 // bits
+    words = group_len // packs
+    shifts = (mx.arange(packs, dtype=mx.uint32) * bits).reshape((1,) * (q_int.ndim - 1) + (1, packs))
+    return mx.sum(q_int.reshape(*q_int.shape[:-1], words, packs) << shifts, axis=-1)
+
+
+def _unpack_bits_u32(w_u32: mx.array, bits: int) -> mx.array:
+    """Unpack uint32 words along the last axis back to uint32 integer codes."""
+    packs = 32 // bits
+    mask = (1 << bits) - 1
+    shifts = (mx.arange(packs, dtype=mx.uint32) * bits).reshape((1,) * w_u32.ndim + (packs,))
+    unp = (w_u32[..., None] >> shifts) & mx.array(mask, dtype=mx.uint32)
+    return unp.reshape(*w_u32.shape[:-1], w_u32.shape[-1] * packs)
+
+
+def _quant_opt_affine(
+    x: mx.array,
+    bits: int,
+    dtype: mx.Dtype,
+    iters: int = 4,
+    crest_limit: Optional[float] = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """MSE-optimal uniform affine quantizer with closed-form least-squares refinement."""
+    x32 = x.astype(mx.float32)
+    qmax = float((1 << bits) - 1)
+    mid = qmax * 0.5
+    m = mx.mean(x32, axis=-1, keepdims=True)
+    sd = mx.sqrt(mx.mean((x32 - m) ** 2, axis=-1, keepdims=True) + 1e-10)
+    mults = (0.85, 1.0, 1.15, 1.35) if bits == 2 else (0.32, 0.40, 0.50)
+
+    best_sc: Optional[mx.array] = None
+    best_bi: Optional[mx.array] = None
+    best_err: Optional[mx.array] = None
+    for mult in mults:
+        sc = mult * sd
+        bi = m - mid * sc
+        q = mx.clip(mx.round((x32 - bi) / sc), 0.0, qmax)
+        xh = q * sc + bi
+        err = mx.sum((x32 - xh) ** 2, axis=-1, keepdims=True)
+        if best_err is None:
+            best_sc, best_bi, best_err = sc, bi, err
+        else:
+            assert best_sc is not None and best_bi is not None
+            better = err < best_err
+            best_sc = mx.where(better, sc, best_sc)
+            best_bi = mx.where(better, bi, best_bi)
+            best_err = mx.where(better, err, best_err)
+
+    assert best_sc is not None and best_bi is not None and best_err is not None
+    mn = mx.min(x32, axis=-1, keepdims=True)
+    mxv = mx.max(x32, axis=-1, keepdims=True)
+    sc_mm = mx.maximum((mxv - mn) / qmax, 1e-10)
+    q_mm = mx.clip(mx.round((x32 - mn) / sc_mm), 0.0, qmax)
+    err_mm = mx.sum((x32 - (q_mm * sc_mm + mn)) ** 2, axis=-1, keepdims=True)
+    sc = mx.where(err_mm < best_err, sc_mm, best_sc)
+    bi = mx.where(err_mm < best_err, mn, best_bi)
+
+    for _ in range(iters):
+        sc_safe = mx.where(mx.abs(sc) > 1e-10, sc, mx.array(1e-10, dtype=mx.float32))
+        q = mx.clip(mx.round((x32 - bi) / sc_safe), 0.0, qmax)
+        qm = mx.mean(q, axis=-1, keepdims=True)
+        dq = q - qm
+        dx = x32 - m
+        var_q = mx.sum(dq * dq, axis=-1, keepdims=True)
+        cov_xq = mx.sum(dx * dq, axis=-1, keepdims=True)
+        sc = mx.where(var_q > 1e-8, cov_xq / var_q, sc)
+        bi = m - sc * qm
+
+    if crest_limit is not None:
+        crest = (mxv - mn) / sd
+        sc = mx.where(crest > crest_limit, sc_mm, sc)
+        bi = mx.where(crest > crest_limit, mn, bi)
+
+    sc_q = sc.astype(dtype)
+    bi_q = bi.astype(dtype)
+    sc_dt = sc_q.astype(mx.float32)
+    bi_dt = bi_q.astype(mx.float32)
+    sc_safe = mx.where(mx.abs(sc_dt) > 1e-10, sc_dt, mx.array(1e-10, dtype=mx.float32))
+    q_int = mx.clip(mx.round((x32 - bi_dt) / sc_safe), 0.0, qmax).astype(mx.uint32)
+    return q_int, sc_q.squeeze(-1), bi_q.squeeze(-1)
+
+
+def _compute_k_salience(k_blk_t: mx.array, metric: str) -> mx.array:
+    """Score Key channels per 64-token block for 4-bit promotion along axis -2 (time)."""
+    k_f = k_blk_t.astype(mx.float32)
+    if metric == "rms":
+        return mx.mean(k_f * k_f, axis=-2)
+    mu = mx.mean(k_f, axis=-2, keepdims=True)
+    var = mx.mean((k_f - mu) ** 2, axis=-2)
+    if metric == "var":
+        return var
+    if metric == "var_range":
+        span = mx.max(k_f, axis=-2) - mx.min(k_f, axis=-2)
+        return var + 0.0625 * (span * span)
+    raise ValueError(f"Unsupported k_salient_metric={metric!r}; expected 'rms', 'var', or 'var_range'")
+
+
+def _get_kivi_quant_pack_k_mixed_kernel(
+    k_group_size: int,
+    head_dim: int,
+    top_c: int,
+    hi_crest_limit: float = 0.0,
+):
+    """Compile fused coalesced Metal K-block quantize + pack kernel (2-bit base + optional 4-bit promotion)."""
+    hi_crest_val = float(hi_crest_limit) if hi_crest_limit > 0.0 else 0.0
+    key = (int(k_group_size), int(head_dim), int(top_c), round(hi_crest_val, 4))
+    cached = _KIVI_QUANT_K_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    k_sub = 64 // int(k_group_size)
+    k_words = (int(k_group_size) * 2) // 32
+    source = f"""
+        constexpr uint K_GS = {int(k_group_size)}u;
+        constexpr uint D = {int(head_dim)}u;
+        constexpr uint K_SUB = {k_sub}u;
+        constexpr uint K_WORDS = {k_words}u;
+        constexpr uint TOP_C = {int(top_c)}u;
+        constexpr float HI_CREST_LIM = {hi_crest_val:.6f}f;
+
+        uint k_blk = threadgroup_position_in_grid.x;
+        uint d = thread_position_in_threadgroup.x;
+        if (d >= D) return;
+
+        uint blk = k_blk / K_SUB;
+        int slot = (TOP_C > 0u) ? (int)HiSlot[blk * D + d] : -1;
+        bool is_hi = (slot >= 0);
+        float qmax = is_hi ? 15.0f : 3.0f;
+        float mid = qmax * 0.5f;
+
+        uint base_x = k_blk * K_GS * D + d;
+        float x[K_GS];
+        float sum_x = 0.0f;
+        float mn = INFINITY;
+        float mxv = -INFINITY;
+        for (uint t = 0u; t < K_GS; ++t) {{
+            float v = (float)X[base_x + t * D];
+            x[t] = v;
+            sum_x += v;
+            mn = metal::min(mn, v);
+            mxv = metal::max(mxv, v);
+        }}
+        float m = sum_x * (1.0f / float(K_GS));
+        float var_x = 0.0f;
+        for (uint t = 0u; t < K_GS; ++t) {{
+            float dx = x[t] - m;
+            var_x += dx * dx;
+        }}
+        float sd = metal::sqrt(var_x * (1.0f / float(K_GS)) + 1e-10f);
+
+        float best_sc = 0.0f, best_bi = 0.0f, best_err = INFINITY;
+        if (is_hi) {{
+            float mults4[3] = {{0.32f, 0.40f, 0.50f}};
+            for (int mi = 0; mi < 3; ++mi) {{
+                float sc = mults4[mi] * sd;
+                float bi = m - mid * sc;
+                float err = 0.0f;
+                for (uint t = 0u; t < K_GS; ++t) {{
+                    float q = metal::rint(metal::clamp((x[t] - bi) / sc, 0.0f, qmax));
+                    float e = x[t] - (q * sc + bi);
+                    err += e * e;
+                }}
+                if (err < best_err) {{ best_err = err; best_sc = sc; best_bi = bi; }}
+            }}
+        }} else {{
+            float mults2[4] = {{0.85f, 1.0f, 1.15f, 1.35f}};
+            for (int mi = 0; mi < 4; ++mi) {{
+                float sc = mults2[mi] * sd;
+                float bi = m - mid * sc;
+                float err = 0.0f;
+                for (uint t = 0u; t < K_GS; ++t) {{
+                    float q = metal::rint(metal::clamp((x[t] - bi) / sc, 0.0f, qmax));
+                    float e = x[t] - (q * sc + bi);
+                    err += e * e;
+                }}
+                if (err < best_err) {{ best_err = err; best_sc = sc; best_bi = bi; }}
+            }}
+        }}
+
+        float sc_mm = metal::max((mxv - mn) / qmax, 1e-10f);
+        float err_mm = 0.0f;
+        for (uint t = 0u; t < K_GS; ++t) {{
+            float q = metal::rint(metal::clamp((x[t] - mn) / sc_mm, 0.0f, qmax));
+            float e = x[t] - (q * sc_mm + mn);
+            err_mm += e * e;
+        }}
+        float sc = (err_mm < best_err) ? sc_mm : best_sc;
+        float bi = (err_mm < best_err) ? mn : best_bi;
+
+        for (int it = 0; it < 4; ++it) {{
+            float sc_safe = (metal::abs(sc) > 1e-10f) ? sc : 1e-10f;
+            float sum_q = 0.0f;
+            for (uint t = 0u; t < K_GS; ++t) {{
+                sum_q += metal::rint(metal::clamp((x[t] - bi) / sc_safe, 0.0f, qmax));
+            }}
+            float qm = sum_q * (1.0f / float(K_GS));
+            float var_q = 0.0f, cov_xq = 0.0f;
+            for (uint t = 0u; t < K_GS; ++t) {{
+                float q = metal::rint(metal::clamp((x[t] - bi) / sc_safe, 0.0f, qmax));
+                float dq = q - qm;
+                var_q += dq * dq;
+                cov_xq += (x[t] - m) * dq;
+            }}
+            sc = (var_q > 1e-8f) ? (cov_xq / var_q) : sc;
+            bi = m - sc * qm;
+        }}
+        if (HI_CREST_LIM > 0.0f && is_hi && ((mxv - mn) / sd) > HI_CREST_LIM) {{
+            sc = sc_mm;
+            bi = mn;
+        }}
+
+        T sc_q = (T)sc;
+        T bi_q = (T)bi;
+        float sc_dt = (float)sc_q;
+        float bi_dt = (float)bi_q;
+        float sc_safe = (metal::abs(sc_dt) > 1e-10f) ? sc_dt : 1e-10f;
+
+        Ks[k_blk * D + d] = sc_q;
+        Kb[k_blk * D + d] = bi_q;
+
+        for (uint w = 0u; w < K_WORDS; ++w) {{
+            uint pack_lo = 0u;
+            uint pack_hi = 0u;
+            uint t0 = w * 16u;
+            for (uint u = 0u; u < 16u; ++u) {{
+                uint qi = (uint)metal::rint(metal::clamp((x[t0 + u] - bi_dt) / sc_safe, 0.0f, qmax));
+                pack_lo |= ((qi & 3u) << (u * 2u));
+                if (is_hi) {{
+                    pack_hi |= (((qi >> 2u) & 3u) << (u * 2u));
+                }}
+            }}
+            Kq[(k_blk * K_WORDS + w) * D + d] = pack_lo;
+            if (is_hi) {{
+                Khi_q[(k_blk * K_WORDS + w) * TOP_C + (uint)slot] = pack_hi;
+            }}
+        }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_quant_k_kg{k_group_size}_d{head_dim}_tc{top_c}_hc{int(round(hi_crest_val * 100))}",
+        input_names=["X", "HiSlot"],
+        output_names=["Kq", "Ks", "Kb", "Khi_q"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_QUANT_K_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_quant_pack_v_kernel(v_group_size: int = 64, v_bits: int = 2):
+    """Compile fused SIMDgroup Metal V-block 2-bit / 3-bit quantize + pack kernel (group_size in {32, 64, 128})."""
+    v_gs = int(v_group_size)
+    v_b = int(v_bits)
+    if v_gs not in (32, 64, 128):
+        raise ValueError(f"v_group_size must be 32, 64, or 128, got {v_group_size}")
+    if v_b not in (2, 3):
+        raise ValueError(f"Metal V quantize+pack kernel supports v_bits in (2, 3), got {v_bits}")
+    key = (v_gs, v_b)
+    cached = _KIVI_QUANT_V_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    v_words = (v_gs * v_b) // 32
+    n_segs = v_gs // 32
+    qmax = 3.0 if v_b == 2 else 7.0
+    mid = 1.5 if v_b == 2 else 3.5
+    crest_lim = 6.5 if v_b == 2 else 8.5
+    mults_str = "{0.85f, 1.0f, 1.15f, 1.35f}" if v_b == 2 else "{0.72f, 0.88f, 1.04f, 1.24f}"
+
+    def _emit_pack_half(q_var: str, out_off: int) -> str:
+        if v_b == 2:
+            return f"""
+            {{
+                uint q_u = {q_var};
+                uint p_u = q_u << ((lane & 15u) * 2u);
+                p_u |= simd_shuffle_xor(p_u, 1u);
+                p_u |= simd_shuffle_xor(p_u, 2u);
+                p_u |= simd_shuffle_xor(p_u, 4u);
+                p_u |= simd_shuffle_xor(p_u, 8u);
+                if (lane == 0u) Vq[gid * V_WORDS + {out_off}u] = p_u;
+                if (lane == 16u) Vq[gid * V_WORDS + {out_off + 1}u] = p_u;
+            }}
+            """
+        return f"""
+        {{
+            uint b3 = lane * 3u;
+            uint wi = b3 >> 5;
+            uint oi = b3 & 31u;
+            uint qu = {q_var};
+            uint u0 = (wi == 0u) ? (qu << oi) : 0u;
+            uint u1 = (wi == 1u) ? (qu << oi) : ((wi == 0u && oi > 29u) ? (qu >> (32u - oi)) : 0u);
+            uint u2 = (wi == 2u) ? (qu << oi) : ((wi == 1u && oi > 29u) ? (qu >> (32u - oi)) : 0u);
+            for (uint sh = 16u; sh >= 1u; sh >>= 1u) {{
+                u0 |= simd_shuffle_xor(u0, sh);
+                u1 |= simd_shuffle_xor(u1, sh);
+                u2 |= simd_shuffle_xor(u2, sh);
+            }}
+            if (lane == 0u) {{
+                Vq[gid * V_WORDS + {out_off}u] = u0;
+                Vq[gid * V_WORDS + {out_off + 1}u] = u1;
+                Vq[gid * V_WORDS + {out_off + 2}u] = u2;
+            }}
+        }}
+        """
+
+    w_stride = 2 if v_b == 2 else 3
+    pack_blocks = "\n".join(
+        f"""
+            {{
+                uint qi_s = (uint)metal::rint(metal::clamp((xs[{s}] - bi_dt) / sc_safe, 0.0f, QMAX));
+                {_emit_pack_half("qi_s", s * w_stride)}
+            }}
+        """
+        for s in range(n_segs)
+    )
+    source = f"""
+        constexpr uint V_GS = {v_gs}u;
+        constexpr uint N_SEGS = {n_segs}u;
+        constexpr uint V_WORDS = {v_words}u;
+        constexpr float INV_N = {1.0 / v_gs:.10f}f;
+        constexpr float QMAX = {qmax:.1f}f;
+        constexpr float MID = {mid:.1f}f;
+        constexpr float CREST_LIM = {crest_lim:.1f}f;
+
+        uint gid = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+        uint n_groups = info[0];
+        if (gid >= n_groups) return;
+        uint lane = thread_index_in_simdgroup;
+
+        uint base = gid * V_GS;
+        float xs[N_SEGS];
+        float ds[N_SEGS];
+        float sum_x = 0.0f;
+        float mn_l = INFINITY;
+        float mx_l = -INFINITY;
+        for (uint s = 0u; s < N_SEGS; ++s) {{
+            float v = (float)X[base + s * 32u + lane];
+            xs[s] = v;
+            sum_x += v;
+            mn_l = metal::min(mn_l, v);
+            mx_l = metal::max(mx_l, v);
+        }}
+        float m = metal::simd_sum(sum_x) * INV_N;
+        float sum_d2 = 0.0f;
+        for (uint s = 0u; s < N_SEGS; ++s) {{
+            float dv = xs[s] - m;
+            ds[s] = dv;
+            sum_d2 += dv * dv;
+        }}
+        float var_x = metal::simd_sum(sum_d2) * INV_N;
+        float sd = metal::sqrt(var_x + 1e-10f);
+
+        float mults[4] = {mults_str};
+        float best_sc = 0.0f, best_bi = 0.0f, best_err = INFINITY;
+        for (int mi = 0; mi < 4; ++mi) {{
+            float sc = mults[mi] * sd;
+            float bi = m - MID * sc;
+            float e_sum = 0.0f;
+            for (uint s = 0u; s < N_SEGS; ++s) {{
+                float q = metal::rint(metal::clamp((xs[s] - bi) / sc, 0.0f, QMAX));
+                float e = xs[s] - (q * sc + bi);
+                e_sum += e * e;
+            }}
+            float err = metal::simd_sum(e_sum);
+            if (err < best_err) {{
+                best_err = err;
+                best_sc = sc;
+                best_bi = bi;
+            }}
+        }}
+
+        float mn = metal::simd_min(mn_l);
+        float mxv = metal::simd_max(mx_l);
+        float sc_mm = metal::max((mxv - mn) / QMAX, 1e-10f);
+        float em_sum = 0.0f;
+        for (uint s = 0u; s < N_SEGS; ++s) {{
+            float qm = metal::rint(metal::clamp((xs[s] - mn) / sc_mm, 0.0f, QMAX));
+            float em = xs[s] - (qm * sc_mm + mn);
+            em_sum += em * em;
+        }}
+        float err_mm = metal::simd_sum(em_sum);
+        float sc = (err_mm < best_err) ? sc_mm : best_sc;
+        float bi = (err_mm < best_err) ? mn : best_bi;
+
+        for (int it = 0; it < 4; ++it) {{
+            float sc_safe = (metal::abs(sc) > 1e-10f) ? sc : 1e-10f;
+            float qs[N_SEGS];
+            float q_sum = 0.0f;
+            for (uint s = 0u; s < N_SEGS; ++s) {{
+                float q = metal::rint(metal::clamp((xs[s] - bi) / sc_safe, 0.0f, QMAX));
+                qs[s] = q;
+                q_sum += q;
+            }}
+            float qm = metal::simd_sum(q_sum) * INV_N;
+            float vq_l = 0.0f, cxq_l = 0.0f;
+            for (uint s = 0u; s < N_SEGS; ++s) {{
+                float dq = qs[s] - qm;
+                vq_l += dq * dq;
+                cxq_l += ds[s] * dq;
+            }}
+            float var_q = metal::simd_sum(vq_l);
+            float cov_xq = metal::simd_sum(cxq_l);
+            sc = (var_q > 1e-8f) ? (cov_xq / var_q) : sc;
+            bi = m - sc * qm;
+        }}
+
+        if (((mxv - mn) / sd) > CREST_LIM) {{
+            sc = sc_mm;
+            bi = mn;
+        }}
+
+        T sc_q = (T)sc;
+        T bi_q = (T)bi;
+        float sc_dt = (float)sc_q;
+        float bi_dt = (float)bi_q;
+        float sc_safe = (metal::abs(sc_dt) > 1e-10f) ? sc_dt : 1e-10f;
+        {pack_blocks}
+        if (lane == 0u) {{
+            Vs[gid] = sc_q;
+            Vb[gid] = bi_q;
+        }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_quant_v_{v_b}b_g{v_gs}",
+        input_names=["X", "info"],
+        output_names=["Vq", "Vs", "Vb"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_QUANT_V_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_decode_stage1_kernel(
+    head_dim: int,
+    bits: int,
+    k_group_size: int = 64,
+    top_c: int = 0,
+    v_group_size: int = 64,
+    v_bits: Optional[int] = None,
+):
+    """Compile fused quantized KIVI Metal attention kernel over 64-token blocks (L_q == 1)."""
+    v_gs = int(v_group_size)
+    v_b = int(bits if v_bits is None else v_bits)
+    key = (head_dim, bits, k_group_size, top_c, v_gs, v_b)
+    if key in _KIVI_STAGE1_CACHE:
+        return _KIVI_STAGE1_CACHE[key]
+
+    if head_dim not in (64, 128):
+        raise ValueError(f"head_dim must be 64 or 128 for Metal KIVI decode, got {head_dim}")
+    if bits not in (2, 4):
+        raise ValueError(f"bits must be 2 or 4, got {bits}")
+    if 64 % k_group_size != 0 or (k_group_size * bits) % 32 != 0:
+        raise ValueError(f"Unsupported k_group_size={k_group_size} for bits={bits}")
+    if v_gs not in (32, 64, 128) or v_b not in (2, 3, 4) or (v_gs * v_b) % 32 != 0 or head_dim % v_gs != 0:
+        raise ValueError(f"Unsupported v_group_size={v_group_size} for v_bits={v_b}, head_dim={head_dim}")
+
+    d_per_lane = head_dim // 32
+    fvec = f"float{d_per_lane}"
+    n_warps = 4
+    v_words = (v_gs * v_b) // 32
+    v_mask = (1 << v_b) - 1
+    if v_b == 3:
+        v_lanes_grp = v_gs // 4
+        v_vals_lane = 4
+    else:
+        v_lanes_grp = v_words
+        v_vals_lane = 32 // v_b
+    toks_per_step = 32 // v_lanes_grp
+    n_v_groups = head_dim // v_gs
+    c_dim = head_dim // 32
+
+    k_sub = 64 // k_group_size
+    k_words = (k_group_size * bits) // 32
+    k_packs = 32 // bits
+    k_mask = (1 << bits) - 1
+    hi_iters = max(1, (top_c + 31) // 32)
+
+    shfl_steps: list[int] = []
+    d_step = 16
+    while d_step >= v_lanes_grp:
+        shfl_steps.append(d_step)
+        d_step //= 2
+    shfl_code = "\n            ".join(
+        f"for (int u = 0; u < V_VALS; ++u) {{ o_v[g_d][u] += metal::simd_shuffle_down(o_v[g_d][u], {delta}u); }}"
+        for delta in shfl_steps
+    )
+    if v_b == 3:
+        v_accum_code = """
+                    uint b0 = (w_in_grp * 4u) * 3u;
+                    uint w0_i = b0 >> 5;
+                    uint o0 = b0 & 31u;
+                    uint w0 = Vq[(vs_base + t) * V_WORDS + w0_i];
+                    uint vp = (o0 <= 20u) ? (w0 >> o0) : ((w0 >> o0) | (Vq[(vs_base + t) * V_WORDS + w0_i + 1u] << (32u - o0)));
+                    for (int u = 0; u < 4; ++u) {
+                        o_v[g_d][u] += pv_s * float(vp & 7u) + pv_b;
+                        vp >>= 3u;
+                    }
+        """
+    else:
+        v_accum_code = """
+                    uint vp = Vq[(vs_base + t) * V_WORDS + w_in_grp];
+                    for (int u = 0; u < V_VALS; ++u) {
+                        o_v[g_d][u] += pv_s * float(vp & V_MASK) + pv_b;
+                        vp >>= V_BITS;
+                    }
+        """
+    if top_c > 0:
+        hi_load_code = f"""
+                float qs4_hi[HI_ITERS];
+                for (uint hi_it = 0u; hi_it < HI_ITERS; ++hi_it) {{
+                    uint hc = hi_it * 32u + lane;
+                    if (hc < TOP_C) {{
+                        uint ch = (uint)Khi_idx[kv_blk * TOP_C + hc];
+                        qs4_hi[hi_it] = 4.0f * sh_qs_o[warp * HEAD_DIM + ch];
+                    }} else {{
+                        qs4_hi[hi_it] = 0.0f;
+                    }}
+                }}
+        """
+        hi_dot_code = f"""
+                    uint khi_off = (k_blk * K_WORDS + w) * TOP_C;
+                    for (uint hi_it = 0u; hi_it < HI_ITERS; ++hi_it) {{
+                        uint hc = hi_it * 32u + lane;
+                        if (hc < TOP_C) {{
+                            uint phi = Khi_q[khi_off + hc];
+                            float qs4 = qs4_hi[hi_it];
+                            for (int u = 0; u < K_PACKS; ++u) {{
+                                p_dot[u] += qs4 * float(phi & 3u);
+                                phi >>= 2u;
+                            }}
+                        }}
+                    }}
+        """
+    else:
+        hi_load_code = ""
+        hi_dot_code = ""
+
+    source = f"""
+        constexpr uint HEAD_DIM = {head_dim}u;
+        constexpr uint N_WARPS = {n_warps}u;
+        constexpr uint BITS = {bits}u;
+        constexpr uint V_BITS = {v_b}u;
+        constexpr uint V_MASK = {v_mask}u;
+        constexpr uint V_WORDS = {v_words}u;
+        constexpr uint V_LANES_GRP = {v_lanes_grp}u;
+        constexpr int V_VALS = {v_vals_lane};
+        constexpr uint K_SUB = {k_sub}u;
+        constexpr uint K_WORDS = {k_words}u;
+        constexpr int K_PACKS = {k_packs};
+        constexpr uint K_MASK = {k_mask}u;
+        constexpr uint TOP_C = {top_c}u;
+        constexpr uint HI_ITERS = {hi_iters}u;
+        constexpr uint TOKS_STEP = {toks_per_step}u;
+        constexpr uint NV_GRPS = {n_v_groups}u;
+        constexpr uint V_GROUP_SIZE = {v_gs}u;
+        constexpr uint C_DIM = {c_dim}u;
+        constexpr uint D_PER_LANE = {d_per_lane}u;
+
+        uint n_blocks = info[0];
+        uint cap_blocks = info[1];
+        uint gqa_ratio = info[2];
+        uint n_splits = info[3];
+        float scale_log2 = scale_buf[0];
+
+        uint split_idx = threadgroup_position_in_grid.x;
+        uint bh_q = threadgroup_position_in_grid.y;
+        uint bh_kv = bh_q / gqa_ratio;
+
+        uint lid = thread_position_in_threadgroup.x;
+        uint warp = lid >> 5;
+        uint lane = lid & 31u;
+
+        float q_c[{c_dim}];
+        for (uint c = 0u; c < C_DIM; ++c) {{
+            q_c[c] = float(Qf[bh_q * HEAD_DIM + c * 32u + lane]);
+        }}
+
+        uint chunk = (n_blocks + n_splits - 1u) / n_splits;
+        uint blk_start = split_idx * chunk;
+        uint blk_end = min(blk_start + chunk, n_blocks);
+
+        float m_w = -INFINITY;
+        float l_w = 0.0f;
+        float o_v[{n_v_groups}][{v_vals_lane}];
+        for (uint g_d = 0u; g_d < NV_GRPS; ++g_d) {{
+            for (int u = 0; u < V_VALS; ++u) {{
+                o_v[g_d][u] = 0.0f;
+            }}
+        }}
+
+        uint kv_base = bh_kv * cap_blocks;
+        uint tok_sub = lane / V_LANES_GRP;
+        uint w_in_grp = lane % V_LANES_GRP;
+
+        threadgroup float sh_scores[N_WARPS * 64u];
+        threadgroup float4 sh_qs_o_buf[N_WARPS * (HEAD_DIM / 4u)];
+        threadgroup float *sh_qs_o = (threadgroup float *)sh_qs_o_buf;
+
+        for (uint blk = blk_start + warp; blk < blk_end; blk += N_WARPS) {{
+            uint kv_blk = kv_base + blk;
+
+            for (uint ks = 0u; ks < K_SUB; ++ks) {{
+                uint k_blk = kv_blk * K_SUB + ks;
+                float q_s[{c_dim}];
+                float bias_sum = 0.0f;
+                uint ks_off = k_blk * HEAD_DIM;
+                for (uint c = 0u; c < C_DIM; ++c) {{
+                    uint ch = c * 32u + lane;
+                    uint idx = ks_off + ch;
+                    q_s[c] = q_c[c] * float(Ks[idx]);
+                    if (TOP_C > 0u) {{
+                        sh_qs_o[warp * HEAD_DIM + ch] = q_s[c];
+                    }}
+                    bias_sum += q_c[c] * float(Kb[idx]);
+                }}
+                if (TOP_C > 0u) {{
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }}
+                float base_score = metal::simd_sum(bias_sum);
+                {hi_load_code}
+
+                for (uint w = 0u; w < K_WORDS; ++w) {{
+                    float p_dot[{k_packs}];
+                    for (int u = 0; u < K_PACKS; ++u) {{
+                        p_dot[u] = 0.0f;
+                    }}
+                    uint kw_off = (k_blk * K_WORDS + w) * HEAD_DIM;
+                    for (uint c = 0u; c < C_DIM; ++c) {{
+                        uint pk = Kq[kw_off + c * 32u + lane];
+                        float qs = q_s[c];
+                        for (int u = 0; u < K_PACKS; ++u) {{
+                            p_dot[u] += qs * float(pk & K_MASK);
+                            pk >>= BITS;
+                        }}
+                    }}
+                    {hi_dot_code}
+                    for (int u = 0; u < K_PACKS; ++u) {{
+                        float score = (metal::simd_sum(p_dot[u]) + base_score) * scale_log2;
+                        if (lane == 0u) {{
+                            sh_scores[warp * 64u + (ks * K_WORDS + w) * (uint)K_PACKS + (uint)u] = score;
+                        }}
+                    }}
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Warp lanes cooperatively find m_blk across 64 tokens via 2 tokens/lane
+            float s0 = sh_scores[warp * 64u + lane];
+            float s1 = sh_scores[warp * 64u + 32u + lane];
+            float m_blk = metal::simd_max(metal::max(s0, s1));
+            float m_new = metal::max(m_w, m_blk);
+            float alpha = (l_w > 0.0f) ? metal::fast::exp2(m_w - m_new) : 0.0f;
+
+            float p0 = metal::fast::exp2(s0 - m_new);
+            float p1 = metal::fast::exp2(s1 - m_new);
+            sh_scores[warp * 64u + lane] = p0;
+            sh_scores[warp * 64u + 32u + lane] = p1;
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            float l_blk = metal::simd_sum(p0 + p1);
+            m_w = m_new;
+            l_w = l_w * alpha + l_blk;
+
+            for (uint g_d = 0u; g_d < NV_GRPS; ++g_d) {{
+                for (int u = 0; u < V_VALS; ++u) {{
+                    o_v[g_d][u] *= alpha;
+                }}
+                uint vs_base = (kv_blk * NV_GRPS + g_d) * 64u;
+                for (uint t_base = 0u; t_base < 64u; t_base += TOKS_STEP) {{
+                    uint t = t_base + tok_sub;
+                    float p = sh_scores[warp * 64u + t];
+                    float pv_s = p * float(Vs[vs_base + t]);
+                    float pv_b = p * float(Vb[vs_base + t]);
+                    {v_accum_code}
+                }}
+            }}
+        }}
+
+        threadgroup float sh_m[N_WARPS];
+        threadgroup float sh_l[N_WARPS];
+
+        if (lane == 0u) {{
+            sh_m[warp] = m_w;
+            sh_l[warp] = l_w;
+        }}
+        for (uint g_d = 0u; g_d < NV_GRPS; ++g_d) {{
+            {shfl_code}
+            if (lane < V_LANES_GRP) {{
+                uint ch_off = warp * HEAD_DIM + g_d * V_GROUP_SIZE + lane * (uint)V_VALS;
+                for (int u = 0; u < V_VALS; ++u) {{
+                    sh_qs_o[ch_off + (uint)u] = o_v[g_d][u];
+                }}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (warp == 0u) {{
+            float m_tot = -INFINITY;
+            for (uint w = 0u; w < N_WARPS; ++w) {{
+                if (sh_l[w] > 0.0f) {{
+                    m_tot = metal::max(m_tot, sh_m[w]);
+                }}
+            }}
+            float l_tot = 0.0f;
+            {fvec} acc = {fvec}(0.0f);
+            for (uint w = 0u; w < N_WARPS; ++w) {{
+                if (sh_l[w] > 0.0f) {{
+                    float sc = metal::fast::exp2(sh_m[w] - m_tot);
+                    l_tot += sh_l[w] * sc;
+                    acc += *(threadgroup const {fvec}*)(sh_qs_o + w * HEAD_DIM + lane * D_PER_LANE) * sc;
+                }}
+            }}
+            uint p_idx = bh_q * n_splits + split_idx;
+            if (lane == 0u) {{
+                PartM[p_idx] = m_tot;
+                PartL[p_idx] = l_tot;
+            }}
+            *(device {fvec}*)(PartO + p_idx * HEAD_DIM + lane * D_PER_LANE) = acc;
+        }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_stage1_d{head_dim}_b{bits}_vb{v_b}_kg{k_group_size}_vg{v_gs}_tc{top_c}",
+        input_names=["Qf", "Kq", "Ks", "Kb", "Khi_q", "Khi_idx", "Vq", "Vs", "Vb", "info", "scale_buf"],
+        output_names=["PartO", "PartM", "PartL"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_STAGE1_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_gqa_decode_stage1_kernel(
+    head_dim: int,
+    bits: int,
+    k_group_size: int = 64,
+    top_c: int = 0,
+    gqa_ratio: int = 1,
+    dtype_tag: str = "fp16",
+    v_group_size: int = 64,
+    v_bits: Optional[int] = None,
+):
+    """Compile GQA-packed fused quantized KIVI Metal attention kernel (1 <= G <= 8, D in {64, 128}).
+
+    Launches one 2-warp (64-thread) threadgroup per ``(bh_kv, split)``, stepping twice per
+    64-token block (16 tokens/warp/step) to halve threadgroup scratchpad footprint and boost
+    Apple GPU core occupancy. For ``k_group_size in (32, 64)``, factors ``Q*Ks`` and ``Q*Kb``
+    out of the inner 16-token dot-product loop once per K-group; supports ``v_group_size in {32, 64}``,
+    ``v_bits in {2, 3, 4}``, vectorized 128-bit ``uint4`` K/V loads, single-barrier fused ``4*Ks*Q``
+    outlier promotion, and 2-head-parallel cross-warp reduction.
+    """
+    v_gs = int(v_group_size)
+    v_b = int(bits if v_bits is None else v_bits)
+    is_fp16 = dtype_tag == "fp16"
+    sh_kind = "fp16" if is_fp16 else ("bf16" if dtype_tag == "bf16" else "fp32")
+    key = (head_dim, bits, k_group_size, top_c, gqa_ratio, sh_kind, v_gs, v_b)
+    if key in _KIVI_GQA_STAGE1_CACHE:
+        return _KIVI_GQA_STAGE1_CACHE[key]
+
+    if head_dim not in (64, 128):
+        raise ValueError(f"head_dim must be 64 or 128 for Metal KIVI decode, got {head_dim}")
+    if bits not in (2, 4):
+        raise ValueError(f"bits must be 2 or 4, got {bits}")
+    if 64 % k_group_size != 0 or (k_group_size * bits) % 32 != 0:
+        raise ValueError(f"Unsupported k_group_size={k_group_size} for bits={bits}")
+    if v_gs not in (32, 64, 128) or v_b not in (2, 3, 4) or (v_gs * v_b) % 32 != 0 or head_dim % v_gs != 0:
+        raise ValueError(f"Unsupported v_group_size={v_group_size} for v_bits={v_b}, head_dim={head_dim}")
+    if not (1 <= gqa_ratio <= 8):
+        raise ValueError(f"GQA-packed KIVI Stage-1 supports 1 <= gqa_ratio <= 8, got {gqa_ratio}")
+
+    n_warps = 2
+    sub_steps = 4 // n_warps  # 2 steps x 2 warps x 16 tokens = 64 tokens/block
+    tg_threads = n_warps * 32
+    d_per_lane = head_dim // 32
+    fvec = f"float{d_per_lane}"
+
+    k_sub = 64 // k_group_size
+    k_words = (k_group_size * bits) // 32
+    k_packs = 32 // bits
+    k_mask = (1 << bits) - 1
+    w_k_count = 16 // k_packs  # 1 for 2-bit, 2 for 4-bit
+    use_pre_qs = k_group_size in (32, 64)
+
+    v_words = (v_gs * v_b) // 32
+    v_mask = (1 << v_b) - 1
+    n_v_groups = head_dim // v_gs
+    v_grp_u4 = (16 * v_words) // 4
+    v_tot_u4 = n_v_groups * v_grp_u4
+
+    kq_stride = head_dim + 8
+    vq_stride = 16 * v_words + 8
+    scratch_per_warp = max(w_k_count * kq_stride, n_v_groups * vq_stride, head_dim)
+    scratch_per_warp = ((scratch_per_warp + 3) // 4) * 4
+    top_c_pad = max(8, ((top_c + 7) // 8) * 8) if top_c > 0 else 8
+    qs_hi_slots = 1 if use_pre_qs else k_sub
+
+    if top_c > 0:
+        hi_decl = f"""threadgroup uint4 sh_khi_buf[N_WARPS * (TOP_C_PAD / 4u)];
+        threadgroup float4 sh_qs_hi_buf[{qs_hi_slots}u * G_HEADS * (TOP_C_PAD / 4u)];
+        threadgroup uint *sh_khi = (threadgroup uint *)sh_khi_buf;
+        threadgroup float *sh_qs_hi = (threadgroup float *)sh_qs_hi_buf;"""
+        if top_c >= 8 and top_c % 4 == 0:
+            khi_load_loop = """
+                for (uint hc4 = lane * 4u; hc4 < TOP_C; hc4 += 128u) {
+                    *(threadgroup uint4 *)(sh_khi_w + hc4) = *(device const uint4 *)(Khi_q + khi_off + hc4);
+                }
+                for (uint hc = TOP_C + lane; hc < TOP_C_PAD; hc += 32u) {
+                    sh_khi_w[hc] = 0u;
+                }
+            """
+        else:
+            khi_load_loop = """
+                for (uint hc = lane; hc < TOP_C_PAD; hc += 32u) {
+                    sh_khi_w[hc] = (hc < TOP_C) ? Khi_q[khi_off + hc] : 0u;
+                }
+            """
+        if use_pre_qs:
+            hi_load_blk = f"""
+                if (ss == 0u || K_GROUP_SIZE == 32u) {{
+                    uint k_blk_grp_hi = kv_blk * K_SUB + ((K_GROUP_SIZE == 64u) ? 0u : ss);
+                    for (uint hc = lid; hc < TOP_C_PAD; hc += {tg_threads}u) {{
+                        if (hc < TOP_C) {{
+                            uint ch = (uint)Khi_idx[kv_blk * TOP_C + hc];
+                            float ks_v = 4.0f * float(Ks[k_blk_grp_hi * HEAD_DIM + ch]);
+                            for (uint g = 0u; g < G_HEADS; ++g) {{
+                                sh_qs_hi[g * TOP_C_PAD + hc] = ks_v * float(sh_q[g * HEAD_DIM + ch]);
+                            }}
+                        }} else {{
+                            for (uint g = 0u; g < G_HEADS; ++g) {{
+                                sh_qs_hi[g * TOP_C_PAD + hc] = 0.0f;
+                            }}
+                        }}
+                    }}
+                }}
+                uint khi_off = (k_blk * K_WORDS + w_start) * TOP_C;
+                threadgroup uint *sh_khi_w = sh_khi + warp * TOP_C_PAD;
+                {khi_load_loop}
+            """
+            hi_dot_code = """
+                for (uint hc4 = 0u; hc4 < (TOP_C_PAD / 8u); ++hc4) {
+                    uint hc = hc4 * 8u + lane_half * 4u;
+                    uint4 phi4 = *(threadgroup const uint4 *)(sh_khi_w + hc);
+                    uint4 h4 = (phi4 >> uint4(k_shift)) & uint4(3u);
+                    float4 h4f = float4(h4);
+                    for (uint g = 0u; g < G_HEADS; ++g) {
+                        float4 qshi4 = *(threadgroup const float4 *)(sh_qs_hi + g * TOP_C_PAD + hc);
+                        score[g] += metal::dot(qshi4, h4f);
+                    }
+                }
+            """
+        else:
+            hi_load_blk = f"""
+                if (ss == 0u) {{
+                    for (uint hc = lid; hc < TOP_C_PAD; hc += {tg_threads}u) {{
+                        if (hc < TOP_C) {{
+                            uint ch = (uint)Khi_idx[kv_blk * TOP_C + hc];
+                            for (uint ks_i = 0u; ks_i < K_SUB; ++ks_i) {{
+                                float ks_v = 4.0f * float(Ks[(kv_blk * K_SUB + ks_i) * HEAD_DIM + ch]);
+                                for (uint g = 0u; g < G_HEADS; ++g) {{
+                                    sh_qs_hi[(ks_i * G_HEADS + g) * TOP_C_PAD + hc] =
+                                        ks_v * float(sh_q[g * HEAD_DIM + ch]);
+                                }}
+                            }}
+                        }} else {{
+                            for (uint ks_i = 0u; ks_i < K_SUB; ++ks_i) {{
+                                for (uint g = 0u; g < G_HEADS; ++g) {{
+                                    sh_qs_hi[(ks_i * G_HEADS + g) * TOP_C_PAD + hc] = 0.0f;
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+                uint khi_off = (k_blk * K_WORDS + w_start) * TOP_C;
+                threadgroup uint *sh_khi_w = sh_khi + warp * TOP_C_PAD;
+                {khi_load_loop}
+            """
+            hi_dot_code = """
+                threadgroup const float *qs_hi_ptr = sh_qs_hi + ks * G_HEADS * TOP_C_PAD;
+                for (uint hc4 = 0u; hc4 < (TOP_C_PAD / 8u); ++hc4) {
+                    uint hc = hc4 * 8u + lane_half * 4u;
+                    uint4 phi4 = *(threadgroup const uint4 *)(sh_khi_w + hc);
+                    uint4 h4 = (phi4 >> uint4(k_shift)) & uint4(3u);
+                    float4 h4f = float4(h4);
+                    for (uint g = 0u; g < G_HEADS; ++g) {
+                        float4 qshi4 = *(threadgroup const float4 *)(qs_hi_ptr + g * TOP_C_PAD + hc);
+                        score[g] += metal::dot(qshi4, h4f);
+                    }
+                }
+            """
+    else:
+        hi_decl = ""
+        hi_load_blk = ""
+        hi_dot_code = ""
+
+    if head_dim == 128:
+        kq_load_code = """
+            for (uint wk = 0u; wk < W_K_COUNT; ++wk) {
+                uint kw_off = (k_blk * K_WORDS + w_start + wk) * HEAD_DIM;
+                *(threadgroup uint4 *)(sh_warp_u + wk * KQ_STRIDE + lane * 4u) =
+                    *(device const uint4 *)(Kq + kw_off + lane * 4u);
+            }
+        """
+        v_unpack_expr = f"""{fvec}(
+                        float(v_raw & V_MASK),
+                        float((v_raw >> V_BITS) & V_MASK),
+                        float((v_raw >> (2u * V_BITS)) & V_MASK),
+                        float((v_raw >> (3u * V_BITS)) & V_MASK)
+                    )"""
+    else:
+        kq_load_code = """
+            for (uint wk = 0u; wk < W_K_COUNT; ++wk) {
+                uint kw_off = (k_blk * K_WORDS + w_start + wk) * HEAD_DIM;
+                if (lane < 16u) {
+                    *(threadgroup uint4 *)(sh_warp_u + wk * KQ_STRIDE + lane * 4u) =
+                        *(device const uint4 *)(Kq + kw_off + lane * 4u);
+                }
+            }
+        """
+        v_unpack_expr = f"{fvec}(float(v_raw & V_MASK), float((v_raw >> V_BITS) & V_MASK))"
+
+    vq_load_code = """
+        for (uint u4_i = lane; u4_i < V_TOT_U4; u4_i += 32u) {
+            uint g_dl = u4_i / V_GRP_U4;
+            uint u4_in = u4_i % V_GRP_U4;
+            uint vq_off = ((kv_blk * NV_GRPS + g_dl) * 64u + tok_base) * V_WORDS + u4_in * 4u;
+            *(threadgroup uint4 *)(sh_warp_u + g_dl * VQ_STRIDE + u4_in * 4u) =
+                *(device const uint4 *)(Vq + vq_off);
+        }
+    """
+
+    if n_v_groups == 1:
+        v_bias_code = """
+            float vb_reg = (lane < 16u) ? float(Vb[kv_blk * 64u + tok_base + lane]) : 0.0f;
+            if (lane < 16u) {
+                sh_vs[warp][0][lane] = float(Vs[kv_blk * 64u + tok_base + lane]);
+            }
+            for (uint g = 0u; g < G_HEADS; ++g) {
+                float pb = (lane < 16u) ? (sh_p[warp][g][lane] * vb_reg) : 0.0f;
+                float b_blk = metal::simd_sum(pb);
+                b_acc[g] = b_acc[g] * alpha[g] + b_blk;
+            }
+        """
+    elif n_v_groups == 2:
+        v_bias_code = """
+            uint t_gd = lane & 15u;
+            uint vb_idx = (kv_blk * 2u + my_gd) * 64u + tok_base + t_gd;
+            sh_vs[warp][my_gd][t_gd] = float(Vs[vb_idx]);
+            float vb_reg = float(Vb[vb_idx]);
+            for (uint g = 0u; g < G_HEADS; ++g) {
+                float pb = sh_p[warp][g][t_gd] * vb_reg;
+                pb += metal::simd_shuffle_xor(pb, 1u);
+                pb += metal::simd_shuffle_xor(pb, 2u);
+                pb += metal::simd_shuffle_xor(pb, 4u);
+                pb += metal::simd_shuffle_xor(pb, 8u);
+                b_acc[g] = b_acc[g] * alpha[g] + pb;
+            }
+        """
+    else:
+        v_bias_code = """
+            float b_step[G_HEADS];
+            for (uint g = 0u; g < G_HEADS; ++g) { b_step[g] = 0.0f; }
+            for (uint ts = 0u; ts < 16u; ts += 8u) {
+                uint t_gd = ts + (lane & 7u);
+                uint vb_idx = (kv_blk * 4u + my_gd) * 64u + tok_base + t_gd;
+                sh_vs[warp][my_gd][t_gd] = float(Vs[vb_idx]);
+                float vb_reg = float(Vb[vb_idx]);
+                for (uint g = 0u; g < G_HEADS; ++g) {
+                    float pb = sh_p[warp][g][t_gd] * vb_reg;
+                    pb += metal::simd_shuffle_xor(pb, 1u);
+                    pb += metal::simd_shuffle_xor(pb, 2u);
+                    pb += metal::simd_shuffle_xor(pb, 4u);
+                    b_step[g] += pb;
+                }
+            }
+            for (uint g = 0u; g < G_HEADS; ++g) {
+                b_acc[g] = b_acc[g] * alpha[g] + b_step[g];
+            }
+        """
+
+    if gqa_ratio >= 4:
+        # sh_q holds 2 * G_HEADS * HEAD_DIM bytes >= 8 * HEAD_DIM bytes == 2 * HEAD_DIM floats
+        end_reduce_code = f"""
+            threadgroup float *sh_o0 = (threadgroup float *)sh_scratch;
+            threadgroup float *sh_o1 = (threadgroup float *)sh_q;
+            for (uint g = 0u; g < G_HEADS; g += 2u) {{
+                bool has_g1 = (g + 1u) < G_HEADS;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                *(threadgroup {fvec} *)(sh_o0 + warp * HEAD_DIM + lane * D_PER_LANE) = o_v[g] + b_acc[g];
+                if (has_g1) {{
+                    *(threadgroup {fvec} *)(sh_o1 + warp * HEAD_DIM + lane * D_PER_LANE) = o_v[g + 1u] + b_acc[g + 1u];
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (warp == 0u || (warp == 1u && has_g1)) {{
+                    uint hg = g + warp;
+                    threadgroup float *sh_src = (warp == 0u) ? sh_o0 : sh_o1;
+                    float m0 = sh_m[0][hg], m1 = sh_m[1][hg];
+                    float l0 = sh_l[0][hg], l1 = sh_l[1][hg];
+                    float m_tot = -INFINITY;
+                    if (l0 > 0.0f) m_tot = metal::max(m_tot, m0);
+                    if (l1 > 0.0f) m_tot = metal::max(m_tot, m1);
+                    float l_tot = 0.0f;
+                    {fvec} acc = {fvec}(0.0f);
+                    if (l0 > 0.0f) {{
+                        float sc0 = metal::fast::exp2(m0 - m_tot);
+                        l_tot += l0 * sc0;
+                        acc += *(threadgroup const {fvec} *)(sh_src + 0u * HEAD_DIM + lane * D_PER_LANE) * sc0;
+                    }}
+                    if (l1 > 0.0f) {{
+                        float sc1 = metal::fast::exp2(m1 - m_tot);
+                        l_tot += l1 * sc1;
+                        acc += *(threadgroup const {fvec} *)(sh_src + 1u * HEAD_DIM + lane * D_PER_LANE) * sc1;
+                    }}
+                    uint bh_q = bh_kv * G_HEADS + hg;
+                    uint p_idx = bh_q * n_splits + split_idx;
+                    if (lane == 0u) {{
+                        PartM[p_idx] = m_tot;
+                        PartL[p_idx] = l_tot;
+                    }}
+                    *(device {fvec} *)(PartO + p_idx * HEAD_DIM + lane * D_PER_LANE) = acc;
+                }}
+            }}
+        """
+    else:
+        end_reduce_code = f"""
+            threadgroup float *sh_o = (threadgroup float *)sh_scratch;
+            for (uint g = 0u; g < G_HEADS; ++g) {{
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                *(threadgroup {fvec} *)(sh_o + warp * HEAD_DIM + lane * D_PER_LANE) = o_v[g] + b_acc[g];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (warp == 0u) {{
+                    float m_tot = -INFINITY;
+                    for (uint w = 0u; w < N_WARPS; ++w) {{
+                        if (sh_l[w][g] > 0.0f) {{
+                            m_tot = metal::max(m_tot, sh_m[w][g]);
+                        }}
+                    }}
+                    float l_tot = 0.0f;
+                    {fvec} acc = {fvec}(0.0f);
+                    for (uint w = 0u; w < N_WARPS; ++w) {{
+                        if (sh_l[w][g] > 0.0f) {{
+                            float sc = metal::fast::exp2(sh_m[w][g] - m_tot);
+                            l_tot += sh_l[w][g] * sc;
+                            acc += *(threadgroup const {fvec} *)(sh_o + w * HEAD_DIM + lane * D_PER_LANE) * sc;
+                        }}
+                    }}
+                    uint bh_q = bh_kv * G_HEADS + g;
+                    uint p_idx = bh_q * n_splits + split_idx;
+                    if (lane == 0u) {{
+                        PartM[p_idx] = m_tot;
+                        PartL[p_idx] = l_tot;
+                    }}
+                    *(device {fvec} *)(PartO + p_idx * HEAD_DIM + lane * D_PER_LANE) = acc;
+                }}
+            }}
+        """
+
+    sh_t = "half" if is_fp16 else "float"
+    sh_vec = "half4" if is_fp16 else "float4"
+    glob_vec = "half4" if is_fp16 else ("bfloat4" if sh_kind == "bf16" else "float4")
+    sh_load_conv = "" if is_fp16 else "float4"
+
+    if use_pre_qs:
+        k_sram_decl = """
+        threadgroup float4 sh_qs_buf[G_HEADS * (HEAD_DIM / 4u)];
+        threadgroup float sh_warp_base[N_WARPS][G_HEADS];
+        threadgroup float *sh_qs = (threadgroup float *)sh_qs_buf;
+        """
+        k_sram_prep = """
+                if (ss == 0u || K_GROUP_SIZE == 32u) {
+                    uint k_blk_grp = kv_blk * K_SUB + ((K_GROUP_SIZE == 64u) ? 0u : ss);
+                    float my_b[G_HEADS];
+                    for (uint g = 0u; g < G_HEADS; ++g) { my_b[g] = 0.0f; }
+                    for (uint ch = lid; ch < HEAD_DIM; ch += 64u) {
+                        uint s_idx = k_blk_grp * HEAD_DIM + ch;
+                        float ks_v = float(Ks[s_idx]);
+                        float kb_v = float(Kb[s_idx]);
+                        for (uint g = 0u; g < G_HEADS; ++g) {
+                            float q_v = float(sh_q[g * HEAD_DIM + ch]);
+                            sh_qs[g * HEAD_DIM + ch] = q_v * ks_v;
+                            my_b[g] += q_v * kb_v;
+                        }
+                    }
+                    for (uint g = 0u; g < G_HEADS; ++g) {
+                        float bs = metal::simd_sum(my_b[g]);
+                        if (lane == 0u) { sh_warp_base[warp][g] = bs; }
+                    }
+                }
+        """
+        k_prep_barrier = """
+                if (ss == 0u || K_GROUP_SIZE == 32u) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                } else {
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
+        """
+        k_dot_code = """
+                float score[G_HEADS];
+                for (uint g = 0u; g < G_HEADS; ++g) {
+                    score[g] = (lane_half == 0u) ? (sh_warp_base[0][g] + sh_warp_base[1][g]) : 0.0f;
+                }
+                threadgroup const uint *kq_ptr = sh_warp_u + w_idx * KQ_STRIDE;
+                for (uint c4 = 0u; c4 < (HEAD_DIM / 8u); ++c4) {
+                    uint ch = c4 * 8u + lane_half * 4u;
+                    uint4 pk4 = *(threadgroup const uint4 *)(kq_ptr + ch);
+                    uint4 u4 = (pk4 >> uint4(k_shift)) & uint4(K_MASK);
+                    float4 k_u = float4(u4);
+                    for (uint g = 0u; g < G_HEADS; ++g) {
+                        float4 qks4 = *(threadgroup const float4 *)(sh_qs + g * HEAD_DIM + ch);
+                        score[g] += metal::dot(qks4, k_u);
+                    }
+                }
+        """
+        ss_end_barrier = """
+                if (ss == SUB_STEPS - 1u || K_GROUP_SIZE == 32u) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                } else {
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
+        """
+    else:
+        k_sram_decl = f"""
+        threadgroup float4 sh_ks_buf[(K_SUB * HEAD_DIM * sizeof({sh_t}) + 15u) / 16u];
+        threadgroup float4 sh_kb_buf[(K_SUB * HEAD_DIM * sizeof({sh_t}) + 15u) / 16u];
+        threadgroup {sh_t} *sh_ks = (threadgroup {sh_t} *)sh_ks_buf;
+        threadgroup {sh_t} *sh_kb = (threadgroup {sh_t} *)sh_kb_buf;
+        """
+        k_sram_prep = f"""
+                if (ss == 0u) {{
+                    for (uint idx4 = lid * 4u; idx4 < K_SUB * HEAD_DIM; idx4 += {tg_threads * 4}u) {{
+                        uint ks_i = idx4 / HEAD_DIM;
+                        uint ch_i = idx4 % HEAD_DIM;
+                        uint s_idx = (kv_blk * K_SUB + ks_i) * HEAD_DIM + ch_i;
+                        *(threadgroup {sh_vec} *)(sh_ks + idx4) = {sh_load_conv}(*(device const {glob_vec} *)(Ks + s_idx));
+                        *(threadgroup {sh_vec} *)(sh_kb + idx4) = {sh_load_conv}(*(device const {glob_vec} *)(Kb + s_idx));
+                    }}
+                }}
+        """
+        k_prep_barrier = """
+                if (ss == 0u) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                } else {
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
+        """
+        k_dot_code = f"""
+                float score[G_HEADS];
+                for (uint g = 0u; g < G_HEADS; ++g) {{
+                    score[g] = 0.0f;
+                }}
+                threadgroup const uint *kq_ptr = sh_warp_u + w_idx * KQ_STRIDE;
+                threadgroup const {sh_t} *ks_ptr = sh_ks + ks * HEAD_DIM;
+                threadgroup const {sh_t} *kb_ptr = sh_kb + ks * HEAD_DIM;
+                for (uint c4 = 0u; c4 < (HEAD_DIM / 8u); ++c4) {{
+                    uint ch = c4 * 8u + lane_half * 4u;
+                    uint4 pk4 = *(threadgroup const uint4 *)(kq_ptr + ch);
+                    float4 ks4 = float4(*(threadgroup const {sh_vec} *)(ks_ptr + ch));
+                    float4 kb4 = float4(*(threadgroup const {sh_vec} *)(kb_ptr + ch));
+                    uint4 u4 = (pk4 >> uint4(k_shift)) & uint4(K_MASK);
+                    float4 k_deq = float4(u4) * ks4 + kb4;
+                    for (uint g = 0u; g < G_HEADS; ++g) {{
+                        float4 q4 = float4(*(threadgroup const {sh_vec} *)(sh_q + g * HEAD_DIM + ch));
+                        score[g] += metal::dot(q4, k_deq);
+                    }}
+                }}
+        """
+        ss_end_barrier = """
+                if (ss == SUB_STEPS - 1u) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                } else {
+                    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                }
+        """
+
+    source = f"""
+        constexpr uint HEAD_DIM = {head_dim}u;
+        constexpr uint N_WARPS = {n_warps}u;
+        constexpr uint SUB_STEPS = {sub_steps}u;
+        constexpr uint BITS = {bits}u;
+        constexpr uint G_HEADS = {gqa_ratio}u;
+        constexpr uint K_GROUP_SIZE = {k_group_size}u;
+        constexpr uint K_SUB = {k_sub}u;
+        constexpr uint K_WORDS = {k_words}u;
+        constexpr uint K_PACKS = {k_packs}u;
+        constexpr uint K_MASK = {k_mask}u;
+        constexpr uint W_K_COUNT = {w_k_count}u;
+        constexpr uint V_BITS = {v_b}u;
+        constexpr uint V_WORDS = {v_words}u;
+        constexpr uint V_MASK = {v_mask}u;
+        constexpr uint NV_GRPS = {n_v_groups}u;
+        constexpr uint V_GRP_U4 = {v_grp_u4}u;
+        constexpr uint V_TOT_U4 = {v_tot_u4}u;
+        constexpr uint D_PER_LANE = {d_per_lane}u;
+        constexpr uint TOP_C = {top_c}u;
+        constexpr uint TOP_C_PAD = {top_c_pad}u;
+        constexpr uint KQ_STRIDE = {kq_stride}u;
+        constexpr uint VQ_STRIDE = {vq_stride}u;
+        constexpr uint SCRATCH_PER_WARP = {scratch_per_warp}u;
+
+        uint n_blocks = info[0];
+        uint cap_blocks = info[1];
+        uint n_splits = info[3];
+        float scale_log2 = scale_buf[0];
+
+        uint split_idx = threadgroup_position_in_grid.x;
+        uint bh_kv = threadgroup_position_in_grid.y;
+
+        uint lid = thread_position_in_threadgroup.x;
+        uint warp = lid >> 5;
+        uint lane = lid & 31u;
+        uint tok = lane >> 1;
+        uint lane_half = lane & 1u;
+
+        uint lanes_per_grp = 32u / NV_GRPS;
+        uint my_gd = lane / lanes_per_grp;
+        uint c_in_grp = (lane % lanes_per_grp) * D_PER_LANE;
+        uint my_bit = c_in_grp * V_BITS;
+        uint my_wv = my_bit >> 5;
+        uint my_vshift = my_bit & 31u;
+
+        threadgroup float4 sh_q_buf[(G_HEADS * HEAD_DIM * sizeof({sh_t}) + 15u) / 16u];
+        {k_sram_decl}
+        threadgroup uint4 sh_scratch_buf[(N_WARPS * SCRATCH_PER_WARP + 3u) / 4u];
+        threadgroup float sh_p[N_WARPS][G_HEADS][16];
+        threadgroup float sh_vs[N_WARPS][NV_GRPS][16];
+        threadgroup float sh_m[N_WARPS][G_HEADS];
+        threadgroup float sh_l[N_WARPS][G_HEADS];
+        threadgroup {sh_t} *sh_q = (threadgroup {sh_t} *)sh_q_buf;
+        threadgroup uint *sh_scratch = (threadgroup uint *)sh_scratch_buf;
+        threadgroup uint *sh_warp_u = sh_scratch + warp * SCRATCH_PER_WARP;
+        {hi_decl}
+
+        uint q_base = bh_kv * G_HEADS * HEAD_DIM;
+        for (uint idx4 = lid * 4u; idx4 < G_HEADS * HEAD_DIM; idx4 += {tg_threads * 4}u) {{
+            *(threadgroup {sh_vec} *)(sh_q + idx4) = {sh_load_conv}(*(device const {glob_vec} *)(Qf + q_base + idx4));
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint chunk = (n_blocks + n_splits - 1u) / n_splits;
+        uint blk_start = split_idx * chunk;
+        uint blk_end = min(blk_start + chunk, n_blocks);
+
+        float m_w[G_HEADS];
+        float l_w[G_HEADS];
+        float b_acc[G_HEADS];
+        {fvec} o_v[G_HEADS];
+        for (uint g = 0u; g < G_HEADS; ++g) {{
+            m_w[g] = -INFINITY;
+            l_w[g] = 0.0f;
+            b_acc[g] = 0.0f;
+            o_v[g] = {fvec}(0.0f);
+        }}
+
+        uint kv_base = bh_kv * cap_blocks;
+        uint w_idx = (W_K_COUNT == 1u) ? 0u : (tok >> 3);
+        uint k_shift = (W_K_COUNT == 1u) ? (tok * 2u) : ((tok & 7u) * 4u);
+
+        for (uint blk = blk_start; blk < blk_end; ++blk) {{
+            uint kv_blk = kv_base + blk;
+            for (uint ss = 0u; ss < SUB_STEPS; ++ss) {{
+                uint tok_base = (ss * N_WARPS + warp) * 16u;
+                uint ks = tok_base / K_GROUP_SIZE;
+                uint k_blk = kv_blk * K_SUB + ks;
+                uint w_start = (tok_base % K_GROUP_SIZE) / K_PACKS;
+
+                {k_sram_prep}
+                {kq_load_code}
+                {hi_load_blk}
+                {k_prep_barrier}
+
+                {k_dot_code}
+                {hi_dot_code}
+
+                float alpha[G_HEADS];
+                for (uint g = 0u; g < G_HEADS; ++g) {{
+                    float sc_tok = (score[g] + metal::simd_shuffle_xor(score[g], 1u)) * scale_log2;
+                    float m_blk = metal::simd_max(sc_tok);
+                    float m_new = metal::max(m_w[g], m_blk);
+                    float al = (l_w[g] > 0.0f) ? metal::fast::exp2(m_w[g] - m_new) : 0.0f;
+                    alpha[g] = al;
+                    float p = metal::fast::exp2(sc_tok - m_new);
+                    float l_blk = metal::simd_sum((lane_half == 0u) ? p : 0.0f);
+                    m_w[g] = m_new;
+                    l_w[g] = l_w[g] * al + l_blk;
+                    if (lane_half == 0u) {{
+                        sh_p[warp][g][tok] = p;
+                    }}
+                }}
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                {v_bias_code}
+                {vq_load_code}
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                for (uint g = 0u; g < G_HEADS; ++g) {{
+                    o_v[g] *= alpha[g];
+                }}
+                for (uint t = 0u; t < 16u; ++t) {{
+                    float st = sh_vs[warp][my_gd][t];
+                    uint v_base_u = my_gd * VQ_STRIDE + t * V_WORDS + my_wv;
+                    uint vp = sh_warp_u[v_base_u];
+                    uint v_raw = vp >> my_vshift;
+                    if (V_BITS == 3u && my_vshift > (32u - D_PER_LANE * 3u)) {{
+                        v_raw |= (sh_warp_u[v_base_u + 1u] << (32u - my_vshift));
+                    }}
+                    {fvec} v_deq = {v_unpack_expr} * st;
+                    for (uint g = 0u; g < G_HEADS; ++g) {{
+                        o_v[g] += sh_p[warp][g][t] * v_deq;
+                    }}
+                }}
+                {ss_end_barrier}
+            }}
+        }}
+
+        if (lane == 0u) {{
+            for (uint g = 0u; g < G_HEADS; ++g) {{
+                sh_m[warp][g] = m_w[g];
+                sh_l[warp][g] = l_w[g];
+            }}
+        }}
+        {end_reduce_code}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_gqa_stage1_v14_d{head_dim}_b{bits}_vb{v_b}_kg{k_group_size}_vg{v_gs}_tc{top_c}_g{gqa_ratio}_{sh_kind}",
+        input_names=["Qf", "Kq", "Ks", "Kb", "Khi_q", "Khi_idx", "Vq", "Vs", "Vb", "info", "scale_buf"],
+        output_names=["PartO", "PartM", "PartL"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_GQA_STAGE1_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_reduce_and_residual_kernel(
+    head_dim: int,
+    has_splits: bool = True,
+    has_sinks: bool = False,
+    dtype_tag: str = "fp32",
+):
+    """4-warp parallel Split-K reduction with exact FP16/BF16 attention-sink and residual-tail fusion."""
+    dt_kind = dtype_tag if dtype_tag in ("fp16", "bf16", "fp32") else "fp32"
+    key = (head_dim, bool(has_splits), bool(has_sinks), dt_kind)
+    if key in _KIVI_REDUCE_CACHE:
+        return _KIVI_REDUCE_CACHE[key]
+
+    d_per_lane = head_dim // 32
+    fvec = f"float{d_per_lane}"
+    gvec = f"half{d_per_lane}" if dt_kind == "fp16" else (f"bfloat{d_per_lane}" if dt_kind == "bf16" else fvec)
+    n_warps = 4 if (has_splits or has_sinks) else 1
+
+    def _emit_fp_loop(k_buf: str, v_buf: str, len_var: str, cap_var: str) -> str:
+        return f"""
+        if ({len_var} > 0u) {{
+            uint kv_base = bh_kv * {cap_var} * HEAD_DIM + lane_base;
+            for (uint t = warp; t < {len_var}; t += N_WARPS) {{
+                uint kv_off = kv_base + t * HEAD_DIM;
+                {fvec} k_reg = {fvec}(*(device const {gvec} *)({k_buf} + kv_off));
+                {fvec} v_reg = {fvec}(*(device const {gvec} *)({v_buf} + kv_off));
+                float score = metal::simd_sum(metal::dot(q_reg, k_reg)) * scale_log2;
+                float m_new = metal::max(m_w, score);
+                float alpha = (l_w > 0.0f) ? metal::fast::exp2(m_w - m_new) : 0.0f;
+                float p = metal::fast::exp2(score - m_new);
+                m_w = m_new;
+                l_w = l_w * alpha + p;
+                acc = acc * alpha + p * v_reg;
+            }}
+        }}
+        """
+
+    split_reduce_code = (
+        f"""
+        for (uint s = warp; s < n_splits; s += N_WARPS) {{
+            float lv = PartL[base + s];
+            if (lv > 0.0f) {{
+                float ms = PartM[base + s];
+                float m_new = metal::max(m_w, ms);
+                float alpha = (l_w > 0.0f) ? metal::fast::exp2(m_w - m_new) : 0.0f;
+                float sc = metal::fast::exp2(ms - m_new);
+                m_w = m_new;
+                l_w = l_w * alpha + lv * sc;
+                uint po_off = (base + s) * HEAD_DIM + lane_base;
+                acc = acc * alpha + (*(device const {fvec} *)(PartO + po_off)) * sc;
+            }}
+        }}
+        """
+        if has_splits
+        else ""
+    )
+    sink_code = _emit_fp_loop("Ksink", "Vsink", "sink_len", "sink_cap") if has_sinks else ""
+    res_code = _emit_fp_loop("Kres", "Vres", "res_len", "res_cap")
+    q_load_cond = "(sink_len > 0u || res_len > 0u)" if has_sinks else "(res_len > 0u)"
+
+    if n_warps > 1:
+        finalize_code = f"""
+        threadgroup float sh_m[N_WARPS];
+        threadgroup float sh_l[N_WARPS];
+        threadgroup float4 sh_o_buf[N_WARPS * (HEAD_DIM / 4u)];
+        threadgroup float *sh_o = (threadgroup float *)sh_o_buf;
+        if (lane == 0u) {{
+            sh_m[warp] = m_w;
+            sh_l[warp] = l_w;
+        }}
+        *(threadgroup {fvec} *)(sh_o + warp * HEAD_DIM + lane_base) = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {{
+            float m_glob = -INFINITY;
+            for (uint w = 0u; w < N_WARPS; ++w) {{
+                if (sh_l[w] > 0.0f) {{
+                    m_glob = metal::max(m_glob, sh_m[w]);
+                }}
+            }}
+            float l_glob = 0.0f;
+            {fvec} acc_tot = {fvec}(0.0f);
+            for (uint w = 0u; w < N_WARPS; ++w) {{
+                if (sh_l[w] > 0.0f) {{
+                    float sc = metal::fast::exp2(sh_m[w] - m_glob);
+                    l_glob += sh_l[w] * sc;
+                    acc_tot += (*(threadgroup const {fvec} *)(sh_o + w * HEAD_DIM + lane_base)) * sc;
+                }}
+            }}
+            float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+            *(device {gvec} *)(Out + bh_q * HEAD_DIM + lane_base) = {gvec}(acc_tot * inv_l);
+        }}
+        """
+    else:
+        finalize_code = f"""
+        float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+        *(device {gvec} *)(Out + bh_q * HEAD_DIM + lane_base) = {gvec}(acc * inv_l);
+        """
+
+    source = f"""
+        constexpr uint HEAD_DIM = {head_dim}u;
+        constexpr uint D_PER_LANE = {d_per_lane}u;
+        constexpr uint N_WARPS = {n_warps}u;
+
+        uint bh_q = threadgroup_position_in_grid.y;
+        uint lid = thread_position_in_threadgroup.x;
+        uint warp = lid >> 5;
+        uint lane = lid & 31u;
+        uint lane_base = lane * D_PER_LANE;
+
+        uint res_len = info[0];
+        uint res_cap = info[1];
+        uint gqa_ratio = info[2];
+        uint n_splits = info[3];
+        uint sink_len = info[4];
+        uint sink_cap = info[5];
+        float scale_log2 = scale_buf[0];
+
+        uint bh_kv = bh_q / gqa_ratio;
+        uint base = bh_q * n_splits;
+        float m_w = -INFINITY;
+        float l_w = 0.0f;
+        {fvec} acc = {fvec}(0.0f);
+        {split_reduce_code}
+
+        {fvec} q_reg = {fvec}(0.0f);
+        if ({q_load_cond}) {{
+            q_reg = {fvec}(*(device const {gvec} *)(Qf + bh_q * HEAD_DIM + lane_base));
+        }}
+        {sink_code}
+        {res_code}
+        {finalize_code}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_reduce_res_v14_d{head_dim}_hs{int(has_splits)}_hk{int(has_sinks)}_{dt_kind}",
+        input_names=["PartO", "PartM", "PartL", "Qf", "Ksink", "Vsink", "Kres", "Vres", "info", "scale_buf"],
+        output_names=["Out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_REDUCE_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_flash_prefill_kernel(
+    head_dim: int,
+    bits: int,
+    k_group_size: int = 64,
+    top_c: int = 0,
+    v_group_size: int = 64,
+    v_bits: Optional[int] = None,
+):
+    """Compile zero-materialization online-softmax Flash-KIVI Metal kernel for chunked prefill (L_q >= 1)."""
+    v_gs = int(v_group_size)
+    v_b = int(bits if v_bits is None else v_bits)
+    key = (int(head_dim), int(bits), int(k_group_size), int(top_c), v_gs, v_b)
+    if key in _KIVI_FLASH_PREFILL_CACHE:
+        return _KIVI_FLASH_PREFILL_CACHE[key]
+
+    if head_dim not in (64, 128):
+        raise ValueError(f"head_dim must be 64 or 128 for Metal Flash-KIVI prefill, got {head_dim}")
+    if bits not in (2, 4):
+        raise ValueError(f"bits must be 2 or 4, got {bits}")
+    if 64 % k_group_size != 0 or (k_group_size * bits) % 32 != 0:
+        raise ValueError(f"Unsupported k_group_size={k_group_size} for bits={bits}")
+    if v_gs not in (32, 64, 128) or v_b not in (2, 3, 4) or (v_gs * v_b) % 32 != 0 or head_dim % v_gs != 0:
+        raise ValueError(f"Unsupported v_group_size={v_group_size} for v_bits={v_b}, head_dim={head_dim}")
+
+    c_dim = head_dim // 32
+    k_sub = 64 // k_group_size
+    k_words = (k_group_size * bits) // 32
+    k_packs = 32 // bits
+    k_mask = (1 << bits) - 1
+    w_k_tile = 16 // k_packs
+
+    v_words = (v_gs * v_b) // 32
+    v_packs = 32 // v_b
+    v_mask = (1 << v_b) - 1
+    n_v_groups = head_dim // v_gs
+    v_tile_words = 16 * n_v_groups * v_words
+
+    if top_c > 0:
+        hi_k_add = """
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint hc = lid; hc < TOP_C; hc += 128u) {
+                uint ch = (uint)Khi_idx[kv_blk * TOP_C + hc];
+                float ksc4 = 4.0f * float(Ks[k_blk * HEAD_DIM + ch]);
+                uint phi = Khi_q[(k_blk * K_WORDS + w_start) * TOP_C + hc];
+                for (uint tok_l = 0u; tok_l < 16u; ++tok_l) {
+                    sh_k[tok_l * HEAD_DIM + ch] += ksc4 * float(phi & 3u);
+                    phi >>= 2u;
+                }
+            }
+        """
+    else:
+        hi_k_add = ""
+
+    def _emit_flash_fp_loop(k_buf: str, v_buf: str, len_var: str, cap_var: str, base_pos: str) -> str:
+        return f"""
+        if ({len_var} > 0u && ({base_pos}) <= q_max_pos) {{
+            uint fp_kv_off = bh_kv * {cap_var} * HEAD_DIM;
+            for (uint r0 = 0u; r0 < {len_var}; r0 += 16u) {{
+                uint tile_pos = ({base_pos}) + r0;
+                if (tile_pos > q_max_pos) break;
+                uint r_cnt = min(16u, {len_var} - r0);
+                for (uint idx = lid; idx < r_cnt * HEAD_DIM; idx += 128u) {{
+                    uint tok_l = idx / HEAD_DIM;
+                    uint d = idx - tok_l * HEAD_DIM;
+                    uint g_off = fp_kv_off + (r0 + tok_l) * HEAD_DIM + d;
+                    sh_k[idx] = float({k_buf}[g_off]);
+                    sh_v[idx] = float({v_buf}[g_off]);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (q_valid && tile_pos <= q_pos) {{
+                    uint valid_j = min(r_cnt, (q_pos - tile_pos) + 1u);
+                    float tile_s[16];
+                    float m_tile = -INFINITY;
+                    for (uint j = 0u; j < valid_j; ++j) {{
+                        float d_sum = 0.0f;
+                        uint k_row = j * HEAD_DIM + lane;
+                        for (uint c = 0u; c < C_DIM; ++c) {{
+                            d_sum += q_c[c] * sh_k[k_row + c * 32u];
+                        }}
+                        float sc = metal::simd_sum(d_sum) * scale_log2;
+                        tile_s[j] = sc;
+                        m_tile = metal::max(m_tile, sc);
+                    }}
+                    float m_new = metal::max(m_w, m_tile);
+                    float alpha = (l_w > 0.0f) ? metal::fast::exp2(m_w - m_new) : 0.0f;
+                    for (uint c = 0u; c < C_DIM; ++c) {{
+                        o_v[c] *= alpha;
+                    }}
+                    float l_tile = 0.0f;
+                    for (uint j = 0u; j < valid_j; ++j) {{
+                        float p = metal::fast::exp2(tile_s[j] - m_new);
+                        l_tile += p;
+                        uint v_row = j * HEAD_DIM + lane;
+                        for (uint c = 0u; c < C_DIM; ++c) {{
+                            o_v[c] += p * sh_v[v_row + c * 32u];
+                        }}
+                    }}
+                    m_w = m_new;
+                    l_w = l_w * alpha + l_tile;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+        """
+
+    sink_fp_loop = _emit_flash_fp_loop("Ksink", "Vsink", "sink_len", "sink_cap", "0u")
+    res_fp_loop = _emit_flash_fp_loop("Kres", "Vres", "res_len", "residual_len", "res_base_pos")
+
+    source = f"""
+        constexpr uint HEAD_DIM = {head_dim}u;
+        constexpr uint BITS = {bits}u;
+        constexpr uint K_GROUP_SIZE = {k_group_size}u;
+        constexpr uint K_SUB = {k_sub}u;
+        constexpr uint K_WORDS = {k_words}u;
+        constexpr uint K_PACKS = {k_packs}u;
+        constexpr uint K_MASK = {k_mask}u;
+        constexpr uint W_K_TILE = {w_k_tile}u;
+        constexpr uint V_BITS = {v_b}u;
+        constexpr uint V_WORDS = {v_words}u;
+        constexpr uint V_PACKS = {v_packs}u;
+        constexpr uint V_MASK = {v_mask}u;
+        constexpr uint NV_GRPS = {n_v_groups}u;
+        constexpr uint V_GROUP_SIZE = {v_gs}u;
+        constexpr uint V_TILE_WORDS = {v_tile_words}u;
+        constexpr uint TOP_C = {top_c}u;
+        constexpr uint C_DIM = {c_dim}u;
+
+        uint L_q = info[0];
+        uint q_offset = info[1];
+        uint n_blocks = info[2];
+        uint cap_blocks = info[3];
+        uint res_len = info[4];
+        uint residual_len = info[5];
+        uint gqa_ratio = info[6];
+        uint sink_len = info[7];
+        uint sink_cap = info[8];
+        float scale_log2 = scale_buf[0];
+
+        uint lid = thread_position_in_threadgroup.x;
+        uint warp = lid >> 5;
+        uint lane = lid & 31u;
+
+        uint tg_q_base = threadgroup_position_in_grid.y * 4u;
+        uint bh_q = threadgroup_position_in_grid.z;
+        uint bh_kv = bh_q / gqa_ratio;
+
+        uint q_idx = tg_q_base + warp;
+        bool q_valid = (q_idx < L_q);
+        uint q_pos = q_offset + q_idx;
+        uint q_max_idx = (L_q > tg_q_base) ? min(4u, L_q - tg_q_base) : 1u;
+        uint q_max_pos = q_offset + tg_q_base + q_max_idx - 1u;
+
+        float q_c[C_DIM];
+        float o_v[C_DIM];
+        for (uint c = 0u; c < C_DIM; ++c) {{
+            uint ch = c * 32u + lane;
+            q_c[c] = q_valid ? float(Q[(bh_q * L_q + q_idx) * HEAD_DIM + ch]) : 0.0f;
+            o_v[c] = 0.0f;
+        }}
+        float m_w = -INFINITY;
+        float l_w = 0.0f;
+
+        threadgroup float sh_k[16u * HEAD_DIM];
+        threadgroup float sh_v[16u * HEAD_DIM];
+
+        {sink_fp_loop}
+
+        uint kv_base = bh_kv * cap_blocks;
+        uint blk_limit = (q_max_pos >= sink_len) ? min(n_blocks, ((q_max_pos - sink_len) >> 6) + 1u) : 0u;
+
+        for (uint blk = 0u; blk < blk_limit; ++blk) {{
+            uint kv_blk = kv_base + blk;
+            uint blk_pos = sink_len + blk * 64u;
+            for (uint t_sub = 0u; t_sub < 4u; ++t_sub) {{
+                uint tile_pos = blk_pos + t_sub * 16u;
+                if (tile_pos > q_max_pos) break;
+
+                uint ks = (t_sub * 16u) / K_GROUP_SIZE;
+                uint w_start = ((t_sub * 16u) % K_GROUP_SIZE) / K_PACKS;
+                uint k_blk = kv_blk * K_SUB + ks;
+
+                if (lid < HEAD_DIM) {{
+                    float ksc = float(Ks[k_blk * HEAD_DIM + lid]);
+                    float kbi = float(Kb[k_blk * HEAD_DIM + lid]);
+                    for (uint wi = 0u; wi < W_K_TILE; ++wi) {{
+                        uint pk = Kq[(k_blk * K_WORDS + w_start + wi) * HEAD_DIM + lid];
+                        uint tok_b = wi * K_PACKS;
+                        for (uint u = 0u; u < K_PACKS; ++u) {{
+                            sh_k[(tok_b + u) * HEAD_DIM + lid] = ksc * float(pk & K_MASK) + kbi;
+                            pk >>= BITS;
+                        }}
+                    }}
+                }}
+                {hi_k_add}
+
+                if (V_BITS == 3u) {{
+                    for (uint idx = lid; idx < (16u * HEAD_DIM) / 4u; idx += 128u) {{
+                        uint tok_l = idx / (HEAD_DIM / 4u);
+                        uint d4 = (idx - tok_l * (HEAD_DIM / 4u)) * 4u;
+                        uint g_d = d4 / V_GROUP_SIZE;
+                        uint c_in = d4 - g_d * V_GROUP_SIZE;
+                        uint b0 = c_in * 3u;
+                        uint w_in = b0 >> 5;
+                        uint o0 = b0 & 31u;
+                        uint t = t_sub * 16u + tok_l;
+                        uint vs_idx = (kv_blk * NV_GRPS + g_d) * 64u + t;
+                        float vsc = float(Vs[vs_idx]);
+                        float vbi = float(Vb[vs_idx]);
+                        uint vp0 = Vq[vs_idx * V_WORDS + w_in];
+                        uint vp = (o0 <= 20u) ? (vp0 >> o0) : ((vp0 >> o0) | (Vq[vs_idx * V_WORDS + w_in + 1u] << (32u - o0)));
+                        for (uint u = 0u; u < 4u; ++u) {{
+                            sh_v[tok_l * HEAD_DIM + d4 + u] = vsc * float(vp & 7u) + vbi;
+                            vp >>= 3u;
+                        }}
+                    }}
+                }} else {{
+                    for (uint v_idx = lid; v_idx < V_TILE_WORDS; v_idx += 128u) {{
+                        uint tok_l = v_idx / (NV_GRPS * V_WORDS);
+                        uint rem = v_idx - tok_l * (NV_GRPS * V_WORDS);
+                        uint g_d = rem / V_WORDS;
+                        uint w_in = rem - g_d * V_WORDS;
+                        uint t = t_sub * 16u + tok_l;
+                        uint vs_idx = (kv_blk * NV_GRPS + g_d) * 64u + t;
+                        float vsc = float(Vs[vs_idx]);
+                        float vbi = float(Vb[vs_idx]);
+                        uint vp = Vq[vs_idx * V_WORDS + w_in];
+                        uint d_base = g_d * V_GROUP_SIZE + w_in * V_PACKS;
+                        for (uint u = 0u; u < V_PACKS; ++u) {{
+                            sh_v[tok_l * HEAD_DIM + d_base + u] = vsc * float(vp & V_MASK) + vbi;
+                            vp >>= V_BITS;
+                        }}
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (q_valid && tile_pos <= q_pos) {{
+                    uint valid_j = min(16u, (q_pos - tile_pos) + 1u);
+                    float tile_s[16];
+                    float m_tile = -INFINITY;
+                    for (uint j = 0u; j < valid_j; ++j) {{
+                        float d_sum = 0.0f;
+                        uint k_row = j * HEAD_DIM + lane;
+                        for (uint c = 0u; c < C_DIM; ++c) {{
+                            d_sum += q_c[c] * sh_k[k_row + c * 32u];
+                        }}
+                        float sc = metal::simd_sum(d_sum) * scale_log2;
+                        tile_s[j] = sc;
+                        m_tile = metal::max(m_tile, sc);
+                    }}
+                    float m_new = metal::max(m_w, m_tile);
+                    float alpha = (l_w > 0.0f) ? metal::fast::exp2(m_w - m_new) : 0.0f;
+                    for (uint c = 0u; c < C_DIM; ++c) {{
+                        o_v[c] *= alpha;
+                    }}
+                    float l_tile = 0.0f;
+                    for (uint j = 0u; j < valid_j; ++j) {{
+                        float p = metal::fast::exp2(tile_s[j] - m_new);
+                        l_tile += p;
+                        uint v_row = j * HEAD_DIM + lane;
+                        for (uint c = 0u; c < C_DIM; ++c) {{
+                            o_v[c] += p * sh_v[v_row + c * 32u];
+                        }}
+                    }}
+                    m_w = m_new;
+                    l_w = l_w * alpha + l_tile;
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+
+        uint res_base_pos = sink_len + n_blocks * 64u;
+        {res_fp_loop}
+
+        if (q_valid) {{
+            float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+            for (uint c = 0u; c < C_DIM; ++c) {{
+                Out[(bh_q * L_q + q_idx) * HEAD_DIM + c * 32u + lane] = (T)(o_v[c] * inv_l);
+            }}
+        }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_flash_prefill_v14_d{head_dim}_b{bits}_vb{v_b}_kg{k_group_size}_vg{v_gs}_tc{top_c}",
+        input_names=["Q", "Kq", "Ks", "Kb", "Khi_q", "Khi_idx", "Vq", "Vs", "Vb", "Ksink", "Vsink", "Kres", "Vres", "info", "scale_buf"],
+        output_names=["Out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_FLASH_PREFILL_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_flash_simd_prefill_kernel(
+    head_dim: int,
+    bits: int,
+    k_group_size: int = 64,
+    top_c: int = 0,
+    v_group_size: int = 64,
+    v_bits: Optional[int] = None,
+):
+    """Compile hardware simdgroup_half8x8 -> float32 Flash-KIVI kernel for chunked prefill (L_q >= 8)."""
+    v_gs = int(v_group_size)
+    v_b = int(bits if v_bits is None else v_bits)
+    key = (int(head_dim), int(bits), int(k_group_size), int(top_c), v_gs, v_b)
+    if key in _KIVI_FLASH_SIMD_PREFILL_CACHE:
+        return _KIVI_FLASH_SIMD_PREFILL_CACHE[key]
+
+    if head_dim not in (64, 128):
+        raise ValueError(f"head_dim must be 64 or 128 for SIMD Flash-KIVI prefill, got {head_dim}")
+    if bits not in (2, 4):
+        raise ValueError(f"bits must be 2 or 4, got {bits}")
+    if 64 % k_group_size != 0 or (k_group_size * bits) % 32 != 0:
+        raise ValueError(f"Unsupported k_group_size={k_group_size} for bits={bits}")
+    if v_gs not in (32, 64, 128) or v_b not in (2, 3, 4) or (v_gs * v_b) % 32 != 0 or head_dim % v_gs != 0:
+        raise ValueError(f"Unsupported v_group_size={v_group_size} for v_bits={v_b}, head_dim={head_dim}")
+
+    bk = 32
+    kb_tiles = bk // 8
+    d_tiles = head_dim // 8
+    d_pad = head_dim + 4
+    s_pad = bk + 4
+    cols_per_lane = bk // 4
+
+    k_sub = 64 // k_group_size
+    k_words = (k_group_size * bits) // 32
+    k_packs = 32 // bits
+    k_mask = (1 << bits) - 1
+    w_k_tile = 16 // k_packs
+
+    v_words = (v_gs * v_b) // 32
+    v_packs = 32 // v_b
+    v_mask = (1 << v_b) - 1
+    n_v_groups = head_dim // v_gs
+    v_half_words = 32 * n_v_groups * v_words
+
+    if top_c > 0:
+        hi_k_add = """
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint hc = tid; hc < TOP_C; hc += 128u) {
+                        uint ch = (uint)Khi_idx[kv_blk * TOP_C + hc];
+                        float ksc4 = 4.0f * float(Ks[k_blk * D + ch]);
+                        uint phi = Khi_q[(k_blk * K_WORDS + w_start) * TOP_C + hc];
+                        for (uint tok_l = 0u; tok_l < 16u; ++tok_l) {
+                            float cur_v = (float)KV_buf[(t_sub * 16u + tok_l) * DPAD + ch];
+                            KV_buf[(t_sub * 16u + tok_l) * DPAD + ch] = (half)(cur_v + ksc4 * float(phi & 3u));
+                            phi >>= 2u;
+                        }
+                    }
+        """
+    else:
+        hi_k_add = ""
+
+    header = "#include <metal_simdgroup_matrix>\nusing namespace metal;\n"
+    softmax_and_pv = """
+            uint r = tid >> 2;
+            uint lane4 = tid & 3u;
+            uint q_row = q_start + r;
+            uint j0 = lane4 * COLS_PER_LANE;
+            float l_max = -INFINITY;
+            for (uint off = 0u; off < COLS_PER_LANE; ++off) {
+                uint j = j0 + off;
+                uint k_pos = tile_pos + j;
+                bool valid = (q_row < L_q) && (j < valid_len) && (k_pos <= q_offset + q_row);
+                float sv = valid ? (S_tile_f[r][j] * scale) : -INFINITY;
+                S_tile_f[r][j] = sv;
+                l_max = metal::max(l_max, sv);
+            }
+            part_buf[r][lane4] = l_max;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float m_tilde = metal::max(
+                metal::max(part_buf[r][0], part_buf[r][1]),
+                metal::max(part_buf[r][2], part_buf[r][3])
+            );
+            float m_old = row_m[r];
+            float m_new = metal::max(m_old, m_tilde);
+            float p_reg[COLS_PER_LANE];
+            float l_sum = 0.0f;
+            for (uint off = 0u; off < COLS_PER_LANE; ++off) {
+                uint j = j0 + off;
+                float sv = S_tile_f[r][j];
+                float p = (sv == -INFINITY || m_new == -INFINITY) ? 0.0f : metal::exp(sv - m_new);
+                p_reg[off] = p;
+                l_sum += p;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            part_buf[r][lane4] = l_sum;
+            threadgroup half *S_tile_h = (threadgroup half *)S_tile_f;
+            for (uint off = 0u; off < COLS_PER_LANE; ++off) {
+                S_tile_h[r * SPAD + j0 + off] = (half)p_reg[off];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (lane4 == 0u) {
+                float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : metal::exp(m_old - m_new);
+                float total_sum = part_buf[r][0] + part_buf[r][1] + part_buf[r][2] + part_buf[r][3];
+                row_m[r] = m_new;
+                row_l[r] = alpha * row_l[r] + total_sum;
+                diag_alpha[r][r & 7u] = alpha;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 a_diag;
+            simdgroup_load(a_diag, &diag_alpha[sg * 8u][0], 8);
+            simdgroup_half8x8 p_mat[KB_TILES];
+            for (uint kb = 0u; kb < KB_TILES; ++kb) {
+                simdgroup_load(p_mat[kb], &S_tile_h[sg * 8u * SPAD + kb * 8u], SPAD);
+            }
+            for (uint d8 = 0u; d8 < D_TILES; ++d8) {
+                simdgroup_multiply(o_mat[d8], a_diag, o_mat[d8]);
+                for (uint kb = 0u; kb < KB_TILES; ++kb) {
+                    simdgroup_half8x8 v_sub;
+                    simdgroup_load(v_sub, &KV_buf[kb * 8u * DPAD + d8 * 8u], DPAD);
+                    simdgroup_multiply_accumulate(o_mat[d8], p_mat[kb], v_sub, o_mat[d8]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    """
+
+    def _emit_simd_fp_loop(k_buf: str, v_buf: str, len_var: str, cap_var: str, base_pos: str) -> str:
+        return f"""
+        if ({len_var} > 0u && ({base_pos}) <= q_max_pos) {{
+            uint fp_kv_off = bh_kv * {cap_var} * D;
+            for (uint r0 = 0u; r0 < {len_var}; r0 += BK) {{
+                uint tile_pos = ({base_pos}) + r0;
+                if (tile_pos > q_max_pos) break;
+                uint valid_len = min(BK, {len_var} - r0);
+                for (uint idx = tid; idx < (BK * D) / 4u; idx += 128u) {{
+                    uint elem = idx * 4u;
+                    uint k = elem / D;
+                    uint d = elem - k * D;
+                    if (k < valid_len) {{
+                        uint base = fp_kv_off + (r0 + k) * D + d;
+                        KV_buf[k * DPAD + d + 0u] = (half)(float){k_buf}[base + 0u];
+                        KV_buf[k * DPAD + d + 1u] = (half)(float){k_buf}[base + 1u];
+                        KV_buf[k * DPAD + d + 2u] = (half)(float){k_buf}[base + 2u];
+                        KV_buf[k * DPAD + d + 3u] = (half)(float){k_buf}[base + 3u];
+                    }} else {{
+                        KV_buf[k * DPAD + d + 0u] = (half)0.0f;
+                        KV_buf[k * DPAD + d + 1u] = (half)0.0f;
+                        KV_buf[k * DPAD + d + 2u] = (half)0.0f;
+                        KV_buf[k * DPAD + d + 3u] = (half)0.0f;
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 s_mat[KB_TILES];
+                for (uint kb = 0u; kb < KB_TILES; ++kb) {{
+                    s_mat[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                }}
+                for (uint d8 = 0u; d8 < D_TILES; ++d8) {{
+                    for (uint kb = 0u; kb < KB_TILES; ++kb) {{
+                        simdgroup_half8x8 k_sub;
+                        simdgroup_load(k_sub, &KV_buf[kb * 8u * DPAD + d8 * 8u], DPAD, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(s_mat[kb], q_mat[d8], k_sub, s_mat[kb]);
+                    }}
+                }}
+                for (uint kb = 0u; kb < KB_TILES; ++kb) {{
+                    simdgroup_store(s_mat[kb], &S_tile_f[sg * 8u][kb * 8u], SPAD);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint idx = tid; idx < (BK * D) / 4u; idx += 128u) {{
+                    uint elem = idx * 4u;
+                    uint k = elem / D;
+                    uint d = elem - k * D;
+                    if (k < valid_len) {{
+                        uint base = fp_kv_off + (r0 + k) * D + d;
+                        KV_buf[k * DPAD + d + 0u] = (half)(float){v_buf}[base + 0u];
+                        KV_buf[k * DPAD + d + 1u] = (half)(float){v_buf}[base + 1u];
+                        KV_buf[k * DPAD + d + 2u] = (half)(float){v_buf}[base + 2u];
+                        KV_buf[k * DPAD + d + 3u] = (half)(float){v_buf}[base + 3u];
+                    }} else {{
+                        KV_buf[k * DPAD + d + 0u] = (half)0.0f;
+                        KV_buf[k * DPAD + d + 1u] = (half)0.0f;
+                        KV_buf[k * DPAD + d + 2u] = (half)0.0f;
+                        KV_buf[k * DPAD + d + 3u] = (half)0.0f;
+                    }}
+                }}
+                {softmax_and_pv}
+            }}
+        }}
+        """
+
+    sink_simd_loop = _emit_simd_fp_loop("Ksink", "Vsink", "sink_len", "sink_cap", "0u")
+    res_simd_loop = _emit_simd_fp_loop("Kres", "Vres", "res_len", "residual_len", "res_base_pos")
+
+    source = f"""
+        constexpr uint BQ = 32u;
+        constexpr uint BK = {bk}u;
+        constexpr uint D = {head_dim}u;
+        constexpr uint DPAD = {d_pad}u;
+        constexpr uint SPAD = {s_pad}u;
+        constexpr uint D_TILES = {d_tiles}u;
+        constexpr uint KB_TILES = {kb_tiles}u;
+        constexpr uint COLS_PER_LANE = {cols_per_lane}u;
+        constexpr uint BITS = {bits}u;
+        constexpr uint K_GROUP_SIZE = {k_group_size}u;
+        constexpr uint K_SUB = {k_sub}u;
+        constexpr uint K_WORDS = {k_words}u;
+        constexpr uint K_PACKS = {k_packs}u;
+        constexpr uint K_MASK = {k_mask}u;
+        constexpr uint W_K_TILE = {w_k_tile}u;
+        constexpr uint V_BITS = {v_b}u;
+        constexpr uint V_WORDS = {v_words}u;
+        constexpr uint V_PACKS = {v_packs}u;
+        constexpr uint V_MASK = {v_mask}u;
+        constexpr uint NV_GRPS = {n_v_groups}u;
+        constexpr uint V_GROUP_SIZE = {v_gs}u;
+        constexpr uint V_HALF_WORDS = {v_half_words}u;
+        constexpr uint TOP_C = {top_c}u;
+
+        uint L_q = info[0];
+        uint q_offset = info[1];
+        uint n_blocks = info[2];
+        uint cap_blocks = info[3];
+        uint res_len = info[4];
+        uint residual_len = info[5];
+        uint gqa_ratio = info[6];
+        uint sink_len = info[7];
+        uint sink_cap = info[8];
+        float scale = scale_buf[0];
+
+        uint tid = thread_index_in_threadgroup;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint q_start = threadgroup_position_in_grid.y * BQ;
+        uint bh_q = threadgroup_position_in_grid.z;
+        uint bh_kv = bh_q / gqa_ratio;
+
+        threadgroup half KV_buf[BQ * DPAD];
+        threadgroup float S_tile_f[BQ][SPAD];
+        threadgroup float row_m[BQ];
+        threadgroup float row_l[BQ];
+        threadgroup float part_buf[BQ][4];
+        threadgroup float diag_alpha[BQ][8];
+
+        for (uint idx = tid; idx < BQ * D; idx += 128u) {{
+            uint r = idx / D;
+            uint d = idx - r * D;
+            uint q_row = q_start + r;
+            KV_buf[r * DPAD + d] = (q_row < L_q) ? (half)(float)Q[(bh_q * L_q + q_row) * D + d] : (half)0.0f;
+        }}
+        if (tid < BQ) {{
+            row_m[tid] = -INFINITY;
+            row_l[tid] = 0.0f;
+        }}
+        for (uint idx = tid; idx < BQ * 8u; idx += 128u) {{
+            diag_alpha[idx >> 3][idx & 7u] = 0.0f;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 q_mat[D_TILES];
+        simdgroup_float8x8 o_mat[D_TILES];
+        for (uint d8 = 0u; d8 < D_TILES; ++d8) {{
+            simdgroup_load(q_mat[d8], &KV_buf[sg * 8u * DPAD + d8 * 8u], DPAD);
+            o_mat[d8] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint q_max_idx = (L_q > q_start) ? min(BQ, L_q - q_start) : 1u;
+        uint q_max_pos = q_offset + q_start + q_max_idx - 1u;
+
+        {sink_simd_loop}
+
+        uint kv_base = bh_kv * cap_blocks;
+        uint blk_limit = (q_max_pos >= sink_len) ? min(n_blocks, ((q_max_pos - sink_len) >> 6) + 1u) : 0u;
+
+        for (uint blk = 0u; blk < blk_limit; ++blk) {{
+            uint kv_blk = kv_base + blk;
+            uint blk_pos = sink_len + blk * 64u;
+            for (uint t_half = 0u; t_half < 2u; ++t_half) {{
+                uint tile_pos = blk_pos + t_half * 32u;
+                if (tile_pos > q_max_pos) break;
+                uint valid_len = 32u;
+
+                for (uint t_sub = 0u; t_sub < 2u; ++t_sub) {{
+                    uint sub_tok0 = t_half * 32u + t_sub * 16u;
+                    uint ks = sub_tok0 / K_GROUP_SIZE;
+                    uint w_start = (sub_tok0 % K_GROUP_SIZE) / K_PACKS;
+                    uint k_blk = kv_blk * K_SUB + ks;
+                    if (tid < D) {{
+                        float ksc = float(Ks[k_blk * D + tid]);
+                        float kbi = float(Kb[k_blk * D + tid]);
+                        for (uint wi = 0u; wi < W_K_TILE; ++wi) {{
+                            uint pk = Kq[(k_blk * K_WORDS + w_start + wi) * D + tid];
+                            uint tok_b = t_sub * 16u + wi * K_PACKS;
+                            for (uint u = 0u; u < K_PACKS; ++u) {{
+                                KV_buf[(tok_b + u) * DPAD + tid] = (half)(ksc * float(pk & K_MASK) + kbi);
+                                pk >>= BITS;
+                            }}
+                        }}
+                    }}
+                    {hi_k_add}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_float8x8 s_mat[KB_TILES];
+                for (uint kb = 0u; kb < KB_TILES; ++kb) {{
+                    s_mat[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                }}
+                for (uint d8 = 0u; d8 < D_TILES; ++d8) {{
+                    for (uint kb = 0u; kb < KB_TILES; ++kb) {{
+                        simdgroup_half8x8 k_sub;
+                        simdgroup_load(k_sub, &KV_buf[kb * 8u * DPAD + d8 * 8u], DPAD, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(s_mat[kb], q_mat[d8], k_sub, s_mat[kb]);
+                    }}
+                }}
+                for (uint kb = 0u; kb < KB_TILES; ++kb) {{
+                    simdgroup_store(s_mat[kb], &S_tile_f[sg * 8u][kb * 8u], SPAD);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (V_BITS == 3u) {{
+                    for (uint idx = tid; idx < (32u * D) / 4u; idx += 128u) {{
+                        uint tok_l = idx / (D / 4u);
+                        uint d4 = (idx - tok_l * (D / 4u)) * 4u;
+                        uint g_d = d4 / V_GROUP_SIZE;
+                        uint c_in = d4 - g_d * V_GROUP_SIZE;
+                        uint b0 = c_in * 3u;
+                        uint w_in = b0 >> 5;
+                        uint o0 = b0 & 31u;
+                        uint t = t_half * 32u + tok_l;
+                        uint vs_idx = (kv_blk * NV_GRPS + g_d) * 64u + t;
+                        float vsc = float(Vs[vs_idx]);
+                        float vbi = float(Vb[vs_idx]);
+                        uint vp0 = Vq[vs_idx * V_WORDS + w_in];
+                        uint vp = (o0 <= 20u) ? (vp0 >> o0) : ((vp0 >> o0) | (Vq[vs_idx * V_WORDS + w_in + 1u] << (32u - o0)));
+                        for (uint u = 0u; u < 4u; ++u) {{
+                            KV_buf[tok_l * DPAD + d4 + u] = (half)(vsc * float(vp & 7u) + vbi);
+                            vp >>= 3u;
+                        }}
+                    }}
+                }} else {{
+                    for (uint v_idx = tid; v_idx < V_HALF_WORDS; v_idx += 128u) {{
+                        uint tok_l = v_idx / (NV_GRPS * V_WORDS);
+                        uint rem = v_idx - tok_l * (NV_GRPS * V_WORDS);
+                        uint g_d = rem / V_WORDS;
+                        uint w_in = rem - g_d * V_WORDS;
+                        uint t = t_half * 32u + tok_l;
+                        uint vs_idx = (kv_blk * NV_GRPS + g_d) * 64u + t;
+                        float vsc = float(Vs[vs_idx]);
+                        float vbi = float(Vb[vs_idx]);
+                        uint vp = Vq[vs_idx * V_WORDS + w_in];
+                        uint d_base = g_d * V_GROUP_SIZE + w_in * V_PACKS;
+                        for (uint u = 0u; u < V_PACKS; ++u) {{
+                            KV_buf[tok_l * DPAD + d_base + u] = (half)(vsc * float(vp & V_MASK) + vbi);
+                            vp >>= V_BITS;
+                        }}
+                    }}
+                }}
+                {softmax_and_pv}
+            }}
+        }}
+
+        uint res_base_pos = sink_len + n_blocks * 64u;
+        {res_simd_loop}
+
+        for (uint d_chunk = 0u; d_chunk < D_TILES; d_chunk += 4u) {{
+            uint n_cols = min(4u, D_TILES - d_chunk);
+            for (uint dc = 0u; dc < n_cols; ++dc) {{
+                simdgroup_store(o_mat[d_chunk + dc], &S_tile_f[sg * 8u][dc * 8u], SPAD);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint chunk_d = n_cols * 8u;
+            for (uint idx = tid; idx < BQ * chunk_d; idx += 128u) {{
+                uint r = idx / chunk_d;
+                uint d_local = idx - r * chunk_d;
+                uint q_row = q_start + r;
+                if (q_row < L_q) {{
+                    float inv_l = (row_l[r] > 0.0f) ? (1.0f / row_l[r]) : 0.0f;
+                    O[(bh_q * L_q + q_row) * D + d_chunk * 8u + d_local] = (T)(S_tile_f[r][d_local] * inv_l);
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_flash_simd_prefill_v14_d{head_dim}_b{bits}_vb{v_b}_kg{k_group_size}_vg{v_gs}_tc{top_c}",
+        input_names=["Q", "Kq", "Ks", "Kb", "Khi_q", "Khi_idx", "Vq", "Vs", "Vb", "Ksink", "Vsink", "Kres", "Vres", "info", "scale_buf"],
+        output_names=["O"],
+        header=header,
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_FLASH_SIMD_PREFILL_CACHE[key] = kernel
+    return kernel
+
+
+class QuantizedKVCache:
+    """KIVI asymmetric KV cache (block-grouped per-channel Key + per-token Value) with FP residual tail.
+
+    Compresses past blocks of 64 tokens into 2-bit or 4-bit MLX uint32 words while keeping
+    up to ``residual_len = 64`` recent tokens in full precision so autoregressive steps
+    incur zero per-token re-quantization overhead. Keys are partitioned along the sequence
+    axis into blocks of ``k_group_size`` tokens (default 64) with per-channel affine scales
+    and biases ``(B, H_kv, N_k_blocks, D)``; at 2-bit, salient outlier channels per block
+    receive an exact 2-bit residual promotion (4-bit effective, 5.06x net KV compression).
+    During decode (``L_q == 1``), a custom Metal FlashDecode-KIVI kernel attends directly
+    over compressed uint32 storage without materializing FP16 K/V buffers.
+    """
+
+    def __init__(
+        self,
+        bits: int = 2,
+        group_size: int = 64,
+        residual_len: int = 64,
+        block_step: int = 8,
+        k_group_size: int = 64,
+        k_outlier_ratio: Optional[float] = None,
+        sink_tokens: int = 0,
+        k_salient_metric: str = "rms",
+        k_hi_crest_limit: Optional[float] = None,
+        v_group_size: Optional[int] = None,
+        v_bits: Optional[int] = None,
+    ) -> None:
+        if bits not in (2, 4):
+            raise ValueError(f"QuantizedKVCache bits must be 2 or 4, got {bits}")
+        if group_size != 64 or residual_len != 64:
+            raise ValueError("QuantizedKVCache requires group_size == 64 and residual_len == 64")
+        if block_step < 1:
+            raise ValueError("block_step must be >= 1")
+        if k_group_size not in (16, 32, 64) or (k_group_size * bits) % 32 != 0:
+            raise ValueError(f"k_group_size must be in (16, 32, 64) and compatible with bits={bits}")
+        if sink_tokens < 0:
+            raise ValueError(f"sink_tokens must be >= 0, got {sink_tokens}")
+        if k_salient_metric not in ("rms", "var", "var_range"):
+            raise ValueError(f"k_salient_metric must be 'rms', 'var', or 'var_range', got {k_salient_metric}")
+        if k_hi_crest_limit is not None and float(k_hi_crest_limit) <= 0.0:
+            raise ValueError(f"k_hi_crest_limit must be > 0, got {k_hi_crest_limit}")
+
+        if v_bits is None:
+            v_bits = bits
+        v_bits = int(v_bits)
+        if v_bits not in (2, 3, 4):
+            raise ValueError(f"v_bits must be in (2, 3, 4), got {v_bits}")
+
+        if v_group_size is None:
+            v_group_size = group_size
+        v_group_size = int(v_group_size)
+        if v_group_size not in (32, 64, 128) or (v_group_size * v_bits) % 32 != 0:
+            raise ValueError(
+                f"v_group_size must be in (32, 64, 128) and compatible with v_bits={v_bits}, got {v_group_size}"
+            )
+
+        if k_outlier_ratio is None:
+            k_outlier_ratio = 0.625 if bits == 2 else 0.0
+        if not (0.0 <= float(k_outlier_ratio) <= 1.0):
+            raise ValueError(f"k_outlier_ratio must be in [0.0, 1.0], got {k_outlier_ratio}")
+
+        self.bits = int(bits)
+        self.v_bits = int(v_bits)
+        self.group_size = int(group_size)
+        self.residual_len = int(residual_len)
+        self.block_step = int(block_step)
+        self.k_group_size = int(k_group_size)
+        self.v_group_size = int(v_group_size)
+        self.k_outlier_ratio = float(k_outlier_ratio) if self.bits == 2 else 0.0
+        self.sink_tokens = int(sink_tokens)
+        self.k_salient_metric = str(k_salient_metric)
+        self.k_hi_crest_limit = float(k_hi_crest_limit) if k_hi_crest_limit is not None else None
+        self._n_k_sub = self.group_size // self.k_group_size
+
+        self.offset: int = 0
+        self.sink_len: int = 0
+        self.n_blocks: int = 0
+        self.cap_blocks: int = 0
+        self.res_len: int = 0
+
+        self._batch: int = 0
+        self._n_kv_heads: int = 0
+        self._head_dim: int = 0
+        self._top_c: int = 0
+        self._dtype: Optional[mx.Dtype] = None
+        self._idx_dtype: mx.Dtype = mx.uint8
+
+        # Packed quantized block buffers:
+        # k_q:      (B, H_kv, cap_k_blocks, k_words, D)      uint32
+        # k_scales: (B, H_kv, cap_k_blocks, D)               T
+        # k_biases: (B, H_kv, cap_k_blocks, D)               T
+        # k_hi_q:   (B, H_kv, cap_k_blocks, k_words, top_c)  uint32 (optional 2-bit outlier promotion)
+        # k_hi_idx: (B, H_kv, cap_blocks, top_c)             uint8 or uint16 (uint16 when D > 256)
+        # v_q:      (B, H_kv, cap_blocks, n_v_grps, 64, v_words) uint32
+        # v_scales: (B, H_kv, cap_blocks, n_v_grps, 64)      T
+        # v_biases: (B, H_kv, cap_blocks, n_v_grps, 64)      T
+        self.k_q: Optional[mx.array] = None
+        self.k_scales: Optional[mx.array] = None
+        self.k_biases: Optional[mx.array] = None
+        self.k_hi_q: Optional[mx.array] = None
+        self.k_hi_idx: Optional[mx.array] = None
+        self.v_q: Optional[mx.array] = None
+        self.v_scales: Optional[mx.array] = None
+        self.v_biases: Optional[mx.array] = None
+
+        # Preallocated unquantized attention-sink buffers: (B, H_kv, sink_tokens, D) T
+        self.k_sink: Optional[mx.array] = None
+        self.v_sink: Optional[mx.array] = None
+
+        # Preallocated residual tail buffers: (B, H_kv, 64, D) T
+        self.k_res: Optional[mx.array] = None
+        self.v_res: Optional[mx.array] = None
+
+        # Cached dispatch metadata & flattened view buffers to avoid per-token Metal graph/array allocation
+        self._scale_log2_cache: dict[float, mx.array] = {}
+        self._s1_info_cache: dict[tuple[int, int, int, int], mx.array] = {}
+        self._s2_info_cache: dict[tuple[int, int, int, int, int, int], mx.array] = {}
+        self._block_flat_cache: Optional[tuple[mx.array, ...]] = None
+        self._sink_flat_cache: Optional[tuple[mx.array, mx.array]] = None
+        self._res_flat_cache: Optional[tuple[mx.array, mx.array]] = None
+
+    @property
+    def words_per_group(self) -> int:
+        return (self.group_size * self.bits) // 32
+
+    @property
+    def v_words_per_group(self) -> int:
+        return (self.v_group_size * self.v_bits) // 32
+
+    @property
+    def k_words_per_group(self) -> int:
+        return (self.k_group_size * self.bits) // 32
+
+    def arrays(self) -> list[mx.array]:
+        """Return active non-None underlying MLX arrays for unified graph evaluation."""
+        out = [
+            arr
+            for arr in (
+                self.k_sink,
+                self.v_sink,
+                self.k_q,
+                self.k_scales,
+                self.k_biases,
+                self.k_hi_q,
+                self.k_hi_idx,
+                self.v_q,
+                self.v_scales,
+                self.v_biases,
+                self.k_res,
+                self.v_res,
+            )
+            if arr is not None
+        ]
+        return out
+
+    @property
+    def nbytes_used(self) -> int:
+        """Exact active compressed KV bytes (attention sinks + quantized blocks + residual tail)."""
+        if self._dtype is None or self.offset == 0:
+            return 0
+        B, H_kv, D = self._batch, self._n_kv_heads, self._head_dim
+        tsize = self._dtype.size
+        sink_bytes = 2 * B * H_kv * self.sink_len * D * tsize
+        blk_bytes = 0
+        if self.n_blocks > 0:
+            n_v_grps = D // self.v_group_size
+            v_words = self.v_words_per_group
+            k_words = self.k_words_per_group
+            n_k_blks = self.n_blocks * self._n_k_sub
+            kq_b = B * H_kv * n_k_blks * k_words * D * 4
+            ks_b = 2 * B * H_kv * n_k_blks * D * tsize
+            khi_b = 0
+            if self._top_c > 0:
+                khi_idx_b = (
+                    int(self.k_hi_idx[..., : self.n_blocks, :].nbytes)
+                    if self.k_hi_idx is not None
+                    else (B * H_kv * self.n_blocks * self._top_c * self._idx_dtype.size)
+                )
+                khi_b = (B * H_kv * n_k_blks * k_words * self._top_c * 4) + khi_idx_b
+            vq_b = B * H_kv * self.n_blocks * n_v_grps * self.group_size * v_words * 4
+            vs_b = 2 * B * H_kv * self.n_blocks * n_v_grps * self.group_size * tsize
+            blk_bytes = kq_b + ks_b + khi_b + vq_b + vs_b
+        res_bytes = 2 * B * H_kv * self.res_len * D * tsize
+        return int(sink_bytes + blk_bytes + res_bytes)
+
+    def nbytes(self) -> int:
+        """Return exact active compressed KV bytes."""
+        return self.nbytes_used
+
+    @property
+    def effective_bpw(self) -> float:
+        """Exact active bits per cached KV scalar element: ``(nbytes_used * 8) / total_kv_elements``."""
+        if self._dtype is None or self.offset == 0:
+            return 0.0
+        total_kv_elements = 2 * self._batch * self._n_kv_heads * self.offset * self._head_dim
+        if total_kv_elements <= 0:
+            return 0.0
+        return float((self.nbytes_used * 8) / total_kv_elements)
+
+    @property
+    def nbytes_allocated(self) -> int:
+        """Total allocated backing buffer footprint across block storage and tail buffers."""
+        return int(sum(arr.nbytes for arr in self.arrays()))
+
+    def allocated_bytes(self) -> int:
+        """Alias for ``nbytes_allocated``."""
+        return self.nbytes_allocated
+
+    def _ensure_residual(self, B: int, H_kv: int, D: int, dtype: mx.Dtype) -> None:
+        if self.k_res is None:
+            if D % self.group_size != 0 or D % self.v_group_size != 0:
+                raise ValueError(
+                    f"head_dim ({D}) must be divisible by group_size ({self.group_size}) "
+                    f"and v_group_size ({self.v_group_size})"
+                )
+            self._batch = B
+            self._n_kv_heads = H_kv
+            self._head_dim = D
+            self._idx_dtype = mx.uint16 if D > 256 else mx.uint8
+            self._top_c = (
+                max(0, min(D, int(round(D * self.k_outlier_ratio))))
+                if (self.bits == 2 and self.k_outlier_ratio > 0.0)
+                else 0
+            )
+            self._dtype = dtype
+            if self.sink_tokens > 0:
+                self.k_sink = mx.zeros((B, H_kv, self.sink_tokens, D), dtype=dtype)
+                self.v_sink = mx.zeros((B, H_kv, self.sink_tokens, D), dtype=dtype)
+            self._sink_flat_cache = None
+            self.k_res = mx.zeros((B, H_kv, self.residual_len, D), dtype=dtype)
+            self.v_res = mx.zeros((B, H_kv, self.residual_len, D), dtype=dtype)
+            self._res_flat_cache = None
+
+    def reserve_blocks(self, needed_blocks: int) -> None:
+        """Pre-allocate quantized block capacity cleanly (once initialized) to avoid incremental copies."""
+        if self._dtype is not None and needed_blocks > self.cap_blocks:
+            self._grow_block_capacity(int(needed_blocks), exact=True)
+
+    def _grow_block_capacity(self, needed_blocks: int, *, exact: bool = False) -> None:
+        if needed_blocks <= self.cap_blocks:
+            return
+        B, H_kv, D = self._batch, self._n_kv_heads, self._head_dim
+        dtype = self._dtype
+        assert dtype is not None
+        step_aligned = ((needed_blocks + self.block_step - 1) // self.block_step) * self.block_step
+        is_small_tail_step = self.cap_blocks >= 64 and (needed_blocks - self.cap_blocks) <= 2
+        if not exact and not is_small_tail_step and self.block_step >= 8 and self.cap_blocks >= self.block_step:
+            # Bounded geometric capacity growth cuts 32K O(N^2) resize copies 8x without 2x RAM spikes,
+            # while single-block decode overflows beyond 4K stay strictly bounded to +block_step.
+            growth_cap = min(max(self.cap_blocks * 2, self.block_step), self.cap_blocks + 128)
+            growth_aligned = ((growth_cap + self.block_step - 1) // self.block_step) * self.block_step
+            new_cap = max(step_aligned, growth_aligned)
+        else:
+            new_cap = step_aligned
+        new_cap_k = new_cap * self._n_k_sub
+        n_v_grps = D // self.v_group_size
+        v_words = self.v_words_per_group
+        k_words = self.k_words_per_group
+
+        if self.k_q is None:
+            self.k_q = mx.zeros((B, H_kv, new_cap_k, k_words, D), dtype=mx.uint32)
+            self.k_scales = mx.zeros((B, H_kv, new_cap_k, D), dtype=dtype)
+            self.k_biases = mx.zeros((B, H_kv, new_cap_k, D), dtype=dtype)
+            if self._top_c > 0:
+                self.k_hi_q = mx.zeros((B, H_kv, new_cap_k, k_words, self._top_c), dtype=mx.uint32)
+                self.k_hi_idx = mx.zeros((B, H_kv, new_cap, self._top_c), dtype=self._idx_dtype)
+            self.v_q = mx.zeros((B, H_kv, new_cap, n_v_grps, self.group_size, v_words), dtype=mx.uint32)
+            self.v_scales = mx.zeros((B, H_kv, new_cap, n_v_grps, self.group_size), dtype=dtype)
+            self.v_biases = mx.zeros((B, H_kv, new_cap, n_v_grps, self.group_size), dtype=dtype)
+        else:
+            pad = new_cap - self.cap_blocks
+            pad_k = pad * self._n_k_sub
+            self.k_q = mx.concatenate([self.k_q, mx.zeros((B, H_kv, pad_k, k_words, D), dtype=mx.uint32)], axis=2)
+            self.k_scales = mx.concatenate([self.k_scales, mx.zeros((B, H_kv, pad_k, D), dtype=dtype)], axis=2)
+            self.k_biases = mx.concatenate([self.k_biases, mx.zeros((B, H_kv, pad_k, D), dtype=dtype)], axis=2)
+            if self._top_c > 0:
+                assert self.k_hi_q is not None and self.k_hi_idx is not None
+                self.k_hi_q = mx.concatenate(
+                    [self.k_hi_q, mx.zeros((B, H_kv, pad_k, k_words, self._top_c), dtype=mx.uint32)], axis=2
+                )
+                self.k_hi_idx = mx.concatenate(
+                    [self.k_hi_idx, mx.zeros((B, H_kv, pad, self._top_c), dtype=self._idx_dtype)], axis=2
+                )
+            self.v_q = mx.concatenate(
+                [self.v_q, mx.zeros((B, H_kv, pad, n_v_grps, self.group_size, v_words), dtype=mx.uint32)], axis=2
+            )
+            self.v_scales = mx.concatenate(
+                [self.v_scales, mx.zeros((B, H_kv, pad, n_v_grps, self.group_size), dtype=dtype)], axis=2
+            )
+            self.v_biases = mx.concatenate(
+                [self.v_biases, mx.zeros((B, H_kv, pad, n_v_grps, self.group_size), dtype=dtype)], axis=2
+            )
+        self.cap_blocks = new_cap
+        self._block_flat_cache = None
+
+    def update(self, k: mx.array, v: mx.array) -> None:
+        """Append ``(k, v)`` of shape ``(B, H_kv, L_new, D)`` into KIVI blocks + tail."""
+        B, H_kv, L_new, D = k.shape
+        if L_new <= 0:
+            return
+        if self._dtype is not None and k.dtype != self._dtype:
+            k = k.astype(self._dtype)
+        if self._dtype is not None and v.dtype != self._dtype:
+            v = v.astype(self._dtype)
+        work_dtype = mx.result_type(k, v) if self._dtype is None else self._dtype
+        if k.dtype != work_dtype:
+            k = k.astype(work_dtype)
+        if v.dtype != work_dtype:
+            v = v.astype(work_dtype)
+
+        self._ensure_residual(B, H_kv, D, work_dtype)
+        assert self.k_res is not None and self.v_res is not None
+
+        if self.sink_len < self.sink_tokens:
+            assert self.k_sink is not None and self.v_sink is not None
+            take = min(self.sink_tokens - self.sink_len, L_new)
+            self.k_sink[..., self.sink_len : self.sink_len + take, :] = k[..., :take, :]
+            self.v_sink[..., self.sink_len : self.sink_len + take, :] = v[..., :take, :]
+            self.sink_len += take
+            self.offset += take
+            self._sink_flat_cache = None
+            if take == L_new:
+                return
+            k = k[..., take:, :]
+            v = v[..., take:, :]
+            L_new -= take
+
+        if self.res_len + L_new < self.residual_len:
+            self.k_res[..., self.res_len : self.res_len + L_new, :] = k
+            self.v_res[..., self.res_len : self.res_len + L_new, :] = v
+            self._res_flat_cache = None
+            self.res_len += L_new
+            self.offset += L_new
+            return
+
+        if self.res_len > 0:
+            k_comb = mx.concatenate([self.k_res[..., : self.res_len, :], k], axis=2)
+            v_comb = mx.concatenate([self.v_res[..., : self.res_len, :], v], axis=2)
+        else:
+            k_comb = k
+            v_comb = v
+
+        total_tail = self.res_len + L_new
+        full_blocks = total_tail // self.group_size
+        rem = total_tail % self.group_size
+        quant_toks = full_blocks * self.group_size
+        n_k_sub = self._n_k_sub
+        k_gs = self.k_group_size
+        k_words = self.k_words_per_group
+        n_v_grps = D // self.v_group_size
+        v_words = self.v_words_per_group
+
+        # Keys: block-grouped per-channel quantization along time (k_group_size tokens/block)
+        k_blk_t = k_comb[..., :quant_toks, :].reshape(B, H_kv, full_blocks, self.group_size, D)
+        khi_q: Optional[mx.array] = None
+        hi_idx: Optional[mx.array] = None
+
+        if self.bits == 2:
+            top_c = self._top_c
+            if D <= 256 and self.group_size == 64 and k_gs in (16, 32, 64):
+                n_k_blk = B * H_kv * full_blocks * n_k_sub
+                k_in = k_blk_t.reshape(n_k_blk, k_gs, D)
+                if top_c > 0:
+                    sal = _compute_k_salience(k_blk_t, self.k_salient_metric)
+                    hi_idx = mx.argsort(sal, axis=-1)[..., -top_c:].astype(self._idx_dtype)
+                    slots = mx.full((B, H_kv, full_blocks, D), -1, dtype=mx.int16)
+                    slots = mx.put_along_axis(
+                        slots,
+                        hi_idx.astype(mx.uint32),
+                        mx.arange(top_c, dtype=mx.int16).reshape(1, 1, 1, top_c),
+                        axis=-1,
+                    )
+                    slots_flat = slots.reshape(-1)
+                else:
+                    slots_flat = mx.zeros((1,), dtype=mx.int16)
+
+                hi_crest_val = float(self.k_hi_crest_limit) if self.k_hi_crest_limit is not None else 0.0
+                k_quant_ker = _get_kivi_quant_pack_k_mixed_kernel(k_gs, D, top_c, hi_crest_val)
+                khi_shape = (B, H_kv, full_blocks * n_k_sub, k_words, top_c) if top_c > 0 else (1,)
+                kq, ks, kb, khi_out = k_quant_ker(
+                    inputs=[k_in.reshape(-1), slots_flat],
+                    template=[("T", work_dtype)],
+                    output_shapes=[
+                        (B, H_kv, full_blocks * n_k_sub, k_words, D),
+                        (B, H_kv, full_blocks * n_k_sub, D),
+                        (B, H_kv, full_blocks * n_k_sub, D),
+                        khi_shape,
+                    ],
+                    output_dtypes=[mx.uint32, work_dtype, work_dtype, mx.uint32],
+                    grid=(n_k_blk * D, 1, 1),
+                    threadgroup=(D, 1, 1),
+                )
+                if top_c > 0:
+                    khi_q = khi_out
+            else:
+                k_sub = k_blk_t.reshape(B, H_kv, full_blocks, n_k_sub, k_gs, D).swapaxes(-1, -2)
+                if top_c > 0:
+                    sal = _compute_k_salience(k_blk_t, self.k_salient_metric)
+                    order = mx.argsort(sal, axis=-1)
+                    hi_idx = order[..., -top_c:].astype(self._idx_dtype)
+                    hi_idx_sub = mx.broadcast_to(
+                        hi_idx.astype(mx.uint32)[..., None, :], (B, H_kv, full_blocks, n_k_sub, top_c)
+                    )
+                    k_hi = mx.take_along_axis(k_sub, hi_idx_sub[..., None], axis=-2)
+                    q_hi, sc_hi, bi_hi = _quant_opt_affine(
+                        k_hi, 4, work_dtype, crest_limit=self.k_hi_crest_limit
+                    )
+                    q_hi_base = q_hi & mx.array(3, dtype=mx.uint32)
+                    q_hi_res = (q_hi >> mx.array(2, dtype=mx.uint32)) & mx.array(3, dtype=mx.uint32)
+
+                    if top_c < D:
+                        lo_idx_sub = mx.broadcast_to(
+                            order[..., :-top_c].astype(mx.uint32)[..., None, :],
+                            (B, H_kv, full_blocks, n_k_sub, D - top_c),
+                        )
+                        k_lo = mx.take_along_axis(k_sub, lo_idx_sub[..., None], axis=-2)
+                        q_lo, sc_lo, bi_lo = _quant_opt_affine(k_lo, 2, work_dtype)
+                        k_q_int = mx.zeros((B, H_kv, full_blocks, n_k_sub, D, k_gs), dtype=mx.uint32)
+                        k_q_int = mx.put_along_axis(k_q_int, lo_idx_sub[..., None], q_lo, axis=-2)
+                        k_q_int = mx.put_along_axis(k_q_int, hi_idx_sub[..., None], q_hi_base, axis=-2)
+                        ks_s = mx.zeros((B, H_kv, full_blocks, n_k_sub, D), dtype=work_dtype)
+                        ks_s = mx.put_along_axis(ks_s, lo_idx_sub, sc_lo, axis=-1)
+                        ks_s = mx.put_along_axis(ks_s, hi_idx_sub, sc_hi, axis=-1)
+                        kb_s = mx.zeros((B, H_kv, full_blocks, n_k_sub, D), dtype=work_dtype)
+                        kb_s = mx.put_along_axis(kb_s, lo_idx_sub, bi_lo, axis=-1)
+                        kb_s = mx.put_along_axis(kb_s, hi_idx_sub, bi_hi, axis=-1)
+                    else:
+                        k_q_int = mx.put_along_axis(
+                            mx.zeros((B, H_kv, full_blocks, n_k_sub, D, k_gs), dtype=mx.uint32),
+                            hi_idx_sub[..., None],
+                            q_hi_base,
+                            axis=-2,
+                        )
+                        ks_s = mx.put_along_axis(
+                            mx.zeros((B, H_kv, full_blocks, n_k_sub, D), dtype=work_dtype), hi_idx_sub, sc_hi, axis=-1
+                        )
+                        kb_s = mx.put_along_axis(
+                            mx.zeros((B, H_kv, full_blocks, n_k_sub, D), dtype=work_dtype), hi_idx_sub, bi_hi, axis=-1
+                        )
+
+                    kq = _pack_bits_u32(k_q_int, 2).swapaxes(-1, -2).reshape(
+                        B, H_kv, full_blocks * n_k_sub, k_words, D
+                    )
+                    khi_q = _pack_bits_u32(q_hi_res, 2).swapaxes(-1, -2).reshape(
+                        B, H_kv, full_blocks * n_k_sub, k_words, top_c
+                    )
+                    ks = ks_s.reshape(B, H_kv, full_blocks * n_k_sub, D)
+                    kb = kb_s.reshape(B, H_kv, full_blocks * n_k_sub, D)
+                else:
+                    k_q_int, ks_s, kb_s = _quant_opt_affine(k_sub, 2, work_dtype)
+                    kq = _pack_bits_u32(k_q_int, 2).swapaxes(-1, -2).reshape(
+                        B, H_kv, full_blocks * n_k_sub, k_words, D
+                    )
+                    ks = ks_s.reshape(B, H_kv, full_blocks * n_k_sub, D)
+                    kb = kb_s.reshape(B, H_kv, full_blocks * n_k_sub, D)
+        else:
+            k_sub = k_blk_t.reshape(B, H_kv, full_blocks, n_k_sub, k_gs, D).swapaxes(-1, -2)
+            if k_gs in (32, 64):
+                kq_raw, ks_s, kb_s = mx.quantize(k_sub, group_size=k_gs, bits=4)
+                kq = kq_raw.swapaxes(-1, -2).reshape(B, H_kv, full_blocks * n_k_sub, k_words, D)
+                ks = ks_s.squeeze(-1).reshape(B, H_kv, full_blocks * n_k_sub, D)
+                kb = kb_s.squeeze(-1).reshape(B, H_kv, full_blocks * n_k_sub, D)
+            else:
+                k_q_int, ks_s, kb_s = _quant_opt_affine(k_sub, 4, work_dtype)
+                kq = _pack_bits_u32(k_q_int, 4).swapaxes(-1, -2).reshape(
+                    B, H_kv, full_blocks * n_k_sub, k_words, D
+                )
+                ks = ks_s.reshape(B, H_kv, full_blocks * n_k_sub, D)
+                kb = kb_s.reshape(B, H_kv, full_blocks * n_k_sub, D)
+
+        # Values: fused Metal SIMDgroup 2/3-bit quantize + pack along D -> (n_v_grps, 64, v_words), or MLX quantize
+        if self.v_bits in (2, 3) and D <= 256 and self.group_size == 64:
+            v_blk_in = v_comb[..., :quant_toks, :].reshape(
+                B, H_kv, full_blocks, self.group_size, n_v_grps, self.v_group_size
+            )
+            n_v_groups = B * H_kv * full_blocks * self.group_size * n_v_grps
+            v_quant_ker = _get_kivi_quant_pack_v_kernel(self.v_group_size, self.v_bits)
+            v_info = mx.array([n_v_groups], dtype=mx.uint32)
+            vq_raw, vs_raw, vb_raw = v_quant_ker(
+                inputs=[v_blk_in.reshape(-1), v_info],
+                template=[("T", work_dtype)],
+                output_shapes=[
+                    (B, H_kv, full_blocks, self.group_size, n_v_grps, v_words),
+                    (B, H_kv, full_blocks, self.group_size, n_v_grps),
+                    (B, H_kv, full_blocks, self.group_size, n_v_grps),
+                ],
+                output_dtypes=[mx.uint32, work_dtype, work_dtype],
+                grid=(((n_v_groups + 3) // 4) * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+            )
+            vq = vq_raw.swapaxes(-2, -3)
+            vs = vs_raw.swapaxes(-1, -2)
+            vb = vb_raw.swapaxes(-1, -2)
+        elif self.v_bits == 2:
+            v_blk = v_comb[..., :quant_toks, :].reshape(
+                B, H_kv, full_blocks, self.group_size, n_v_grps, self.v_group_size
+            )
+            vq_int, vs, vb = _quant_opt_affine(v_blk, 2, work_dtype, crest_limit=6.5)
+            vq = _pack_bits_u32(vq_int, 2).swapaxes(-2, -3)
+            vs = vs.swapaxes(-1, -2)
+            vb = vb.swapaxes(-1, -2)
+        else:
+            v_blk = v_comb[..., :quant_toks, :].reshape(B, H_kv, full_blocks, self.group_size, D)
+            vq, vs, vb = mx.quantize(v_blk, group_size=self.v_group_size, bits=self.v_bits)
+            vq = vq.reshape(B, H_kv, full_blocks, self.group_size, n_v_grps, v_words).swapaxes(-2, -3)
+            vs = vs.swapaxes(-1, -2)
+            vb = vb.swapaxes(-1, -2)
+
+        start_blk = self.n_blocks
+        end_blk = start_blk + full_blocks
+        start_k = start_blk * n_k_sub
+        end_k = end_blk * n_k_sub
+        self._grow_block_capacity(end_blk)
+        assert self.k_q is not None and self.k_scales is not None and self.k_biases is not None
+        assert self.v_q is not None and self.v_scales is not None and self.v_biases is not None
+
+        self.k_q[..., start_k:end_k, :, :] = kq
+        self.k_scales[..., start_k:end_k, :] = ks
+        self.k_biases[..., start_k:end_k, :] = kb
+        if self._top_c > 0:
+            assert self.k_hi_q is not None and self.k_hi_idx is not None
+            assert khi_q is not None and hi_idx is not None
+            self.k_hi_q[..., start_k:end_k, :, :] = khi_q
+            self.k_hi_idx[..., start_blk:end_blk, :] = hi_idx
+        self.v_q[..., start_blk:end_blk, :, :, :] = vq
+        self.v_scales[..., start_blk:end_blk, :, :] = vs
+        self.v_biases[..., start_blk:end_blk, :, :] = vb
+
+        self.n_blocks = end_blk
+        self._block_flat_cache = None
+        if rem > 0:
+            self.k_res[..., :rem, :] = k_comb[..., quant_toks:, :]
+            self.v_res[..., :rem, :] = v_comb[..., quant_toks:, :]
+            self._res_flat_cache = None
+        self.res_len = rem
+        self.offset += L_new
+
+    def _dequantize_blocks_range(self, start_blk: int, end_blk: int) -> tuple[mx.array, mx.array]:
+        """Dequantize quantized blocks ``[start_blk, end_blk)`` into ``(K, V)`` of dtype ``self._dtype``."""
+        assert self._dtype is not None
+        assert self.k_q is not None and self.k_scales is not None and self.k_biases is not None
+        assert self.v_q is not None and self.v_scales is not None and self.v_biases is not None
+        B, H_kv, D = self._batch, self._n_kv_heads, self._head_dim
+        nb = end_blk - start_blk
+        sb_k = start_blk * self._n_k_sub
+        eb_k = end_blk * self._n_k_sub
+        nb_k = eb_k - sb_k
+
+        k_base_u = _unpack_bits_u32(self.k_q[..., sb_k:eb_k, :, :].swapaxes(-1, -2), self.bits)
+        if self._top_c > 0:
+            assert self.k_hi_q is not None and self.k_hi_idx is not None
+            k_hi_u = _unpack_bits_u32(self.k_hi_q[..., sb_k:eb_k, :, :].swapaxes(-1, -2), 2)
+            hi_sub = mx.broadcast_to(
+                self.k_hi_idx[..., start_blk:end_blk, :].astype(mx.uint32)[..., None, :],
+                (B, H_kv, nb, self._n_k_sub, self._top_c),
+            ).reshape(B, H_kv, nb_k, self._top_c)
+            k_base_u = k_base_u + mx.put_along_axis(
+                mx.zeros_like(k_base_u), hi_sub[..., None], k_hi_u << mx.array(2, dtype=mx.uint32), axis=-2
+            )
+        k_dec = (
+            k_base_u.astype(mx.float32) * self.k_scales[..., sb_k:eb_k, :].astype(mx.float32)[..., None]
+            + self.k_biases[..., sb_k:eb_k, :].astype(mx.float32)[..., None]
+        ).astype(self._dtype)
+        k_dec = k_dec.swapaxes(-1, -2).reshape(B, H_kv, nb * self.group_size, D)
+
+        v_words = self.v_words_per_group
+        n_v_grps = D // self.v_group_size
+        v_q_rec = (
+            self.v_q[..., start_blk:end_blk, :, :, :]
+            .swapaxes(-2, -3)
+            .reshape(B, H_kv, nb, self.group_size, n_v_grps * v_words)
+        )
+        v_dec = mx.dequantize(
+            v_q_rec,
+            self.v_scales[..., start_blk:end_blk, :, :].swapaxes(-1, -2),
+            self.v_biases[..., start_blk:end_blk, :, :].swapaxes(-1, -2),
+            group_size=self.v_group_size,
+            bits=self.v_bits,
+            dtype=self._dtype,
+        ).reshape(B, H_kv, nb * self.group_size, D)
+        return k_dec, v_dec
+
+    def fetch_dequantized(self) -> tuple[mx.array, mx.array]:
+        """Materialize full dequantized ``(K, V)`` of shape ``(B, H_kv, offset, D)``."""
+        if self._dtype is None or self.offset == 0:
+            raise RuntimeError("Cannot fetch from an empty QuantizedKVCache")
+        parts_k: list[mx.array] = []
+        parts_v: list[mx.array] = []
+
+        if self.sink_len > 0:
+            assert self.k_sink is not None and self.v_sink is not None
+            parts_k.append(self.k_sink[..., : self.sink_len, :])
+            parts_v.append(self.v_sink[..., : self.sink_len, :])
+
+        if self.n_blocks > 0:
+            k_dec, v_dec = self._dequantize_blocks_range(0, self.n_blocks)
+            parts_k.append(k_dec)
+            parts_v.append(v_dec)
+
+        if self.res_len > 0:
+            assert self.k_res is not None and self.v_res is not None
+            parts_k.append(self.k_res[..., : self.res_len, :])
+            parts_v.append(self.v_res[..., : self.res_len, :])
+
+        if len(parts_k) == 1:
+            return parts_k[0], parts_v[0]
+        return mx.concatenate(parts_k, axis=2), mx.concatenate(parts_v, axis=2)
+
+    def trim(self, n: int) -> int:
+        """Roll back ``n`` trailing tokens cleanly across residual, block, and sink boundaries."""
+        n_req = int(n)
+        if n_req < 0:
+            raise ValueError(f"trim count must be non-negative, got {n}")
+        n_trim = min(self.offset, n_req)
+        if n_trim == 0:
+            return 0
+
+        new_offset = self.offset - n_trim
+        quant_start = self.sink_len
+        quant_end = quant_start + self.n_blocks * self.group_size
+        if new_offset >= quant_end:
+            self.res_len = new_offset - quant_end
+            self.offset = new_offset
+            self._res_flat_cache = None
+            return n_trim
+
+        if new_offset >= quant_start:
+            rel = new_offset - quant_start
+            new_n_blocks = rel // self.group_size
+            new_res_len = rel % self.group_size
+            if new_res_len > 0:
+                assert self.k_res is not None and self.v_res is not None
+                k_blk, v_blk = self._dequantize_blocks_range(new_n_blocks, new_n_blocks + 1)
+                self.k_res[..., :new_res_len, :] = k_blk[..., :new_res_len, :]
+                self.v_res[..., :new_res_len, :] = v_blk[..., :new_res_len, :]
+            self.n_blocks = new_n_blocks
+            self.res_len = new_res_len
+            self.offset = new_offset
+            self._block_flat_cache = None
+            self._res_flat_cache = None
+            return n_trim
+
+        self.sink_len = new_offset
+        self.n_blocks = 0
+        self.res_len = 0
+        self.offset = new_offset
+        self._block_flat_cache = None
+        self._res_flat_cache = None
+        self._sink_flat_cache = None
+        return n_trim
+
+    def rewind(self, n: int) -> int:
+        """Alias for :meth:`trim` rolling back ``n`` trailing tokens."""
+        return self.trim(n)
+
+    def truncate(self, n: int) -> int:
+        """Alias for :meth:`trim` rolling back ``n`` trailing tokens."""
+        return self.trim(n)
+
+    def update_and_fetch(self, k: mx.array, v: mx.array) -> tuple[mx.array, mx.array]:
+        """Update cache with ``(k, v)`` and return ``(K, V)`` for attention.
+
+        For prefill (``L_q > 1``) at ``offset == 0``, stores the quantized representation
+        while returning the exact incoming full-precision ``(k, v)``. For chunked prefill
+        (``L_q > 1, offset > 0``), concatenates ``fetch_dequantized()`` of prior tokens
+        with the exact incoming ``(k, v)`` before quantizing the incoming chunk.
+        """
+        L_new = int(k.shape[2])
+        if L_new > 1:
+            if self.offset == 0:
+                self.update(k, v)
+                return k, v
+            k_prior, v_prior = self.fetch_dequantized()
+            assert self._dtype is not None
+            k_tail = k if k.dtype == self._dtype else k.astype(self._dtype)
+            v_tail = v if v.dtype == self._dtype else v.astype(self._dtype)
+            self.update(k, v)
+            return mx.concatenate([k_prior, k_tail], axis=2), mx.concatenate([v_prior, v_tail], axis=2)
+        self.update(k, v)
+        return self.fetch_dequantized()
+
+    def decode_attention(
+        self,
+        q: mx.array,
+        k_new: Optional[mx.array] = None,
+        v_new: Optional[mx.array] = None,
+        scale: Optional[float] = None,
+        backend: str = "metal",
+        gqa_packed: bool = True,
+        n_splits: Optional[int] = None,
+        autotune_splits: bool = True,
+    ) -> mx.array:
+        """Append optional ``(k_new, v_new)`` and compute single-token fused KIVI attention."""
+        if k_new is not None and v_new is not None:
+            self.update(k_new, v_new)
+        if self.offset == 0 or self._dtype is None:
+            raise RuntimeError("QuantizedKVCache has zero tokens; cannot decode attention")
+
+        B, H_q, L_q, D = q.shape
+        H_kv = self._n_kv_heads
+        if H_q % H_kv != 0:
+            raise ValueError(f"Query heads H_q ({H_q}) must be divisible by KV heads H_kv ({H_kv})")
+        if scale is None:
+            scale = 1.0 / math.sqrt(D)
+
+        global _KIVI_DUMMY_U32, _KIVI_DUMMY_U8, _KIVI_DUMMY_F32
+        if L_q == 0:
+            return mx.zeros_like(q)
+
+        if L_q > 1 and D in (64, 128) and L_q <= self.offset and (self.n_blocks > 0 or self.res_len > 0 or self.sink_len > 0):
+            out_dtype = q.dtype
+            work_dtype = self._dtype
+            if q.dtype != work_dtype:
+                q = q.astype(work_dtype)
+
+            BH_q = B * H_q
+            BH_kv = B * H_kv
+            gqa_ratio = H_q // H_kv
+            q_offset = self.offset - L_q
+            scale_val = float(scale)
+            scale_log2_arr = self._scale_log2_cache.get(scale_val)
+            if scale_log2_arr is None:
+                scale_log2_arr = mx.array([scale_val * 1.4426950408889634], dtype=mx.float32)
+                self._scale_log2_cache[scale_val] = scale_log2_arr
+
+            assert self.k_res is not None and self.v_res is not None
+            res_flat = self._res_flat_cache
+            if res_flat is None:
+                res_flat = (
+                    self.k_res.reshape(BH_kv * self.residual_len * D),
+                    self.v_res.reshape(BH_kv * self.residual_len * D),
+                )
+                self._res_flat_cache = res_flat
+            kres_flat, vres_flat = res_flat
+
+            if self.sink_len > 0:
+                assert self.k_sink is not None and self.v_sink is not None
+                sink_flat = self._sink_flat_cache
+                if sink_flat is None:
+                    sink_flat = (
+                        self.k_sink.reshape(BH_kv * self.sink_tokens * D),
+                        self.v_sink.reshape(BH_kv * self.sink_tokens * D),
+                    )
+                    self._sink_flat_cache = sink_flat
+                ksink_flat, vsink_flat = sink_flat
+            else:
+                ksink_flat, vsink_flat = kres_flat, vres_flat
+
+            if self.n_blocks > 0:
+                blk_flat = self._block_flat_cache
+                if blk_flat is None:
+                    if self.k_hi_q is not None:
+                        khi_q_flat = self.k_hi_q.reshape(-1)
+                    else:
+                        if _KIVI_DUMMY_U32 is None:
+                            _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
+                        khi_q_flat = _KIVI_DUMMY_U32
+
+                    if self.k_hi_idx is not None:
+                        khi_idx_flat = self.k_hi_idx.reshape(-1)
+                    else:
+                        if _KIVI_DUMMY_U8 is None:
+                            _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
+                        khi_idx_flat = _KIVI_DUMMY_U8
+
+                    assert self.k_q is not None and self.k_scales is not None and self.k_biases is not None
+                    assert self.v_q is not None and self.v_scales is not None and self.v_biases is not None
+                    blk_flat = (
+                        self.k_q.reshape(-1),
+                        self.k_scales.reshape(-1),
+                        self.k_biases.reshape(-1),
+                        khi_q_flat,
+                        khi_idx_flat,
+                        self.v_q.reshape(-1),
+                        self.v_scales.reshape(-1),
+                        self.v_biases.reshape(-1),
+                    )
+                    self._block_flat_cache = blk_flat
+                kq_flat, ks_flat, kb_flat, khi_q_flat, khi_idx_flat, vq_flat, vs_flat, vb_flat = blk_flat
+            else:
+                if _KIVI_DUMMY_U32 is None:
+                    _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
+                if _KIVI_DUMMY_U8 is None:
+                    _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
+                dummy_t = mx.zeros((1,), dtype=work_dtype)
+                kq_flat = vq_flat = khi_q_flat = _KIVI_DUMMY_U32
+                khi_idx_flat = _KIVI_DUMMY_U8
+                ks_flat = kb_flat = vs_flat = vb_flat = dummy_t
+
+            use_simd_prefill = (L_q >= 8) and (work_dtype in (mx.float16, mx.bfloat16))
+            if use_simd_prefill:
+                scale_arr = self._scale_raw_cache.get(scale_val) if hasattr(self, "_scale_raw_cache") else None
+                if scale_arr is None:
+                    if not hasattr(self, "_scale_raw_cache"):
+                        self._scale_raw_cache = {}
+                    scale_arr = mx.array([scale_val], dtype=mx.float32)
+                    self._scale_raw_cache[scale_val] = scale_arr
+                k_prefill = _get_kivi_flash_simd_prefill_kernel(
+                    D, self.bits, self.k_group_size, self._top_c, v_group_size=self.v_group_size, v_bits=self.v_bits
+                )
+                n_q_tiles = (L_q + 31) // 32
+                scale_in = scale_arr
+            else:
+                k_prefill = _get_kivi_flash_prefill_kernel(
+                    D, self.bits, self.k_group_size, self._top_c, v_group_size=self.v_group_size, v_bits=self.v_bits
+                )
+                n_q_tiles = (L_q + 3) // 4
+                scale_in = scale_log2_arr
+            p_info = mx.array(
+                [
+                    L_q,
+                    q_offset,
+                    self.n_blocks,
+                    self.cap_blocks,
+                    self.res_len,
+                    self.residual_len,
+                    gqa_ratio,
+                    self.sink_len,
+                    self.sink_tokens,
+                ],
+                dtype=mx.uint32,
+            )
+            (out_flat,) = k_prefill(
+                inputs=[
+                    q.reshape(BH_q * L_q * D),
+                    kq_flat,
+                    ks_flat,
+                    kb_flat,
+                    khi_q_flat,
+                    khi_idx_flat,
+                    vq_flat,
+                    vs_flat,
+                    vb_flat,
+                    ksink_flat,
+                    vsink_flat,
+                    kres_flat,
+                    vres_flat,
+                    p_info,
+                    scale_in,
+                ],
+                template=[("T", work_dtype)],
+                output_shapes=[(BH_q * L_q * D,)],
+                output_dtypes=[work_dtype],
+                grid=(128, n_q_tiles, BH_q),
+                threadgroup=(128, 1, 1),
+            )
+            out = out_flat.reshape(B, H_q, L_q, D)
+            return out.astype(out_dtype) if out.dtype != out_dtype else out
+
+        if L_q != 1 or D not in (64, 128):
+            k_full, v_full = self.fetch_dequantized()
+            if L_q > 1:
+                L_k = self.offset
+                if L_q > L_k:
+                    raise ValueError(f"Query length L_q ({L_q}) exceeds cached KV length ({L_k})")
+                if k_full.dtype != q.dtype:
+                    k_full = k_full.astype(q.dtype)
+                if v_full.dtype != q.dtype:
+                    v_full = v_full.astype(q.dtype)
+                if L_q == L_k:
+                    fb_backend = "sdpa" if (D > 256 or (D not in (64, 128) and backend == "metal")) else backend
+                    return flash_tiled_attention(q, k_full, v_full, causal=True, scale=scale, backend=fb_backend)
+                # Bottom-right aligned causal mask for speculative verification / chunked append (1 < L_q < L_k).
+                return mx.fast.scaled_dot_product_attention(q, k_full, v_full, scale=scale, mask="causal")
+            fb_backend = "sdpa" if (D > 256 or (D not in (64, 128) and backend == "metal")) else backend
+            return flash_tiled_attention(q, k_full, v_full, causal=False, scale=scale, backend=fb_backend)
+
+        out_dtype = q.dtype
+        work_dtype = self._dtype
+        if q.dtype != work_dtype:
+            q = q.astype(work_dtype)
+        dt_tag = "fp16" if work_dtype == mx.float16 else ("bf16" if work_dtype == mx.bfloat16 else "fp32")
+
+        BH_q = B * H_q
+        H_kv = self._n_kv_heads
+        BH_kv = B * H_kv
+        gqa_ratio = H_q // H_kv
+        use_gqa_packed = gqa_packed and (1 <= gqa_ratio <= 8)
+        q_flat = q.reshape(BH_q * D)
+        scale_val = float(scale)
+        scale_log2_arr = self._scale_log2_cache.get(scale_val)
+        if scale_log2_arr is None:
+            scale_log2_arr = mx.array([scale_val * 1.4426950408889634], dtype=mx.float32)
+            self._scale_log2_cache[scale_val] = scale_log2_arr
+
+        assert self.k_res is not None and self.v_res is not None
+        res_flat = self._res_flat_cache
+        if res_flat is None:
+            res_flat = (
+                self.k_res.reshape(BH_kv * self.residual_len * D),
+                self.v_res.reshape(BH_kv * self.residual_len * D),
+            )
+            self._res_flat_cache = res_flat
+        kres_flat, vres_flat = res_flat
+
+        has_sinks = self.sink_len > 0
+        if has_sinks:
+            assert self.k_sink is not None and self.v_sink is not None
+            sink_flat = self._sink_flat_cache
+            if sink_flat is None:
+                sink_flat = (
+                    self.k_sink.reshape(BH_kv * self.sink_tokens * D),
+                    self.v_sink.reshape(BH_kv * self.sink_tokens * D),
+                )
+                self._sink_flat_cache = sink_flat
+            ksink_flat, vsink_flat = sink_flat
+        else:
+            ksink_flat, vsink_flat = kres_flat, vres_flat
+
+        if self.n_blocks > 0:
+            assert self.k_q is not None and self.k_scales is not None and self.k_biases is not None
+            assert self.v_q is not None and self.v_scales is not None and self.v_biases is not None
+            if use_gqa_packed:
+                if BH_kv <= 2 and self.n_blocks >= 192:
+                    default_splits = min(32, self.n_blocks)
+                else:
+                    default_splits = min(max(8, min(32, (128 + BH_kv - 1) // BH_kv)), self.n_blocks)
+            elif BH_q >= 8 and self.n_blocks >= 96:
+                default_splits = min(8, self.n_blocks)
+            elif BH_q * 16 >= 64:
+                default_splits = min(16, self.n_blocks)
+            else:
+                default_splits = min(32, self.n_blocks)
+
+            blk_flat = self._block_flat_cache
+            if blk_flat is None:
+                if self.k_hi_q is not None:
+                    khi_q_flat = self.k_hi_q.reshape(-1)
+                else:
+                    if _KIVI_DUMMY_U32 is None:
+                        _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
+                    khi_q_flat = _KIVI_DUMMY_U32
+
+                if self.k_hi_idx is not None:
+                    khi_idx_flat = self.k_hi_idx.reshape(-1)
+                else:
+                    if _KIVI_DUMMY_U8 is None:
+                        _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
+                    khi_idx_flat = _KIVI_DUMMY_U8
+
+                blk_flat = (
+                    self.k_q.reshape(-1),
+                    self.k_scales.reshape(-1),
+                    self.k_biases.reshape(-1),
+                    khi_q_flat,
+                    khi_idx_flat,
+                    self.v_q.reshape(-1),
+                    self.v_scales.reshape(-1),
+                    self.v_biases.reshape(-1),
+                )
+                self._block_flat_cache = blk_flat
+            kq_flat, ks_flat, kb_flat, khi_q_flat, khi_idx_flat, vq_flat, vs_flat, vb_flat = blk_flat
+
+            if use_gqa_packed:
+                k1 = _get_kivi_gqa_decode_stage1_kernel(
+                    D,
+                    self.bits,
+                    self.k_group_size,
+                    self._top_c,
+                    gqa_ratio,
+                    dtype_tag=dt_tag,
+                    v_group_size=self.v_group_size,
+                    v_bits=self.v_bits,
+                )
+                grid_y = BH_kv
+                s1_tg = 64
+            else:
+                k1 = _get_kivi_decode_stage1_kernel(
+                    D, self.bits, self.k_group_size, self._top_c, v_group_size=self.v_group_size, v_bits=self.v_bits
+                )
+                grid_y = BH_q
+                s1_tg = 128
+
+            def _get_s1_info(nsp: int) -> mx.array:
+                s1_key = (self.n_blocks, self.cap_blocks, gqa_ratio, nsp)
+                arr = self._s1_info_cache.get(s1_key)
+                if arr is None:
+                    arr = mx.array(list(s1_key), dtype=mx.uint32)
+                    if len(self._s1_info_cache) > 16:
+                        self._s1_info_cache.clear()
+                    self._s1_info_cache[s1_key] = arr
+                return arr
+
+            def _get_s2_info(nsp: int) -> mx.array:
+                s2_key = (self.res_len, self.residual_len, gqa_ratio, nsp, self.sink_len, self.sink_tokens)
+                arr = self._s2_info_cache.get(s2_key)
+                if arr is None:
+                    arr = mx.array(list(s2_key), dtype=mx.uint32)
+                    if len(self._s2_info_cache) > 64:
+                        self._s2_info_cache.clear()
+                    self._s2_info_cache[s2_key] = arr
+                return arr
+
+            k2_split = _get_kivi_reduce_and_residual_kernel(
+                D, has_splits=True, has_sinks=has_sinks, dtype_tag=dt_tag
+            )
+
+            if n_splits is not None:
+                chosen_splits = min(max(1, int(n_splits)), self.n_blocks)
+            elif autotune_splits and self.n_blocks >= 48:
+                bucket = _kivi_block_bucket(self.n_blocks)
+                split_key = (
+                    _kivi_chip_name(),
+                    int(BH_kv),
+                    int(gqa_ratio if use_gqa_packed else -BH_q),
+                    int(D),
+                    int(self.bits),
+                    int(self.k_group_size),
+                    int(self._top_c),
+                    int(bucket),
+                    dt_tag,
+                )
+                cached_sp = _KIVI_SPLITK_AUTOTUNE_CACHE.get(split_key)
+                if cached_sp is not None:
+                    chosen_splits = min(int(cached_sp), self.n_blocks)
+                else:
+                    cands_tuple = (
+                        (16, 24, 32, 48, 64)
+                        if self.n_blocks >= 384
+                        else ((8, 16, 24, 32, 48, 64, 96) if self.n_blocks >= 192 else (8, 16, 24, 32, 48, 64))
+                    )
+                    cands = [s for s in cands_tuple if s <= self.n_blocks and s != default_splits]
+                    if not cands:
+                        chosen_splits = default_splits
+                    else:
+                        eval_arrs = [
+                            q_flat,
+                            kq_flat,
+                            ks_flat,
+                            kb_flat,
+                            khi_q_flat,
+                            khi_idx_flat,
+                            vq_flat,
+                            vs_flat,
+                            vb_flat,
+                            kres_flat,
+                            vres_flat,
+                            scale_log2_arr,
+                        ]
+                        if has_sinks:
+                            eval_arrs.extend((ksink_flat, vsink_flat))
+                        mx.eval(*eval_arrs)
+
+                        def _make_split_fn(nsp: int) -> Callable[[], mx.array]:
+                            s1i = _get_s1_info(nsp)
+                            s2i = _get_s2_info(nsp)
+                            mx.eval(s1i, s2i)
+
+                            def _run() -> mx.array:
+                                po, pm, pl = k1(
+                                    inputs=[
+                                        q_flat,
+                                        kq_flat,
+                                        ks_flat,
+                                        kb_flat,
+                                        khi_q_flat,
+                                        khi_idx_flat,
+                                        vq_flat,
+                                        vs_flat,
+                                        vb_flat,
+                                        s1i,
+                                        scale_log2_arr,
+                                    ],
+                                    template=[("T", work_dtype)],
+                                    output_shapes=[(BH_q * nsp * D,), (BH_q * nsp,), (BH_q * nsp,)],
+                                    output_dtypes=[mx.float32, mx.float32, mx.float32],
+                                    grid=(s1_tg * nsp, grid_y, 1),
+                                    threadgroup=(s1_tg, 1, 1),
+                                )
+                                return k2_split(
+                                    inputs=[
+                                        po,
+                                        pm,
+                                        pl,
+                                        q_flat,
+                                        ksink_flat,
+                                        vsink_flat,
+                                        kres_flat,
+                                        vres_flat,
+                                        s2i,
+                                        scale_log2_arr,
+                                    ],
+                                    template=[("T", work_dtype)],
+                                    output_shapes=[(BH_q * D,)],
+                                    output_dtypes=[work_dtype],
+                                    grid=(128, BH_q, 1),
+                                    threadgroup=(128, 1, 1),
+                                )[0]
+
+                            return _run
+
+                        base_fn = _make_split_fn(default_splits)
+                        best_sp = default_splits
+                        best_ratio = 1.0
+                        for cand_sp in cands:
+                            t_base, t_cand = _bench_kivi_pair_ms(base_fn, _make_split_fn(cand_sp))
+                            ratio = t_cand / max(t_base, 1e-9)
+                            if ratio < 0.90 and ratio < best_ratio:
+                                best_ratio = ratio
+                                best_sp = cand_sp
+                        chosen_splits = best_sp
+                    _KIVI_SPLITK_AUTOTUNE_CACHE[split_key] = int(chosen_splits)
+                    if _KIVI_SPLITK_ON_UPDATE is not None:
+                        _KIVI_SPLITK_ON_UPDATE(split_key, int(chosen_splits))
+            else:
+                chosen_splits = default_splits
+
+            n_splits_used = chosen_splits
+            s1_info = _get_s1_info(n_splits_used)
+            part_o, part_m, part_l = k1(
+                inputs=[
+                    q_flat,
+                    kq_flat,
+                    ks_flat,
+                    kb_flat,
+                    khi_q_flat,
+                    khi_idx_flat,
+                    vq_flat,
+                    vs_flat,
+                    vb_flat,
+                    s1_info,
+                    scale_log2_arr,
+                ],
+                template=[("T", work_dtype)],
+                output_shapes=[(BH_q * n_splits_used * D,), (BH_q * n_splits_used,), (BH_q * n_splits_used,)],
+                output_dtypes=[mx.float32, mx.float32, mx.float32],
+                grid=(s1_tg * n_splits_used, grid_y, 1),
+                threadgroup=(s1_tg, 1, 1),
+            )
+            k2 = k2_split
+            s2_info = _get_s2_info(n_splits_used)
+        else:
+            n_splits_used = 0
+            if _KIVI_DUMMY_F32 is None:
+                _KIVI_DUMMY_F32 = mx.zeros((1,), dtype=mx.float32)
+            part_o = _KIVI_DUMMY_F32
+            part_m = _KIVI_DUMMY_F32
+            part_l = _KIVI_DUMMY_F32
+            k2 = _get_kivi_reduce_and_residual_kernel(
+                D, has_splits=False, has_sinks=has_sinks, dtype_tag=dt_tag
+            )
+            s2_key = (self.res_len, self.residual_len, gqa_ratio, 0, self.sink_len, self.sink_tokens)
+            s2_info = self._s2_info_cache.get(s2_key)
+            if s2_info is None:
+                s2_info = mx.array(list(s2_key), dtype=mx.uint32)
+                if len(self._s2_info_cache) > 64:
+                    self._s2_info_cache.clear()
+                self._s2_info_cache[s2_key] = s2_info
+
+        s2_tg = 128 if (n_splits_used > 0 or has_sinks) else 32
+        (out_flat,) = k2(
+            inputs=[part_o, part_m, part_l, q_flat, ksink_flat, vsink_flat, kres_flat, vres_flat, s2_info, scale_log2_arr],
+            template=[("T", work_dtype)],
+            output_shapes=[(BH_q * D,)],
+            output_dtypes=[work_dtype],
+            grid=(s2_tg, BH_q, 1),
+            threadgroup=(s2_tg, 1, 1),
+        )
+        out = out_flat.reshape(B, H_q, 1, D)
+        return out.astype(out_dtype) if out.dtype != out_dtype else out
+
+
+class FermatKIVICache:
+    """Drop-in ``mlx_lm`` KV-cache adapter backed by block-grouped KIVI 2-bit / 4-bit storage.
+
+    Note: Exposes ``kivi_bits`` instead of ``.bits`` so ``mlx_lm.models.base.scaled_dot_product_attention``
+    treats returned prefill tensors from :meth:`update_and_fetch` as normal floating tensors while
+    single-token autoregressive steps route through :meth:`decode_attention` without full KV
+    materialization when attached via :func:`make_kivi_prompt_cache`.
+    """
+
+    def __init__(
+        self,
+        bits: int = 4,
+        group_size: int = 64,
+        residual_len: int = 64,
+        block_step: int = 8,
+        k_group_size: int = 64,
+        k_outlier_ratio: Optional[float] = None,
+        sink_tokens: int = 0,
+        k_salient_metric: str = "rms",
+        k_hi_crest_limit: Optional[float] = None,
+        v_group_size: Optional[int] = None,
+        v_bits: Optional[int] = None,
+    ) -> None:
+        self._kivi = QuantizedKVCache(
+            bits=bits,
+            group_size=group_size,
+            residual_len=residual_len,
+            block_step=block_step,
+            k_group_size=k_group_size,
+            k_outlier_ratio=k_outlier_ratio,
+            sink_tokens=sink_tokens,
+            k_salient_metric=k_salient_metric,
+            k_hi_crest_limit=k_hi_crest_limit,
+            v_group_size=v_group_size,
+            v_bits=v_bits,
+        )
+        self.kivi_bits = int(bits)
+        self.v_bits = int(self._kivi.v_bits)
+        self.k_group_size = int(k_group_size)
+        self.v_group_size = int(self._kivi.v_group_size)
+        self.k_outlier_ratio = float(self._kivi.k_outlier_ratio)
+        self.sink_tokens = int(self._kivi.sink_tokens)
+        self.k_salient_metric = str(self._kivi.k_salient_metric)
+        self.k_hi_crest_limit = self._kivi.k_hi_crest_limit
+        self.group_size = int(group_size)
+
+    @property
+    def offset(self) -> int:
+        return self._kivi.offset
+
+    def size(self) -> int:
+        return self._kivi.offset
+
+    def empty(self) -> bool:
+        return self._kivi.offset == 0
+
+    @property
+    def nbytes(self) -> int:
+        return self._kivi.nbytes_used
+
+    @property
+    def effective_bpw(self) -> float:
+        return self._kivi.effective_bpw
+
+    @property
+    def nbytes_used(self) -> int:
+        return self._kivi.nbytes_used
+
+    @property
+    def nbytes_allocated(self) -> int:
+        return self._kivi.nbytes_allocated
+
+    @property
+    def state(self) -> tuple[mx.array, ...]:
+        return tuple(self._kivi.arrays())
+
+    def is_trimmable(self) -> bool:
+        return True
+
+    def trim(self, n: int) -> int:
+        return self._kivi.trim(n)
+
+    def rewind(self, n: int) -> int:
+        return self._kivi.rewind(n)
+
+    def truncate(self, n: int) -> int:
+        return self._kivi.truncate(n)
+
+    def make_mask(self, N: int, return_array: bool = False, window_size: Optional[int] = None) -> Any:
+        offset = self._kivi.offset
+        if N == 1 and not return_array and (window_size is None or offset < window_size):
+            return None
+        if not return_array and (window_size is None or offset + N <= window_size):
+            return "causal"
+        rinds = mx.arange(offset + N)
+        linds = mx.arange(offset, offset + N) if offset else rinds
+        mask = linds[:, None] >= rinds[None, :]
+        if window_size is not None:
+            mask = mask & (linds[:, None] < rinds[None, :] + window_size)
+        return mask
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
+        return self._kivi.update_and_fetch(keys, values)
+
+    def reserve_blocks(self, needed_blocks: int) -> None:
+        self._kivi.reserve_blocks(needed_blocks)
+
+    def fetch_dequantized(self) -> tuple[mx.array, mx.array]:
+        return self._kivi.fetch_dequantized()
+
+    def decode_attention(
+        self,
+        queries: mx.array,
+        keys_new: Optional[mx.array] = None,
+        values_new: Optional[mx.array] = None,
+        scale: Optional[float] = None,
+        backend: str = "metal",
+        gqa_packed: bool = True,
+        n_splits: Optional[int] = None,
+        autotune_splits: bool = True,
+    ) -> mx.array:
+        return self._kivi.decode_attention(
+            queries,
+            keys_new,
+            values_new,
+            scale=scale,
+            backend=backend,
+            gqa_packed=gqa_packed,
+            n_splits=n_splits,
+            autotune_splits=autotune_splits,
+        )
+
+
+def _patch_kivi_fused_decode(attn: nn.Module) -> None:
+    """Idempotently enable zero-materialization Metal KIVI L_q=1 decode on Attention classes."""
+    required = ("q_proj", "k_proj", "v_proj", "o_proj", "n_heads", "n_kv_heads", "rope", "scale")
+    if not all(hasattr(attn, attr) for attr in required):
+        return
+    cls = type(attn)
+    if getattr(cls, "_fermat_kivi_patched", False):
+        return
+    orig_call = cls.__call__
+
+    def _kivi_call(
+        self_attn: Any,
+        x: mx.array,
+        mask: Optional[Any] = None,
+        cache: Optional[Any] = None,
+    ) -> mx.array:
+        win_sz = getattr(self_attn, "window_size", getattr(self_attn, "sliding_window", None))
+        is_causal_or_none = mask is None or (isinstance(mask, str) and mask == "causal")
+        if (
+            isinstance(cache, FermatKIVICache)
+            and x.ndim == 3
+            and (x.shape[1] == 1 or (x.shape[1] > 1 and cache.offset > 0))
+            and is_causal_or_none
+            and (win_sz is None or cache.offset + int(x.shape[1]) <= int(win_sz))
+            and getattr(self_attn, "sinks", None) is None
+        ):
+            B, L, _ = x.shape
+            queries = self_attn.q_proj(x).reshape(B, L, self_attn.n_heads, -1).transpose(0, 2, 1, 3)
+            keys = self_attn.k_proj(x).reshape(B, L, self_attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+            values = self_attn.v_proj(x).reshape(B, L, self_attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+            q_norm = getattr(self_attn, "q_norm", None)
+            k_norm = getattr(self_attn, "k_norm", None)
+            if q_norm is not None:
+                queries = q_norm(queries)
+            if k_norm is not None:
+                keys = k_norm(keys)
+            D = int(queries.shape[-1])
+            if D in (64, 128):
+                queries = self_attn.rope(queries, offset=cache.offset)
+                keys = self_attn.rope(keys, offset=cache.offset)
+                output = cache.decode_attention(queries, keys, values, scale=self_attn.scale)
+                output = output.reshape(1, 1, -1) if (B == 1 and L == 1) else output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+                return self_attn.o_proj(output)
+        return orig_call(self_attn, x, mask=mask, cache=cache)
+
+    cls._fermat_orig_call = orig_call  # type: ignore[attr-defined]
+    cls.__call__ = _kivi_call  # type: ignore[method-assign]
+    cls._fermat_kivi_patched = True  # type: ignore[attr-defined]
+
+
+def make_kivi_prompt_cache(
+    model: nn.Module,
+    bits: int = 4,
+    k_group_size: int = 64,
+    k_outlier_ratio: Optional[float] = None,
+    attach_fused_decode: bool = True,
+    sink_tokens: int = 4,
+    k_salient_metric: str = "var",
+    k_hi_crest_limit: Optional[float] = 6.5,
+    v_group_size: Optional[int] = None,
+    v_bits: Optional[int] = None,
+) -> list[FermatKIVICache]:
+    """Construct a per-layer ``FermatKIVICache`` list compatible with ``mlx_lm.stream_generate``.
+
+    Args:
+        model: Target LLM exposing ``.layers`` or ``.model.layers``.
+        bits: Key quantization bit-width (``2`` or ``4``).
+        k_group_size: Per-channel Key block length along sequence (``16``, ``32``, or ``64``).
+        k_outlier_ratio: Fraction of salient Key channels promoted to 4-bit at ``bits=2``
+            (``None`` defaults to ``0.625`` -> ~3.16 bpw; ``0.0`` enables pure 2-bit KV).
+        attach_fused_decode: Patch attention layers for zero-materialization ``L_q == 1`` decode.
+        sink_tokens: Number of leading attention-sink tokens retained in full KV precision.
+        k_salient_metric: Key channel promotion metric (``"var"``, ``"var_range"``, or ``"rms"``).
+        k_hi_crest_limit: Optional crest-ratio guard preventing 4-bit outlier clipping on sparse spikes.
+        v_group_size: Value quantization group width along head_dim (``64`` default, ``32``, or ``128``).
+        v_bits: Optional independent Value bit-width (``2``, ``3``, or ``4``; defaults to ``bits``).
+    """
+    inner = getattr(model, "model", model)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        raise ValueError("Model must expose `.layers` or `.model.layers` to construct KIVI prompt cache")
+
+    caches = [
+        FermatKIVICache(
+            bits=bits,
+            k_group_size=k_group_size,
+            k_outlier_ratio=k_outlier_ratio,
+            sink_tokens=sink_tokens,
+            k_salient_metric=k_salient_metric,
+            k_hi_crest_limit=k_hi_crest_limit,
+            v_group_size=v_group_size,
+            v_bits=v_bits,
+        )
+        for _ in range(len(layers))
+    ]
+    if attach_fused_decode:
+        for blk in layers:
+            attn = getattr(blk, "self_attn", None)
+            if attn is not None:
+                _patch_kivi_fused_decode(attn)
+    return caches
+
+
+def _extract_kv_cache_arrays(caches: list[Any]) -> list[mx.array]:
+    """Collect active MLX arrays across KIVI, SSD, Preallocated, and mlx_lm caches for bounded mx.eval."""
+    arrs: list[mx.array] = []
+    for c in caches:
+        if c is None:
+            continue
+        if isinstance(c, QuantizedKVCache):
+            arrs.extend(c.arrays())
+            continue
+        if isinstance(c, FermatKIVICache):
+            arrs.extend(c._kivi.arrays())
+            continue
+        if isinstance(c, tuple):
+            arrs.extend(a for a in c if isinstance(a, mx.array))
+            continue
+        for attr in ("k_res", "v_res", "keys", "values", "ssm_state", "conv_state"):
+            v = getattr(c, attr, None)
+            if isinstance(v, mx.array):
+                arrs.append(v)
+        st = getattr(c, "state", None)
+        if isinstance(st, (tuple, list)):
+            arrs.extend(a for a in st if isinstance(a, mx.array))
+    return arrs
+
+
+def chunked_prefill_with_cache(
+    model: nn.Module,
+    prompt_tokens: mx.array,
+    cache: Optional[list[Any]] = None,
+    *,
+    chunk_size: int = 512,
+    clear_cache_every: int = 1,
+) -> tuple[mx.array, list[Any]]:
+    """Prefill ``prompt_tokens`` in bounded chunks of ``chunk_size`` without materializing 32K logits or KV buffers.
+
+    Evaluates only the trailing logits slice and active cache state between chunks and invokes
+    ``mx.clear_cache()`` every ``clear_cache_every`` chunks so long-context prefills (32K+)
+    remain strictly bounded under 2.5 GB on 8 GB unified-memory Apple Silicon.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if prompt_tokens.ndim == 1:
+        prompt_tokens = prompt_tokens[None, :]
+    total_len = int(prompt_tokens.shape[1])
+    if total_len <= 0:
+        raise ValueError("prompt_tokens must contain at least 1 token")
+
+    use_fermat_model = hasattr(model, "forward_with_cache") and callable(getattr(model, "forward_with_cache"))
+    if cache is None:
+        if use_fermat_model:
+            from fermat.ssd_mamba import SSDLayer
+
+            from fermat.model import PreallocatedKVCache
+
+            blocks = getattr(model, "blocks", [])
+            cache = [
+                None if isinstance(getattr(blk, "mixer", None), SSDLayer) else PreallocatedKVCache()
+                for blk in blocks
+            ]
+        else:
+            cache = make_kivi_prompt_cache(model, bits=2)
+
+    last_logits: Optional[mx.array] = None
+    step_idx = 0
+    for start in range(0, total_len, chunk_size):
+        chunk = prompt_tokens[:, start : min(start + chunk_size, total_len)]
+        if use_fermat_model:
+            logits, cache = model.forward_with_cache(chunk, cache=cache)  # type: ignore[attr-defined]
+        else:
+            logits = model(chunk, cache=cache)
+        last_logits = logits[:, -1:, :]
+        mx.eval(last_logits, *_extract_kv_cache_arrays(cache))
+        if clear_cache_every > 0 and ((step_idx + 1) % clear_cache_every == 0) and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        if step_idx == 0 and total_len > chunk_size:
+            rem_tokens = total_len - int(chunk.shape[1])
+            reserved_any = False
+            for c in cache:
+                if isinstance(c, QuantizedKVCache):
+                    needed_toks = max(0, (c.offset + rem_tokens) - c.sink_tokens)
+                    c.reserve_blocks((needed_toks // c.group_size) + 2)
+                    reserved_any = True
+                elif isinstance(c, FermatKIVICache):
+                    needed_toks = max(0, (c._kivi.offset + rem_tokens) - c._kivi.sink_tokens)
+                    c._kivi.reserve_blocks((needed_toks // c._kivi.group_size) + 2)
+                    reserved_any = True
+            if reserved_any:
+                mx.eval(*_extract_kv_cache_arrays(cache))
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+        step_idx += 1
+
+    assert last_logits is not None
+    return last_logits, cache
+
+
+__all__ = [
+    "QuantizedKVCache",
+    "FermatKIVICache",
+    "make_kivi_prompt_cache",
+    "chunked_prefill_with_cache",
+]
