@@ -1,0 +1,160 @@
+{
+  "version": "1.5.1-colab",
+  "suite": "ret6_k125_v2",
+  "gpu": "Tesla T4, 15360 MiB",
+  "mlx": "0.32.5",
+  "passkey": {
+    "qwen3_4b_16k_ret6_k125_v2": {
+      "hits": 15,
+      "total": 15,
+      "kv_mb": 283.97,
+      "rows": [
+        {
+          "d": 0.1,
+          "seed": 0,
+          "ok": true,
+          "out": "82991<|im_end|>",
+          "plen": 16371,
+          "pref_s": 126.542,
+          "kv_mb": 282.98
+        },
+        {
+          "d": 0.1,
+          "seed": 1,
+          "ok": true,
+          "out": "47013<|im_end|>",
+          "plen": 16378,
+          "pref_s": 106.985,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.1,
+          "seed": 2,
+          "ok": true,
+          "out": "93118<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.465,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.3,
+          "seed": 0,
+          "ok": true,
+          "out": "82991<|im_end|>",
+          "plen": 16371,
+          "pref_s": 107.922,
+          "kv_mb": 282.98
+        },
+        {
+          "d": 0.3,
+          "seed": 1,
+          "ok": true,
+          "out": "47013<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.712,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.3,
+          "seed": 2,
+          "ok": true,
+          "out": "93118<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.569,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.5,
+          "seed": 0,
+          "ok": true,
+          "out": "82991<|im_end|>",
+          "plen": 16371,
+          "pref_s": 107.836,
+          "kv_mb": 282.98
+        },
+        {
+          "d": 0.5,
+          "seed": 1,
+          "ok": true,
+          "out": "47013<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.674,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.5,
+          "seed": 2,
+          "ok": true,
+          "out": "93118<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.678,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.7,
+          "seed": 0,
+          "ok": true,
+          "out": "82991<|im_end|>",
+          "plen": 16371,
+          "pref_s": 107.866,
+          "kv_mb": 282.98
+        },
+        {
+          "d": 0.7,
+          "seed": 1,
+          "ok": true,
+          "out": "47013<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.606,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.7,
+          "seed": 2,
+          "ok": true,
+          "out": "93118<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.635,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.9,
+          "seed": 0,
+          "ok": true,
+          "out": "82991<|im_end|>",
+          "plen": 16371,
+          "pref_s": 107.815,
+          "kv_mb": 282.98
+        },
+        {
+          "d": 0.9,
+          "seed": 1,
+          "ok": true,
+          "out": "47013<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.632,
+          "kv_mb": 283.97
+        },
+        {
+          "d": 0.9,
+          "seed": 2,
+          "ok": true,
+          "out": "93118<|im_end|>",
+          "plen": 16378,
+          "pref_s": 107.745,
+          "kv_mb": 283.97
+        }
+      ]
+    }
+  },
+  "kld_ppl": {},
+  "qwen3_4b_fp16_sanity": {
+    "casted_bf16": true,
+    "ok": true,
+    "out": "The passkey is provided directly in the text: **82991",
+    "plen": 507,
+    "pref_s": 34.889,
+    "kv_mb": 108.0
+  },
+  "elapsed_s": 1744.4
+}
