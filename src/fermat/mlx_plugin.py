@@ -50,6 +50,8 @@ __all__ = [
     "LayerPlan",
     "LinearWrapStats",
     "MultiDocChainedScheduler",
+    "RadixPrefixKVTree",
+    "RadixPrefixNode",
     "ScheduledClientResult",
     "SharedPrefixSlotScheduler",
     "attach_fermat_kv",
@@ -1110,6 +1112,7 @@ def make_shared_prefix_cache(
     model: Optional[Any] = None,
     attach_fused_decode: bool = True,
     flush_residual: bool = False,
+    backend: Optional[str] = None,
 ) -> list[Any]:
     """Wrap an immutable ``B=1`` prompt cache into a ``B``-batched shared-prefix request cache.
 
@@ -1133,15 +1136,17 @@ def make_shared_prefix_cache(
                 for seg in entry.prefixes:
                     if hasattr(seg, "flush_residual"):
                         seg.flush_residual()
-            out.append(ChainedPrefixKVCache(entry.prefixes, batch_size=B, left_padding=lp_list))
+            eff_be = backend if backend is not None else getattr(entry, "_backend", "auto")
+            out.append(ChainedPrefixKVCache(entry.prefixes, batch_size=B, left_padding=lp_list, backend=eff_be))
         elif isinstance(entry, SharedPrefixKVCache):
             if flush_residual and hasattr(entry.prefix, "flush_residual"):
                 entry.prefix.flush_residual()
-            out.append(SharedPrefixKVCache(entry.prefix, batch_size=B, left_padding=lp_list))
+            eff_be = backend if backend is not None else getattr(entry, "_backend", "auto")
+            out.append(SharedPrefixKVCache(entry.prefix, batch_size=B, left_padding=lp_list, backend=eff_be))
         elif isinstance(entry, (FermatKIVICache, QuantizedKVCache)):
             if flush_residual:
                 entry.flush_residual()
-            out.append(SharedPrefixKVCache(entry, batch_size=B, left_padding=lp_list))
+            out.append(SharedPrefixKVCache(entry, batch_size=B, left_padding=lp_list, backend=(backend or "auto")))
         else:
             out.append(_batch_stock_entry(entry, B, lp_list))
 
@@ -1157,6 +1162,7 @@ def make_chained_prefix_cache(
     model: Optional[Any] = None,
     attach_fused_decode: bool = True,
     flush_residual: bool = False,
+    backend: Optional[str] = None,
 ) -> list[Any]:
     """Wrap multiple ordered immutable ``B=1`` prefix caches (e.g. ``[system_cache, doc_cache]``).
 
@@ -1177,6 +1183,7 @@ def make_chained_prefix_cache(
             model=model,
             attach_fused_decode=attach_fused_decode,
             flush_residual=flush_residual,
+            backend=backend,
         )
     n_layers = len(segs[0])
     if any(len(s) != n_layers for s in segs):
@@ -1185,6 +1192,7 @@ def make_chained_prefix_cache(
     B, lp_list = _resolve_batch_and_lp(batch_size, left_padding)
     from fermat.kv_quant import ChainedPrefixKVCache, FermatKIVICache, QuantizedKVCache, SharedPrefixKVCache  # lazy
 
+    eff_be = backend or "auto"
     out: list[Any] = []
     for idx in range(n_layers):
         layer_entries = [s[idx] for s in segs]
@@ -1211,7 +1219,7 @@ def make_chained_prefix_cache(
                 is_kivi_layer = False
                 break
         if is_kivi_layer and kivi_segs:
-            out.append(ChainedPrefixKVCache(kivi_segs, batch_size=B, left_padding=lp_list))
+            out.append(ChainedPrefixKVCache(kivi_segs, batch_size=B, left_padding=lp_list, backend=eff_be))
         else:
             out.append(_batch_stock_entry(layer_entries[-1], B, lp_list))
 
@@ -1227,6 +1235,7 @@ def prefill_prefix_segment(
     chunk_size: int = 256,
     flush_residual: bool = True,
     attach_fused_decode: bool = True,
+    backend: Optional[str] = None,
 ) -> list[Any]:
     """Prefill ``segment_tokens`` causally atop ``base_prefix_caches`` returning ONLY the new ``1×`` delta cache.
 
@@ -1251,6 +1260,7 @@ def prefill_prefix_segment(
         model=model,
         attach_fused_decode=attach_fused_decode,
         flush_residual=False,
+        backend=backend,
     )
     _, work = chunked_prefill_with_cache(model, seg_2d, cache=work, chunk_size=int(chunk_size))
     delta: list[Any] = []
@@ -1516,10 +1526,14 @@ def _move_cache_slot(entry: Any, dst: int, src: int) -> None:
         import mlx.core as mx  # lazy
 
         if getattr(entry, "keys", None) is not None:
-            cur_idx = int(entry._idx)
-            if cur_idx > 0:
-                entry.keys[dst : dst + 1, :, :cur_idx, :] = entry.keys[src : src + 1, :, :cur_idx, :]
-                entry.values[dst : dst + 1, :, :cur_idx, :] = entry.values[src : src + 1, :, :cur_idx, :]
+            copy_len = (
+                int(entry.keys.shape[2])
+                if getattr(entry, "rotated", False)
+                else int(entry._idx)
+            )
+            if copy_len > 0:
+                entry.keys[dst : dst + 1, :, :copy_len, :] = entry.keys[src : src + 1, :, :copy_len, :]
+                entry.values[dst : dst + 1, :, :copy_len, :] = entry.values[src : src + 1, :, :copy_len, :]
         lp_l = [int(v) for v in entry.left_padding.tolist()]
         off_l = [int(v) for v in entry.offset.tolist()]
         lp_l[dst] = lp_l[src]
@@ -1583,6 +1597,7 @@ class SharedPrefixSlotScheduler:
         attach_fused_decode: bool = True,
         in_place_slots: bool = True,
         adaptive_slots: bool = True,
+        backend: Optional[str] = None,
     ) -> None:
         if max_batch_size is not None and int(max_batch_size) < 1:
             raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
@@ -1594,6 +1609,7 @@ class SharedPrefixSlotScheduler:
         self.prefill_chunk_size: int = int(prefill_chunk_size)
         self.in_place_slots: bool = bool(in_place_slots)
         self.adaptive_slots: bool = bool(adaptive_slots) and self.in_place_slots
+        self.backend: Optional[str] = backend
         if eos_token_ids is None:
             self.eos_token_ids: set[int] = set()
         elif isinstance(eos_token_ids, int):
@@ -1900,7 +1916,13 @@ class SharedPrefixSlotScheduler:
             )
             return req_id
 
-        c_new = make_shared_prefix_cache(self.prefix_cache, batch_size=1, model=None, attach_fused_decode=False)
+        c_new = make_shared_prefix_cache(
+            self.prefix_cache,
+            batch_size=1,
+            model=None,
+            attach_fused_decode=False,
+            backend=self.backend,
+        )
         if suf_len > 1:
             _, c_new = chunked_prefill_with_cache(
                 self.model,
@@ -2108,6 +2130,10 @@ class _EngineSubmission:
     sys_key: Optional[str] = None
     sys_ids: list[int] = field(default_factory=list)
     doc_store_key: Optional[str] = None
+    is_radix: bool = False
+    radix_segments: tuple[tuple[int, ...], ...] = ()
+    radix_seg_keys: tuple[Optional[str], ...] = ()
+    radix_leaf_key: Optional[str] = None
 
 
 class ContinuousBatchEngine:
@@ -2142,6 +2168,8 @@ class ContinuousBatchEngine:
         max_cached_docs: int = 2,
         max_cached_bytes_mb: Optional[float] = None,
         max_cached_systems: int = 2,
+        max_cached_nodes: int = 16,
+        backend: str = "auto",
     ) -> None:
         if int(max_batch_size) < 1:
             raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
@@ -2151,6 +2179,8 @@ class ContinuousBatchEngine:
             raise ValueError(f"max_cached_docs must be >= 1, got {max_cached_docs}")
         if int(max_cached_systems) < 1:
             raise ValueError(f"max_cached_systems must be >= 1, got {max_cached_systems}")
+        if int(max_cached_nodes) < 1:
+            raise ValueError(f"max_cached_nodes must be >= 1, got {max_cached_nodes}")
         if max_cached_bytes_mb is not None and float(max_cached_bytes_mb) <= 0.0:
             raise ValueError(f"max_cached_bytes_mb must be > 0 when set, got {max_cached_bytes_mb}")
         self.model = model
@@ -2169,6 +2199,8 @@ class ContinuousBatchEngine:
             int(round(float(max_cached_bytes_mb) * (1024**2))) if max_cached_bytes_mb is not None else None
         )
         self.max_cached_systems = int(max_cached_systems)
+        self.max_cached_nodes = int(max_cached_nodes)
+        self.backend = str(backend)
         if eos_token_ids is None:
             self.eos_token_ids: Optional[set[int]] = None
         elif isinstance(eos_token_ids, int):
@@ -2192,11 +2224,37 @@ class ContinuousBatchEngine:
             "sink_tokens": self.sink_tokens,
             "flush_residual": True,
         }
+        self._radix_config = {
+            "kind": "radix_tree_v1",
+            "kv_preset": self.kv_preset,
+            "sink_tokens": self.sink_tokens,
+            "flush_residual": self.flush_residual,
+        }
         self._cond = threading.Condition()
         self._pending: deque[_EngineSubmission] = deque()
         self._schedulers: dict[str, SharedPrefixSlotScheduler] = {}
         self._inflight: dict[str, dict[str, _EngineSubmission]] = {}
         self._chained_managers: OrderedDict[str, MultiDocChainedScheduler] = OrderedDict()
+        self._radix_tree = RadixPrefixKVTree(
+            self.model,
+            store=self._store,
+            model_id=self.model_id,
+            kv_preset=self.kv_preset,
+            sink_tokens=self.sink_tokens,
+            max_batch_size=self.max_batch_size,
+            prefill_chunk_size=self.prefill_chunk_size,
+            max_cached_nodes=self.max_cached_nodes,
+            max_cached_bytes_mb=self.max_cached_bytes_mb,
+            eos_token_ids=self.eos_token_ids,
+            attach_fused_decode=self.attach_fused_decode,
+            flush_residual=self.flush_residual,
+            in_place_slots=self.in_place_slots,
+            adaptive_slots=self.adaptive_slots,
+            backend=self.backend,
+        )
+        self._active_radix_paths: dict[str, tuple[str, ...]] = {}
+        self._radix_coalesced_admissions: int = 0
+        self._radix_stats_snap: dict[str, Any] = self._radix_tree.stats()
         self._seen_req_ids: set[str] = set()
         self._next_req_seq: int = 0
         self._worker: Optional[threading.Thread] = None
@@ -2262,6 +2320,10 @@ class ContinuousBatchEngine:
         sys_key: Optional[str] = None,
         sys_ids: Optional[list[int]] = None,
         doc_store_key: Optional[str] = None,
+        is_radix: bool = False,
+        radix_segments: tuple[tuple[int, ...], ...] = (),
+        radix_seg_keys: tuple[Optional[str], ...] = (),
+        radix_leaf_key: Optional[str] = None,
     ) -> Future[ScheduledClientResult]:
         if eos_token_ids is None:
             slot_eos = self.eos_token_ids
@@ -2306,6 +2368,10 @@ class ContinuousBatchEngine:
                     sys_key=sys_key,
                     sys_ids=list(sys_ids) if sys_ids is not None else [],
                     doc_store_key=doc_store_key,
+                    is_radix=is_radix,
+                    radix_segments=radix_segments,
+                    radix_seg_keys=radix_seg_keys,
+                    radix_leaf_key=radix_leaf_key,
                 )
             )
             self._cond.notify_all()
@@ -2407,6 +2473,72 @@ class ContinuousBatchEngine:
             doc_store_key=doc_store_key,
         )
 
+    def submit_radix(
+        self,
+        prefix_segments: Sequence[Sequence[int] | Any],
+        suffix_tokens: Sequence[int] | Any,
+        *,
+        max_tokens: int = 64,
+        segment_keys: Optional[Sequence[Optional[str]]] = None,
+        on_token: Optional[Callable[..., Any]] = None,
+        request_id: Optional[str] = None,
+        eos_token_ids: Optional[Sequence[int] | int] = None,
+        sampler: Optional[Callable[[Any], Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> Future[ScheduledClientResult]:
+        """Enqueue an arbitrary-depth (``n >= 1``) radix-tree prefix request (e.g. ``[Tenant, Corpus, SubDoc]``).
+
+        Requests sharing identical normalized ancestor paths coalesce automatically onto one batched
+        :class:`~fermat.kv_quant.ChainedPrefixKVCache` scheduler while sharing every resident ancestor
+        segment strictly ``1×`` in :class:`RadixPrefixKVTree` under byte-budgeted leaf-first LRU.
+        """
+        import numpy as np  # lazy
+        from fermat.doc_cache import make_radix_path_key  # lazy
+
+        raw_segs = list(prefix_segments)
+        if not raw_segs:
+            raise ValueError("prefix_segments cannot be empty")
+        if segment_keys is not None and len(segment_keys) != len(raw_segs):
+            raise ValueError(
+                f"segment_keys length ({len(segment_keys)}) must match prefix_segments ({len(raw_segs)})"
+            )
+        seg_tuples = tuple(
+            tuple(_normalize_token_list(seg, name=f"prefix_segments[{idx}]"))
+            for idx, seg in enumerate(raw_segs)
+        )
+        suf_ids = _normalize_token_list(suffix_tokens, name="suffix_tokens")
+        seg_hashes: list[str] = []
+        norm_seg_keys: list[Optional[str]] = []
+        for idx, seg_t in enumerate(seg_tuples):
+            rk = segment_keys[idx] if segment_keys is not None else None
+            norm_seg_keys.append(rk)
+            seg_hashes.append(
+                _normalize_store_key(
+                    rk,
+                    np.asarray(seg_t, dtype=np.int32).tobytes(),
+                    model_id=self.model_id,
+                    config=self._radix_config,
+                    key_name=f"segment_keys[{idx}]",
+                )
+            )
+        leaf_key = make_radix_path_key(seg_hashes, model_id=self.model_id, config=self._radix_config)
+        sched_key = f"radix:{leaf_key}"
+        return self._enqueue_submission(
+            sched_key=sched_key,
+            prefix_ids=list(seg_tuples[-1]),
+            suffix_ids=suf_ids,
+            max_tokens=max_tokens,
+            on_token=on_token,
+            request_id=request_id,
+            eos_token_ids=eos_token_ids,
+            sampler=sampler,
+            metadata=metadata,
+            is_radix=True,
+            radix_segments=seg_tuples,
+            radix_seg_keys=tuple(norm_seg_keys),
+            radix_leaf_key=leaf_key,
+        )
+
     def stats(self) -> dict[str, Any]:
         with self._cond:
             active_reqs = sum(s.active_count for s in self._schedulers.values())
@@ -2419,6 +2551,7 @@ class ContinuousBatchEngine:
             ch_doc_evictions = self._retired_chained_doc_evictions + sum(m.doc_evictions for m in mgrs)
             ch_cached_docs = sum(len(m._doc_lru) for m in mgrs)
             ch_cached_bytes = sum(m.cached_doc_bytes for m in mgrs)
+            rx = dict(self._radix_stats_snap)
             return {
                 "started": self._started,
                 "closed": self._closed,
@@ -2448,6 +2581,18 @@ class ContinuousBatchEngine:
                 "chained_peak_doc_bytes": max(self._peak_chained_doc_bytes, ch_cached_bytes),
                 "max_cached_docs": self.max_cached_docs,
                 "max_cached_bytes_mb": self.max_cached_bytes_mb,
+                "radix_node_builds": int(rx.get("node_builds", 0)),
+                "radix_node_hits": int(rx.get("node_hits", 0)),
+                "radix_node_store_hits": int(rx.get("node_store_hits", 0)),
+                "radix_node_evictions": int(rx.get("node_evictions", 0)),
+                "radix_node_splits": int(rx.get("node_splits", 0)),
+                "radix_coalesced_admissions": self._radix_coalesced_admissions,
+                "radix_resident_nodes": int(rx.get("resident_nodes", 0)),
+                "radix_total_nodes": int(rx.get("total_nodes", 0)),
+                "radix_resident_bytes": int(rx.get("resident_bytes", 0)),
+                "radix_peak_bytes": int(rx.get("peak_resident_bytes", 0)),
+                "radix_max_depth": int(rx.get("max_depth_seen", 0)),
+                "max_cached_nodes": self.max_cached_nodes,
             }
 
     def close(self, *, wait: bool = True, timeout: Optional[float] = 30.0) -> None:
@@ -2476,6 +2621,9 @@ class ContinuousBatchEngine:
             self._schedulers.clear()
             self._inflight.clear()
             self._chained_managers.clear()
+            self._active_radix_paths.clear()
+            self._radix_tree.clear()
+            self._radix_stats_snap = self._radix_tree.stats()
             self._closed = True
             self._cond.notify_all()
 
@@ -2516,6 +2664,8 @@ class ContinuousBatchEngine:
         active_docs_by_sys: dict[str, set[str]] = {}
         active_bytes_by_sys: dict[str, int] = {}
         pending_new_build_by_sys: set[str] = set()
+        active_radix_keys: set[str] = set()
+        pending_new_radix_build = False
         for dk in self._schedulers:
             if dk.startswith("chain:"):
                 _, s_k, d_k = dk.split(":", 2)
@@ -2523,6 +2673,8 @@ class ContinuousBatchEngine:
                 mgr = self._chained_managers.get(s_k)
                 if mgr is not None:
                     active_bytes_by_sys[s_k] = active_bytes_by_sys.get(s_k, 0) + mgr._doc_bytes.get(d_k, 0)
+            elif dk.startswith("radix:"):
+                active_radix_keys.add(dk)
 
         remaining: deque[_EngineSubmission] = deque()
         while self._pending:
@@ -2530,6 +2682,20 @@ class ContinuousBatchEngine:
             if sub.future.cancelled():
                 continue
             used = projected_used.get(sub.doc_key, 0)
+            if sub.is_radix:
+                if sub.doc_key not in active_radix_keys:
+                    # Serialize un-sized distinct radix branches under tight byte caps to avoid concurrent spikes.
+                    if self.max_cached_bytes is not None and (active_radix_keys or pending_new_radix_build):
+                        remaining.append(sub)
+                        continue
+                    pending_new_radix_build = True
+                if used < self.max_batch_size:
+                    projected_used[sub.doc_key] = used + 1
+                    active_radix_keys.add(sub.doc_key)
+                    admitted.append(sub)
+                else:
+                    remaining.append(sub)
+                continue
             if sub.is_chained:
                 assert sub.sys_key is not None and sub.doc_store_key is not None
                 sk = sub.sys_key
@@ -2626,6 +2792,39 @@ class ContinuousBatchEngine:
     def _build_or_load_scheduler(self, first_sub: _EngineSubmission) -> SharedPrefixSlotScheduler:
         import mlx.core as mx  # lazy
         from fermat.kv_quant import _extract_kv_cache_arrays, chunked_prefill_with_cache  # lazy
+
+        if first_sub.is_radix:
+            with self._cond:
+                protected_ids: set[str] = set()
+                for nids in self._active_radix_paths.values():
+                    protected_ids.update(nids)
+            leaf_node, path_caches = self._radix_tree.get_or_build_path(
+                first_sub.radix_segments,
+                segment_keys=first_sub.radix_seg_keys,
+                protected_node_ids=list(protected_ids),
+            )
+            with self._cond:
+                self._active_radix_paths[first_sub.doc_key] = tuple(n.node_id for n in leaf_node.chain())
+                self._radix_stats_snap = self._radix_tree.stats()
+            chained_tpl = make_chained_prefix_cache(
+                path_caches,
+                batch_size=1,
+                model=self.model,
+                attach_fused_decode=self.attach_fused_decode,
+                flush_residual=False,
+                backend=self.backend,
+            )
+            return SharedPrefixSlotScheduler(
+                self.model,
+                chained_tpl,
+                eos_token_ids=self.eos_token_ids,
+                max_batch_size=self.max_batch_size,
+                prefill_chunk_size=self.prefill_chunk_size,
+                attach_fused_decode=self.attach_fused_decode,
+                in_place_slots=self.in_place_slots,
+                adaptive_slots=self.adaptive_slots,
+                backend=self.backend,
+            )
 
         if first_sub.is_chained:
             assert first_sub.sys_key is not None and first_sub.doc_store_key is not None
@@ -2753,6 +2952,8 @@ class ContinuousBatchEngine:
                     self._prefix_coalesced_admissions += 1
                     if sub.is_chained:
                         self._chained_doc_coalesced_admissions += 1
+                    if sub.is_radix:
+                        self._radix_coalesced_admissions += 1
             self._admit_into_scheduler(sched, sub)
         return created_keys
 
@@ -2766,6 +2967,7 @@ class ContinuousBatchEngine:
                 entries.extend(mgr.system_cache)
             for delta in list(mgr._doc_lru.values()):
                 entries.extend(delta)
+        entries.extend(self._radix_tree.resident_caches())
         return kv_cache_nbytes(entries) if entries else {"fermat": 0, "other": 0, "total": 0}
 
     def _worker_loop(self) -> None:
@@ -2836,6 +3038,15 @@ class ContinuousBatchEngine:
                                             if k.startswith(f"chain:{s_k}:")
                                         }
                                         mgr.enforce_budget(protected_keys=prot)
+                                elif dk.startswith("radix:"):
+                                    self._active_radix_paths.pop(dk, None)
+                                    prot_ids = {
+                                        nid
+                                        for nids in self._active_radix_paths.values()
+                                        for nid in nids
+                                    }
+                                    self._radix_tree.enforce_budget(protected_node_ids=list(prot_ids))
+                                    self._radix_stats_snap = self._radix_tree.stats()
                         if hasattr(mx, "clear_cache"):
                             mx.clear_cache()
 
@@ -3419,6 +3630,690 @@ class MultiDocChainedScheduler:
         }
 
 
+@dataclass
+class RadixPrefixNode:
+    """One prefix delta node in a generalized :class:`RadixPrefixKVTree` (depth ``>= 1``)."""
+
+    node_id: str
+    tokens: tuple[int, ...]
+    depth: int
+    seg_hash: str
+    store_key: str
+    parent: Optional["RadixPrefixNode"] = None
+    children: dict[int, "RadixPrefixNode"] = field(default_factory=dict)
+    cache_segment: Optional[list[Any]] = None
+    fermat_bytes: int = 0
+    other_bytes: int = 0
+    nbytes: int = 0
+    last_access_seq: int = 0
+    label: Optional[str] = None
+
+    @property
+    def is_resident(self) -> bool:
+        return self.cache_segment is not None
+
+    @property
+    def token_count(self) -> int:
+        return len(self.tokens)
+
+    def chain(self) -> list["RadixPrefixNode"]:
+        """Ordered ancestor-to-self nodes excluding the empty tree root."""
+        nodes: list[RadixPrefixNode] = []
+        cur: Optional[RadixPrefixNode] = self
+        while cur is not None and cur.parent is not None:
+            nodes.append(cur)
+            cur = cur.parent
+        nodes.reverse()
+        return nodes
+
+    def path_caches(self) -> list[list[Any]]:
+        """Ordered resident ``B=1`` KV delta caches from depth 1 down to ``self``."""
+        out: list[list[Any]] = []
+        for node in self.chain():
+            if node.cache_segment is None:
+                raise RuntimeError(f"RadixPrefixNode {node.node_id!r} at depth {node.depth} is not resident")
+            out.append(node.cache_segment)
+        return out
+
+    def total_prefix_len(self) -> int:
+        return sum(len(n.tokens) for n in self.chain())
+
+
+class RadixPrefixKVTree:
+    """Generalized multi-level (``n >= 1``) radix KV cache tree with flush-aligned splitting & byte LRU.
+
+    Supports arbitrary prefix hierarchy depth (e.g. ``TenantPolicy -> Corpus -> SubDoc``), dynamic
+    longest-common-prefix (LCP) splitting via :func:`~fermat.kv_quant.split_kivi_cache_segment`,
+    leaf-first LRU eviction bounded by both node count and unified-RAM bytes (``max_cached_bytes_mb``),
+    optional :class:`~fermat.doc_cache.DocumentKVStore` disk backing, and pure-MLX non-Metal execution.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        store: Optional[Any] = None,
+        model_id: str = "local-mlx",
+        kv_preset: str = "balanced_3_16b",
+        sink_tokens: int = 4,
+        max_batch_size: int = 4,
+        prefill_chunk_size: int = 256,
+        max_cached_nodes: int = 16,
+        max_cached_bytes_mb: Optional[float] = None,
+        eos_token_ids: Optional[Sequence[int] | int] = None,
+        attach_fused_decode: bool = True,
+        flush_residual: bool = True,
+        in_place_slots: bool = True,
+        adaptive_slots: bool = True,
+        backend: str = "auto",
+    ) -> None:
+        if int(max_batch_size) < 1:
+            raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
+        if int(prefill_chunk_size) < 1:
+            raise ValueError(f"prefill_chunk_size must be >= 1, got {prefill_chunk_size}")
+        if int(max_cached_nodes) < 1:
+            raise ValueError(f"max_cached_nodes must be >= 1, got {max_cached_nodes}")
+        if max_cached_bytes_mb is not None and float(max_cached_bytes_mb) <= 0.0:
+            raise ValueError(f"max_cached_bytes_mb must be > 0 when set, got {max_cached_bytes_mb}")
+
+        self.model = model
+        self._store = store
+        self.model_id = str(model_id)
+        self.kv_preset = str(kv_preset)
+        self.sink_tokens = int(sink_tokens)
+        self.max_batch_size = int(max_batch_size)
+        self.prefill_chunk_size = int(prefill_chunk_size)
+        self.max_cached_nodes = int(max_cached_nodes)
+        self.max_cached_bytes_mb: Optional[float] = float(max_cached_bytes_mb) if max_cached_bytes_mb is not None else None
+        self.max_cached_bytes: Optional[int] = (
+            int(round(float(max_cached_bytes_mb) * (1024**2))) if max_cached_bytes_mb is not None else None
+        )
+        self.attach_fused_decode = bool(attach_fused_decode)
+        self.flush_residual = bool(flush_residual)
+        self.in_place_slots = bool(in_place_slots)
+        self.adaptive_slots = bool(adaptive_slots) and self.in_place_slots
+        self.backend = str(backend)
+        if eos_token_ids is None:
+            self.eos_token_ids: Optional[set[int]] = None
+        elif isinstance(eos_token_ids, int):
+            self.eos_token_ids = {int(eos_token_ids)}
+        else:
+            self.eos_token_ids = {int(t) for t in eos_token_ids}
+
+        self._radix_cfg = {
+            "kind": "radix_tree_v1",
+            "kv_preset": self.kv_preset,
+            "sink_tokens": self.sink_tokens,
+            "flush_residual": self.flush_residual,
+        }
+        self._root = RadixPrefixNode(
+            node_id="root",
+            tokens=(),
+            depth=0,
+            seg_hash="",
+            store_key="",
+            parent=None,
+        )
+        self._nodes_by_id: dict[str, RadixPrefixNode] = {}
+        self._resident_bytes: int = 0
+        self.peak_resident_bytes: int = 0
+        self._access_seq: int = 0
+        self._node_seq: int = 0
+        self._next_req_seq: int = 0
+
+        # Telemetry
+        self.node_builds: int = 0
+        self.node_hits: int = 0
+        self.node_store_hits: int = 0
+        self.node_evictions: int = 0
+        self.node_splits: int = 0
+        self.max_depth_seen: int = 0
+        self.total_requests: int = 0
+        self.slot_pool_hits: int = 0
+        self.trailing_trims: int = 0
+        self.slot_swaps: int = 0
+        self.compaction_copies: int = 0
+        self._peak_kv_nbytes: dict[str, int] = {"fermat": 0, "other": 0, "total": 0}
+
+    @property
+    def resident_bytes(self) -> int:
+        return self._resident_bytes
+
+    @property
+    def resident_node_count(self) -> int:
+        return sum(1 for n in self._nodes_by_id.values() if n.is_resident)
+
+    @property
+    def total_node_count(self) -> int:
+        return len(self._nodes_by_id)
+
+    def _next_node_id(self) -> str:
+        self._node_seq += 1
+        return f"rx-{self._node_seq}"
+
+    def _next_access_seq(self) -> int:
+        self._access_seq += 1
+        return self._access_seq
+
+    @staticmethod
+    def _lcp(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+        lim = min(len(a), len(b))
+        i = 0
+        while i < lim and a[i] == b[i]:
+            i += 1
+        return i
+
+    def _seg_hash(self, seg_tokens: tuple[int, ...], explicit_key: Optional[str] = None) -> str:
+        import numpy as np  # lazy
+
+        return _normalize_store_key(
+            explicit_key,
+            np.asarray(seg_tokens, dtype=np.int32).tobytes(),
+            model_id=self.model_id,
+            config=self._radix_cfg,
+            key_name="segment_key",
+        )
+
+    def _path_store_key(self, chain_nodes: Sequence[RadixPrefixNode]) -> str:
+        from fermat.doc_cache import make_radix_path_key  # lazy
+
+        return make_radix_path_key(
+            [n.seg_hash for n in chain_nodes],
+            model_id=self.model_id,
+            config=self._radix_cfg,
+        )
+
+    def _refresh_subtree_meta(self, node: RadixPrefixNode) -> None:
+        assert node.parent is not None
+        node.depth = node.parent.depth + 1
+        if node.depth > self.max_depth_seen:
+            self.max_depth_seen = node.depth
+        node.store_key = self._path_store_key(node.chain())
+        for ch in node.children.values():
+            self._refresh_subtree_meta(ch)
+
+    def _update_peak_kv(self, extra_entries: Sequence[Any] = ()) -> None:
+        all_entries = self.resident_caches()
+        all_entries.extend(extra_entries)
+        kb = kv_cache_nbytes(all_entries) if all_entries else {"fermat": 0, "other": 0, "total": 0}
+        if kb["total"] > self._peak_kv_nbytes["total"]:
+            self._peak_kv_nbytes = kb
+
+    def _build_segment_from_caches(
+        self,
+        parent_caches: list[list[Any]],
+        seg_tokens: tuple[int, ...],
+    ) -> list[Any]:
+        import mlx.core as mx  # lazy
+        from fermat.kv_quant import _extract_kv_cache_arrays, chunked_prefill_with_cache  # lazy
+
+        if not parent_caches:
+            seg_c, _ = attach_fermat_kv(
+                self.model,
+                preset=self.kv_preset,
+                sink_tokens=self.sink_tokens,
+                attach_fused_decode=self.attach_fused_decode,
+            )
+            _, seg_c = chunked_prefill_with_cache(
+                self.model,
+                mx.array([list(seg_tokens)], dtype=mx.int32),
+                cache=seg_c,
+                chunk_size=self.prefill_chunk_size,
+            )
+            if self.flush_residual:
+                for entry in seg_c:
+                    if hasattr(entry, "flush_residual"):
+                        entry.flush_residual()
+            arrs = _extract_kv_cache_arrays(seg_c)
+            if arrs:
+                mx.eval(*arrs)
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            return seg_c
+        return prefill_prefix_segment(
+            self.model,
+            parent_caches,
+            mx.array([list(seg_tokens)], dtype=mx.int32),
+            chunk_size=self.prefill_chunk_size,
+            flush_residual=self.flush_residual,
+            attach_fused_decode=self.attach_fused_decode,
+            backend=self.backend,
+        )
+
+    def _estimate_new_node_bytes(self, n_tokens: int) -> int:
+        res_nodes = [n for n in self._nodes_by_id.values() if n.is_resident]
+        if self.max_cached_bytes is None or not res_nodes:
+            return 0
+        known_tok = sum(n.token_count for n in res_nodes)
+        fermat_sum = sum(n.fermat_bytes for n in res_nodes)
+        other_max = max((n.other_bytes for n in res_nodes), default=0)
+        est_fermat = int(round((fermat_sum / float(known_tok)) * max(1, n_tokens))) if known_tok > 0 else 0
+        return est_fermat + other_max
+
+    @staticmethod
+    def _has_resident_child(node: RadixPrefixNode) -> bool:
+        return any(ch.is_resident or RadixPrefixKVTree._has_resident_child(ch) for ch in node.children.values())
+
+    def _evict_one_lru_leaf(self, protected: set[str]) -> bool:
+        candidates = [
+            n
+            for n in self._nodes_by_id.values()
+            if n.is_resident and n.node_id not in protected and not self._has_resident_child(n)
+        ]
+        if not candidates:
+            return False
+        victim = min(candidates, key=lambda n: (n.last_access_seq, n.node_id))
+        victim.cache_segment = None
+        self._resident_bytes = max(0, self._resident_bytes - victim.nbytes)
+        victim.fermat_bytes = 0
+        victim.other_bytes = 0
+        victim.nbytes = 0
+        self.node_evictions += 1
+
+        # Prune dead leaf nodes upward while keeping ancestor structure for any sibling subtrees.
+        cur: Optional[RadixPrefixNode] = victim
+        while cur is not None and cur is not self._root and not cur.is_resident and not cur.children:
+            par = cur.parent
+            if par is not None and cur.tokens:
+                par.children.pop(cur.tokens[0], None)
+            self._nodes_by_id.pop(cur.node_id, None)
+            cur = par
+        return True
+
+    def enforce_budget(self, *, protected_node_ids: Sequence[str] = ()) -> int:
+        """Evict oldest unprotected resident leaves until node count and byte budget fit."""
+        import mlx.core as mx  # lazy
+
+        prot: set[str] = set()
+        for nid in protected_node_ids:
+            node = self._nodes_by_id.get(str(nid))
+            while node is not None and node is not self._root:
+                prot.add(node.node_id)
+                node = node.parent
+
+        evicted = 0
+        while self.resident_node_count > self.max_cached_nodes:
+            if not self._evict_one_lru_leaf(prot):
+                break
+            evicted += 1
+        if self.max_cached_bytes is not None:
+            while self.resident_node_count > 1 and self._resident_bytes > self.max_cached_bytes:
+                if not self._evict_one_lru_leaf(prot):
+                    break
+                evicted += 1
+        if evicted > 0 and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        return evicted
+
+    def _pre_evict_before_admit(self, protected: set[str], *, est_new_bytes: int) -> None:
+        import mlx.core as mx  # lazy
+
+        pre_ev = False
+        while self.resident_node_count >= self.max_cached_nodes:
+            if not self._evict_one_lru_leaf(protected):
+                break
+            pre_ev = True
+        if self.max_cached_bytes is not None:
+            while self.resident_node_count >= 1 and (
+                self._resident_bytes >= self.max_cached_bytes
+                or (est_new_bytes > 0 and self._resident_bytes + est_new_bytes > self.max_cached_bytes)
+            ):
+                if not self._evict_one_lru_leaf(protected):
+                    break
+                pre_ev = True
+        if pre_ev and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+    def _set_node_cache(self, node: RadixPrefixNode, cache_segment: list[Any]) -> None:
+        if node.is_resident:
+            self._resident_bytes = max(0, self._resident_bytes - node.nbytes)
+        nb = kv_cache_nbytes(cache_segment)
+        node.cache_segment = cache_segment
+        node.fermat_bytes = int(nb["fermat"])
+        node.other_bytes = int(nb["other"])
+        node.nbytes = int(nb["total"])
+        self._resident_bytes += node.nbytes
+        if self._resident_bytes > self.peak_resident_bytes:
+            self.peak_resident_bytes = self._resident_bytes
+
+    def _ensure_node_resident(self, node: RadixPrefixNode, protected: set[str]) -> list[Any]:
+        node.last_access_seq = self._next_access_seq()
+        if node.cache_segment is not None:
+            self.node_hits += 1
+            return node.cache_segment
+
+        assert node.parent is not None
+        prot_with_anc = set(protected) | {n.node_id for n in node.chain()}
+        self._pre_evict_before_admit(prot_with_anc, est_new_bytes=self._estimate_new_node_bytes(node.token_count))
+        loaded = self._store.load_prompt_cache(node.store_key, backend="mlx") if self._store is not None else None
+        if loaded is not None:
+            self.node_store_hits += 1
+            seg_cache = loaded
+        else:
+            parent_caches = node.parent.path_caches() if node.parent is not self._root else []
+            seg_cache = self._build_segment_from_caches(parent_caches, node.tokens)
+            self.node_builds += 1
+            if self._store is not None:
+                self._store.save_prompt_cache(node.store_key, seg_cache, flush_residual=self.flush_residual)
+        self._set_node_cache(node, seg_cache)
+        self.enforce_budget(protected_node_ids=list(prot_with_anc))
+        self._update_peak_kv()
+        return seg_cache
+
+    def _split_child_node(
+        self,
+        parent: RadixPrefixNode,
+        child: RadixPrefixNode,
+        lcp: int,
+        protected: set[str],
+    ) -> RadixPrefixNode:
+        """Split ``child`` at ``0 < lcp < len(child.tokens)`` into flush-aligned prefix & suffix nodes."""
+        from fermat.kv_quant import FermatKIVICache, QuantizedKVCache, split_kivi_cache_segment  # lazy
+
+        old_cache = self._ensure_node_resident(child, protected)
+        # Do not count split's internal resident assurance as a caller hit.
+        if self.node_hits > 0:
+            self.node_hits -= 1
+
+        old_tokens = child.tokens
+        left_toks = old_tokens[:lcp]
+        right_toks = old_tokens[lcp:]
+
+        pure_kivi = all(e is None or isinstance(e, (FermatKIVICache, QuantizedKVCache)) for e in old_cache)
+        if pure_kivi:
+            left_cache: list[Any] = []
+            right_cache: list[Any] = []
+            for entry in old_cache:
+                if entry is None:
+                    left_cache.append(None)
+                    right_cache.append(None)
+                else:
+                    l_seg, r_seg = split_kivi_cache_segment(entry, lcp, flush_residual=self.flush_residual)
+                    left_cache.append(l_seg)
+                    right_cache.append(r_seg)
+        else:
+            parent_caches = parent.path_caches() if parent is not self._root else []
+            # Release the superseded full-node hybrid cache before rebuilding split segments to bound peak GPU RAM.
+            del old_cache
+            if child.is_resident:
+                self._resident_bytes = max(0, self._resident_bytes - child.nbytes)
+            child.cache_segment = None
+            child.fermat_bytes = 0
+            child.other_bytes = 0
+            child.nbytes = 0
+            left_cache = self._build_segment_from_caches(parent_caches, left_toks)
+            right_cache = self._build_segment_from_caches(parent_caches + [left_cache], right_toks)
+
+        left_hash = self._seg_hash(left_toks)
+        split_node = RadixPrefixNode(
+            node_id=self._next_node_id(),
+            tokens=left_toks,
+            depth=parent.depth + 1,
+            seg_hash=left_hash,
+            store_key="",
+            parent=parent,
+            last_access_seq=self._next_access_seq(),
+        )
+        parent.children[left_toks[0]] = split_node
+        self._nodes_by_id[split_node.node_id] = split_node
+
+        child.tokens = right_toks
+        child.parent = split_node
+        child.seg_hash = self._seg_hash(right_toks)
+        child.label = None
+        split_node.children[right_toks[0]] = child
+        self._refresh_subtree_meta(split_node)
+
+        self._set_node_cache(split_node, left_cache)
+        self._set_node_cache(child, right_cache)
+        if self._store is not None:
+            self._store.save_prompt_cache(split_node.store_key, left_cache, flush_residual=self.flush_residual)
+            self._store.save_prompt_cache(child.store_key, right_cache, flush_residual=self.flush_residual)
+            stack = list(child.children.values())
+            while stack:
+                desc = stack.pop()
+                if desc.cache_segment is not None:
+                    self._store.save_prompt_cache(
+                        desc.store_key, desc.cache_segment, flush_residual=self.flush_residual
+                    )
+                stack.extend(desc.children.values())
+        self.node_splits += 1
+        self._update_peak_kv()
+        return split_node
+
+    def get_or_build_path(
+        self,
+        segments: Sequence[Sequence[int] | Any],
+        *,
+        segment_keys: Optional[Sequence[Optional[str]]] = None,
+        labels: Optional[Sequence[Optional[str]]] = None,
+        protected_node_ids: Sequence[str] = (),
+    ) -> tuple[RadixPrefixNode, list[list[Any]]]:
+        """Resolve, split, load, or build KV segments for arbitrary prefix depth ``n >= 1``."""
+        raw_segs = list(segments)
+        if not raw_segs:
+            raise ValueError("segments cannot be empty")
+        if segment_keys is not None and len(segment_keys) != len(raw_segs):
+            raise ValueError(f"segment_keys length ({len(segment_keys)}) must match segments ({len(raw_segs)})")
+        if labels is not None and len(labels) != len(raw_segs):
+            raise ValueError(f"labels length ({len(labels)}) must match segments ({len(raw_segs)})")
+
+        norm_segs = [tuple(_normalize_token_list(s, name=f"segments[{i}]")) for i, s in enumerate(raw_segs)]
+        cur = self._root
+        prot_set: set[str] = set()
+        for pid in protected_node_ids:
+            pn = self._nodes_by_id.get(str(pid))
+            while pn is not None and pn is not self._root:
+                prot_set.add(pn.node_id)
+                pn = pn.parent
+
+        for lvl, seg_toks in enumerate(norm_segs):
+            exp_key = segment_keys[lvl] if segment_keys is not None else None
+            lbl = labels[lvl] if labels is not None else None
+            rem = seg_toks
+            while rem:
+                child = cur.children.get(rem[0])
+                if child is None:
+                    new_hash = self._seg_hash(rem, exp_key if len(rem) == len(seg_toks) else None)
+                    new_node = RadixPrefixNode(
+                        node_id=self._next_node_id(),
+                        tokens=rem,
+                        depth=cur.depth + 1,
+                        seg_hash=new_hash,
+                        store_key="",
+                        parent=cur,
+                        last_access_seq=self._next_access_seq(),
+                        label=lbl if len(rem) == len(seg_toks) else None,
+                    )
+                    cur.children[rem[0]] = new_node
+                    self._nodes_by_id[new_node.node_id] = new_node
+                    self._refresh_subtree_meta(new_node)
+                    self._ensure_node_resident(new_node, prot_set)
+                    prot_set.add(new_node.node_id)
+                    cur = new_node
+                    rem = ()
+                    continue
+
+                lcp = self._lcp(rem, child.tokens)
+                if lcp == len(child.tokens):
+                    self._ensure_node_resident(child, prot_set)
+                    prot_set.add(child.node_id)
+                    cur = child
+                    rem = rem[lcp:]
+                    continue
+
+                # Partial overlap inside `child`: create a flush-aligned split node at `lcp`.
+                split_node = self._split_child_node(cur, child, lcp, prot_set)
+                prot_set.add(split_node.node_id)
+                cur = split_node
+                rem = rem[lcp:]
+
+        # Touch full active ancestor chain as MRU and ensure overall node/byte caps hold.
+        for anc in cur.chain():
+            anc.last_access_seq = self._next_access_seq()
+        self.enforce_budget(protected_node_ids=list(prot_set))
+        return cur, cur.path_caches()
+
+    def insert_prefix(
+        self,
+        prefix_tokens: Sequence[int] | Any,
+        *,
+        prefix_key: Optional[str] = None,
+        label: Optional[str] = None,
+        protected_node_ids: Sequence[str] = (),
+    ) -> RadixPrefixNode:
+        """Insert a flat prefix token stream, automatically splitting on any longest common prefix."""
+        node, _ = self.get_or_build_path(
+            [prefix_tokens],
+            segment_keys=[prefix_key] if prefix_key is not None else None,
+            labels=[label] if label is not None else None,
+            protected_node_ids=protected_node_ids,
+        )
+        return node
+
+    def make_cache_for_path(
+        self,
+        segments: Sequence[Sequence[int] | Any],
+        *,
+        batch_size: int = 1,
+        left_padding: Optional[Sequence[int]] = None,
+        segment_keys: Optional[Sequence[Optional[str]]] = None,
+        labels: Optional[Sequence[Optional[str]]] = None,
+    ) -> list[Any]:
+        """Return a batched ``ChainedPrefixKVCache`` sharing every segment along ``segments``."""
+        _, path_caches = self.get_or_build_path(segments, segment_keys=segment_keys, labels=labels)
+        return make_chained_prefix_cache(
+            path_caches,
+            batch_size=batch_size,
+            left_padding=left_padding,
+            model=self.model,
+            attach_fused_decode=self.attach_fused_decode,
+            flush_residual=self.flush_residual,
+            backend=self.backend,
+        )
+
+    def _next_request_id(self) -> str:
+        rid = f"radix-req-{self._next_req_seq}"
+        self._next_req_seq += 1
+        return rid
+
+    def serve_batch(
+        self,
+        segments: Sequence[Sequence[int] | Any],
+        requests: Sequence[Any],
+        *,
+        segment_keys: Optional[Sequence[Optional[str]]] = None,
+        labels: Optional[Sequence[Optional[str]]] = None,
+        max_tokens: int = 64,
+    ) -> list[ScheduledClientResult]:
+        """Serve a heterogeneous batch of client queries sharing an ``n``-level radix prefix path."""
+        node, path_caches = self.get_or_build_path(segments, segment_keys=segment_keys, labels=labels)
+        if not requests:
+            return []
+
+        norm_reqs: list[tuple[str, list[int], int, Optional[Sequence[int] | int], Optional[Callable[[Any], Any]], dict[str, Any]]] = []
+        for item in requests:
+            if isinstance(item, Mapping):
+                rid = str(item["request_id"]) if item.get("request_id") is not None else self._next_request_id()
+                sids = _normalize_token_list(item["suffix_tokens"], name="suffix_tokens")
+                mt = int(item.get("max_tokens", max_tokens))
+                eos = item.get("eos_token_ids", self.eos_token_ids)
+                sampler = item.get("sampler")
+                meta = dict(item.get("metadata") or {})
+                norm_reqs.append((rid, sids, mt, eos, sampler, meta))
+            elif isinstance(item, tuple) and len(item) == 3 and isinstance(item[0], str):
+                rid = item[0]
+                sids = _normalize_token_list(item[1], name="suffix_tokens")
+                norm_reqs.append((rid, sids, int(item[2]), self.eos_token_ids, None, {}))
+            else:
+                rid = self._next_request_id()
+                sids = _normalize_token_list(item, name="suffix_tokens")
+                norm_reqs.append((rid, sids, int(max_tokens), self.eos_token_ids, None, {}))
+
+        chained_tpl = make_chained_prefix_cache(
+            path_caches,
+            batch_size=1,
+            model=self.model,
+            attach_fused_decode=self.attach_fused_decode,
+            flush_residual=False,
+            backend=self.backend,
+        )
+        sched = SharedPrefixSlotScheduler(
+            self.model,
+            chained_tpl,
+            eos_token_ids=self.eos_token_ids,
+            max_batch_size=self.max_batch_size,
+            prefill_chunk_size=self.prefill_chunk_size,
+            attach_fused_decode=self.attach_fused_decode,
+            in_place_slots=self.in_place_slots,
+            adaptive_slots=self.adaptive_slots,
+            backend=self.backend,
+        )
+
+        done: dict[str, ScheduledClientResult] = {}
+        order = [r[0] for r in norm_reqs]
+        qi = 0
+        while qi < len(norm_reqs) or sched.has_active:
+            while qi < len(norm_reqs) and (sched.free_slots is None or sched.free_slots > 0):
+                rid, sids, mt, eos, smp, meta = norm_reqs[qi]
+                sched.admit_client(sids, request_id=rid, max_tokens=mt, eos_token_ids=eos, sampler=smp, metadata=meta)
+                qi += 1
+            self._update_peak_kv(sched.cache if sched.cache is not None else ())
+            if sched.has_active:
+                sched.step_batch()
+                self._update_peak_kv(sched.cache if sched.cache is not None else ())
+            for rec in sched.retire_finished():
+                done[rec.request_id] = rec
+
+        self.total_requests += len(norm_reqs)
+        self.slot_pool_hits += int(sched.slot_pool_hits)
+        self.trailing_trims += int(sched.trailing_trims)
+        self.slot_swaps += int(sched.slot_swaps)
+        self.compaction_copies += int(sched.compaction_copies)
+        for anc in node.chain():
+            anc.last_access_seq = self._next_access_seq()
+        return [done[rid] for rid in order]
+
+    def resident_caches(self) -> list[Any]:
+        entries: list[Any] = []
+        for n in self._nodes_by_id.values():
+            if n.cache_segment is not None:
+                entries.extend(n.cache_segment)
+        return entries
+
+    def clear(self) -> None:
+        import mlx.core as mx  # lazy
+
+        self._root.children.clear()
+        self._nodes_by_id.clear()
+        self._resident_bytes = 0
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "node_builds": self.node_builds,
+            "node_hits": self.node_hits,
+            "node_store_hits": self.node_store_hits,
+            "node_evictions": self.node_evictions,
+            "node_splits": self.node_splits,
+            "resident_nodes": self.resident_node_count,
+            "total_nodes": self.total_node_count,
+            "resident_bytes": self._resident_bytes,
+            "peak_resident_bytes": self.peak_resident_bytes,
+            "max_cached_nodes": self.max_cached_nodes,
+            "max_cached_bytes": self.max_cached_bytes,
+            "max_cached_bytes_mb": self.max_cached_bytes_mb,
+            "max_depth_seen": self.max_depth_seen,
+            "total_requests": self.total_requests,
+            "slot_pool_hits": self.slot_pool_hits,
+            "trailing_trims": self.trailing_trims,
+            "slot_swaps": self.slot_swaps,
+            "compaction_copies": self.compaction_copies,
+            "peak_kv_nbytes": dict(self._peak_kv_nbytes),
+        }
+
+
 # --------------------------------------------------------------------------------------------------
 # Public API: linear wrapping
 # --------------------------------------------------------------------------------------------------
@@ -3559,6 +4454,7 @@ def kv_cache_nbytes(cache: Sequence[Any]) -> dict[str, int]:
     fermat_b = 0
     other_b = 0
     seen_kivi_cores: set[int] = set()
+    seen_other_ids: set[int] = set()
     for entry in cache:
         if entry is None:
             continue
@@ -3600,5 +4496,8 @@ def kv_cache_nbytes(cache: Sequence[Any]) -> dict[str, int]:
                 seen_kivi_cores.add(id(entry))
             fermat_b += nb
         else:
+            if id(entry) in seen_other_ids:
+                continue
+            seen_other_ids.add(id(entry))
             other_b += nb
     return {"fermat": fermat_b, "other": other_b, "total": fermat_b + other_b}

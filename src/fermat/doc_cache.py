@@ -52,6 +52,7 @@ __all__ = [
     "DocumentKVStore",
     "default_cache_dir",
     "make_document_key",
+    "make_radix_path_key",
     "read_safetensors_bytes",
     "restore_prompt_cache",
     "snapshot_prompt_cache",
@@ -166,6 +167,29 @@ def make_document_key(
                 raise TypeError("streamed content chunks must be bytes-like")
             h.update(bytes(chunk))
     return h.hexdigest()
+
+
+def make_radix_path_key(
+    segment_keys: Sequence[str],
+    *,
+    model_id: str = "",
+    config: Optional[Mapping[str, Any]] = None,
+    namespace: str = _KEY_NAMESPACE,
+) -> str:
+    """Canonical SHA-256 key binding an ordered ancestor chain of radix-tree segment keys."""
+    if not segment_keys:
+        raise ValueError("segment_keys cannot be empty")
+    cleaned: list[str] = []
+    for item in segment_keys:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("Every segment key in make_radix_path_key must be a non-empty string")
+        cleaned.append(item)
+    return make_document_key(
+        "|".join(cleaned).encode("utf-8"),
+        model_id=model_id,
+        config={"kind": "radix_path_v1", **dict(config or {})},
+        namespace=namespace,
+    )
 
 
 def default_cache_dir() -> Path:

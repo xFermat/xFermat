@@ -1,4 +1,4 @@
-"""Verification suite for the xFermat v1.9.0 Open Runtime package (excludes private compiler IP)."""
+"""Verification suite for the xFermat v1.10.0 Open Runtime package (excludes private compiler IP)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ from fermat import (
     MonarchLinear,
     MultiDocChainedScheduler,
     QuantizedKVCache,
+    RadixPrefixKVTree,
+    RadixPrefixNode,
     SSDLayer,
     ScheduledClientResult,
     SharedPrefixKVCache,
@@ -44,12 +46,14 @@ from fermat import (
     make_chained_prefix_cache,
     make_document_key,
     make_kvtuner_prompt_cache,
+    make_radix_path_key,
     make_shared_prefix_cache,
     merge_flash_lse,
     prefill_prefix_segment,
     register_quantized_matmul,
     save_compressed_model,
     score_kvtuner_layer_sensitivities,
+    split_kivi_cache_segment,
 )
 from fermat.cli import main as cli_main
 
@@ -148,7 +152,7 @@ def test_hadamard_persistence_roundtrip(tmp_path: Path) -> None:
 
 
 def test_structured_ssd_conv_and_cli() -> None:
-    assert __version__ == "1.9.0"
+    assert __version__ == "1.10.0"
     assert kronecker_hadamard_factor(1536) == (12, 128)
     gate = mx.random.normal((2, 256)).astype(mx.float16)
     up = mx.random.normal((2, 256)).astype(mx.float16)
@@ -539,6 +543,42 @@ def test_v150_rht_kvtuner_plugin_doc_cache_and_labs(tmp_path: Path) -> None:
         "chain-bench", "--mode", "single", "--async", "--threads", "2",
         "--batch-size", "2", "--doc-len", "64", "--max-tokens", "4", "--json",
     ]) == 0
+
+    # 10. v1.10.0 M1: Generalized RadixPrefixKVTree (depth >= 3, flush splits, byte LRU, pure-MLX fallback)
+    rk_test = make_radix_path_key(["seg0", "seg1", "seg2"], model_id="mini-lm")
+    assert len(rk_test) == 64
+    tree = RadixPrefixKVTree(m, store=store, model_id="mini-radix", max_batch_size=3, max_cached_nodes=8, max_cached_bytes_mb=0.5)
+    t_pol = [1, 2, 3, 4, 5, 6]
+    c_leg = [10, 11, 12, 13, 14, 15]
+    d_s1 = [20, 21, 22, 23, 24, 25]
+    d_s2 = [30, 31, 32, 33, 34, 35]
+    out_r1 = tree.serve_batch([t_pol, c_leg, d_s1], [("rx0", [40, 41], 2), ("rx1", [42, 43, 44], 3)])
+    out_r2 = tree.serve_batch([t_pol, c_leg, d_s2], [("rx2", [45, 46], 2)])
+    assert len(out_r1) == 2 and len(out_r2) == 1
+    assert tree.stats()["node_builds"] == 4 and tree.stats()["node_hits"] == 2 and tree.stats()["max_depth_seen"] == 3
+    n_split_1 = tree.insert_prefix([50, 51, 52, 53, 54, 55, 56, 57])
+    n_split_2 = tree.insert_prefix([50, 51, 52, 53, 58, 59, 60, 61])
+    assert tree.stats()["node_splits"] == 1 and n_split_1.total_prefix_len() == 8 and n_split_2.total_prefix_len() == 8
+    l_s, r_s = split_kivi_cache_segment(sys_c[0], 30, flush_residual=True)
+    assert l_s.offset == 30 and r_s.offset == sys_c[0].offset - 30
+    with ContinuousBatchEngine(m, store=store, model_id="mini-radix-eng", max_batch_size=3, max_cached_nodes=8, auto_start=False) as reng:
+        fr0 = reng.submit_radix([t_pol, c_leg, d_s1], [40, 41], max_tokens=2, request_id="erx0")
+        fr1 = reng.submit_radix([t_pol, c_leg, d_s1], [42, 43, 44], max_tokens=3, request_id="erx1")
+        reng.start()
+        assert len(fr0.result(timeout=15.0).tokens) == 2 and len(fr1.result(timeout=15.0).tokens) == 3
+        assert reng.stats()["radix_max_depth"] == 3 and reng.stats()["radix_coalesced_admissions"] == 1
+
+    # 11. v1.10.0 M2: CLI `radix-bench` (sync & `--async --prefix-lens --max-cached-nodes --max-cached-bytes-mb --json`)
+    assert cli_main([
+        "radix-bench", "--prefix-lens", "32,48,48", "--batch-size", "3",
+        "--max-cached-nodes", "6", "--max-tokens", "4", "--json",
+    ]) == 0
+    assert cli_main([
+        "radix-bench", "--prefix-lens", "32,48,48", "--async", "--threads", "3",
+        "--batch-size", "3", "--max-cached-nodes", "6", "--max-cached-bytes-mb", "0.5",
+        "--max-tokens", "4", "--json",
+    ]) == 0
+    assert cli_main(["radix-bench", "--prefix-lens", "0,16"]) == 2
 
     labs_info = list_labs()
     assert any(item.name == "rns_ozaki" and item.on_llm_serving_path is False for item in labs_info)

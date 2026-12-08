@@ -1,4 +1,4 @@
-"""xFermat Open Runtime (`v1.9.0`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
+"""xFermat Open Runtime (`v1.10.0`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
 
 Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE): free for personal,
 academic, and internal corporate evaluation and use.
@@ -27,6 +27,7 @@ from fermat.doc_cache import (
     DocumentKVStore,
     default_cache_dir,
     make_document_key,
+    make_radix_path_key,
     read_safetensors_bytes,
     restore_prompt_cache,
     snapshot_prompt_cache,
@@ -45,6 +46,7 @@ from fermat.kv_quant import (
     make_kvtuner_prompt_cache,
     merge_flash_lse,
     score_kvtuner_layer_sensitivities,
+    split_kivi_cache_segment,
 )
 from fermat.labs import (
     EXPERIMENTAL_MODULES,
@@ -61,6 +63,8 @@ from fermat.mlx_plugin import (
     LayerPlan,
     LinearWrapStats,
     MultiDocChainedScheduler,
+    RadixPrefixKVTree,
+    RadixPrefixNode,
     ScheduledClientResult,
     SharedPrefixSlotScheduler,
     attach_fermat_kv,
@@ -93,7 +97,7 @@ from fermat.structured import (
 )
 from fermat.ternary import OzakiHadamardTernaryLinear
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 __all__ = [
     "CRTModularGEMM",
@@ -125,6 +129,8 @@ __all__ = [
     "OzakiHadamardTernaryLinear",
     "PreallocatedKVCache",
     "QuantizedKVCache",
+    "RadixPrefixKVTree",
+    "RadixPrefixNode",
     "SSDLayer",
     "ScheduledClientResult",
     "SharedPrefixKVCache",
@@ -160,6 +166,7 @@ __all__ = [
     "make_document_key",
     "make_kivi_prompt_cache",
     "make_kvtuner_prompt_cache",
+    "make_radix_path_key",
     "make_shared_prefix_cache",
     "merge_flash_lse",
     "prefill_prefix_segment",
@@ -169,6 +176,7 @@ __all__ = [
     "save_compressed_model",
     "score_kvtuner_layer_sensitivities",
     "snapshot_prompt_cache",
+    "split_kivi_cache_segment",
     "ssd_chunked_scan",
     "validate_key",
     "winograd_strassen_matmul",

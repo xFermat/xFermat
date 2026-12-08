@@ -5508,6 +5508,7 @@ class SharedPrefixKVCache:
         *,
         batch_size: Optional[int] = None,
         left_padding: Optional[Sequence[int] | mx.array] = None,
+        backend: str = "auto",
     ) -> None:
         if batch_size is not None and int(batch_size) < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -5556,6 +5557,7 @@ class SharedPrefixKVCache:
         self._right_padding: Optional[mx.array] = None
         self._suf_merge_info_cache: dict[tuple[int, ...], mx.array] = {}
         self._scale_log2_cache: dict[float, mx.array] = {}
+        self._backend: str = str(backend)
         self._set_left_padding(lp_list)
 
         # Mirror metadata attributes inspected by mlx-lm / mlx_plugin callers.
@@ -6255,17 +6257,18 @@ class SharedPrefixKVCache:
         queries: mx.array,
         *,
         scale: Optional[float] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
         gqa_packed: bool = True,
         n_splits: Optional[int] = None,
         autotune_splits: bool = True,
     ) -> tuple[mx.array, mx.array]:
         """Attend read-only over ``(1, H_kv, L_prefix, D)`` without replicating prefix ``B×``."""
+        eff_backend = self._backend if backend is None else backend
         return self._attend_single_core(
             self._prefix_core,
             queries,
             scale=scale,
-            backend=backend,
+            backend=eff_backend,
             gqa_packed=gqa_packed,
             n_splits=n_splits,
             autotune_splits=autotune_splits,
@@ -6279,9 +6282,10 @@ class SharedPrefixKVCache:
         n_splits: Optional[int] = None,
         autotune_splits: bool = True,
         *,
-        backend: str = "metal",
+        backend: Optional[str] = None,
         causal: bool = False,
     ) -> tuple[mx.array, mx.array]:
+        eff_backend = self._backend if backend is None else backend
         B = int(queries.shape[0])
         self._validate_batch(B)
         has_mask = self.has_ragged_padding
@@ -6294,14 +6298,14 @@ class SharedPrefixKVCache:
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
-                backend=backend,
+                backend=eff_backend,
                 causal=causal,
             )
         if self._suffix_core.offset == 0:
             return self.attend_prefix(
                 queries,
                 scale=scale,
-                backend=backend,
+                backend=eff_backend,
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
@@ -6309,12 +6313,12 @@ class SharedPrefixKVCache:
         out_pre, lse_pre = self.attend_prefix(
             queries,
             scale=scale,
-            backend=backend,
+            backend=eff_backend,
             gqa_packed=gqa_packed,
             n_splits=n_splits,
             autotune_splits=autotune_splits,
         )
-        if self._can_fused_suffix_res_merge(queries, backend):
+        if self._can_fused_suffix_res_merge(queries, eff_backend):
             out_m, lse_m = self._run_fused_suffix_res_merge(out_pre, lse_pre, queries, scale=scale, output_lse=True)
             assert lse_m is not None
             return out_m, lse_m
@@ -6327,10 +6331,10 @@ class SharedPrefixKVCache:
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
-                backend=backend,
+                backend=eff_backend,
                 causal=causal,
             )
-        return merge_flash_lse(out_pre, lse_pre, out_suf, lse_suf, out_dtype=queries.dtype, backend=backend)
+        return merge_flash_lse(out_pre, lse_pre, out_suf, lse_suf, out_dtype=queries.dtype, backend=eff_backend)
 
     def decode_attention(
         self,
@@ -6338,11 +6342,12 @@ class SharedPrefixKVCache:
         keys_new: Optional[mx.array] = None,
         values_new: Optional[mx.array] = None,
         scale: Optional[float] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
         gqa_packed: bool = True,
         n_splits: Optional[int] = None,
         autotune_splits: bool = True,
     ) -> mx.array:
+        eff_backend = self._backend if backend is None else backend
         B, _, L_q, _ = queries.shape
         self._validate_batch(int(B))
         if keys_new is not None and values_new is not None and int(keys_new.shape[2]) > 0:
@@ -6364,7 +6369,7 @@ class SharedPrefixKVCache:
                 None,
                 None,
                 scale=scale,
-                backend=backend,
+                backend=eff_backend,
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
@@ -6373,7 +6378,7 @@ class SharedPrefixKVCache:
             out_pre, _ = self.attend_prefix(
                 queries,
                 scale=scale,
-                backend=backend,
+                backend=eff_backend,
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
@@ -6382,12 +6387,12 @@ class SharedPrefixKVCache:
         out_pre, lse_pre = self.attend_prefix(
             queries,
             scale=scale,
-            backend=backend,
+            backend=eff_backend,
             gqa_packed=gqa_packed,
             n_splits=n_splits,
             autotune_splits=autotune_splits,
         )
-        if self._can_fused_suffix_res_merge(queries, backend):
+        if self._can_fused_suffix_res_merge(queries, eff_backend):
             out_m, _ = self._run_fused_suffix_res_merge(out_pre, lse_pre, queries, scale=scale, output_lse=False)
             return out_m
         if has_mask:
@@ -6399,10 +6404,10 @@ class SharedPrefixKVCache:
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
-                backend=backend,
+                backend=eff_backend,
                 causal=causal_suf,
             )
-        out, _ = merge_flash_lse(out_pre, lse_pre, out_suf, lse_suf, out_dtype=queries.dtype, backend=backend)
+        out, _ = merge_flash_lse(out_pre, lse_pre, out_suf, lse_suf, out_dtype=queries.dtype, backend=eff_backend)
         return out
 
     def _fetch_prefix_dequantized(self) -> tuple[mx.array, mx.array]:
@@ -6475,6 +6480,7 @@ class ChainedPrefixKVCache(SharedPrefixKVCache):
         *,
         batch_size: Optional[int] = None,
         left_padding: Optional[Sequence[int] | mx.array] = None,
+        backend: str = "auto",
     ) -> None:
         if not prefixes:
             raise ValueError("ChainedPrefixKVCache requires at least one prefix cache segment")
@@ -6499,7 +6505,13 @@ class ChainedPrefixKVCache(SharedPrefixKVCache):
         self.prefixes: tuple[FermatKIVICache | QuantizedKVCache, ...] = tuple(wraps)
         self._prefix_cores: tuple[QuantizedKVCache, ...] = tuple(cores)
         ref_idx = next((i for i, c in enumerate(cores) if c._dtype is not None), 0)
-        super().__init__(wraps[ref_idx], suffix=suffix, batch_size=batch_size, left_padding=left_padding)
+        super().__init__(
+            wraps[ref_idx],
+            suffix=suffix,
+            batch_size=batch_size,
+            left_padding=left_padding,
+            backend=backend,
+        )
         self.prefix = wraps[0]
         self._prefix_core = cores[0]
 
@@ -6512,11 +6524,12 @@ class ChainedPrefixKVCache(SharedPrefixKVCache):
         queries: mx.array,
         *,
         scale: Optional[float] = None,
-        backend: str = "metal",
+        backend: Optional[str] = None,
         gqa_packed: bool = True,
         n_splits: Optional[int] = None,
         autotune_splits: bool = True,
     ) -> tuple[mx.array, mx.array]:
+        eff_backend = self._backend if backend is None else backend
         B, H_q, L_q, _ = queries.shape
         if self.prefix_offset == 0 or L_q == 0:
             return mx.zeros_like(queries), mx.full((B, H_q, L_q), -float("inf"), dtype=mx.float32)
@@ -6529,7 +6542,7 @@ class ChainedPrefixKVCache(SharedPrefixKVCache):
                 seg,
                 queries,
                 scale=scale,
-                backend=backend,
+                backend=eff_backend,
                 gqa_packed=gqa_packed,
                 n_splits=n_splits,
                 autotune_splits=autotune_splits,
@@ -6544,7 +6557,7 @@ class ChainedPrefixKVCache(SharedPrefixKVCache):
                     out_s,
                     lse_s,
                     out_dtype=queries.dtype,
-                    backend=backend,
+                    backend=eff_backend,
                 )
         if acc_out is None or acc_lse is None:
             return mx.zeros_like(queries), mx.full((B, H_q, L_q), -float("inf"), dtype=mx.float32)
@@ -6566,6 +6579,60 @@ class ChainedPrefixKVCache(SharedPrefixKVCache):
         k_norm = [p if p.dtype == tgt_dt else p.astype(tgt_dt) for p in parts_k]
         v_norm = [p if p.dtype == tgt_dt else p.astype(tgt_dt) for p in parts_v]
         return mx.concatenate(k_norm, axis=2), mx.concatenate(v_norm, axis=2)
+
+
+def split_kivi_cache_segment(
+    segment: FermatKIVICache | QuantizedKVCache,
+    split_index: int,
+    *,
+    flush_residual: bool = True,
+) -> tuple[FermatKIVICache | QuantizedKVCache, FermatKIVICache | QuantizedKVCache]:
+    """Split a ``batch_size=1`` KIVI cache segment cleanly at ``0 < split_index < segment.offset``.
+
+    Returns ``(left, right)`` flush-aligned segments whose concatenated KV content preserves
+    ``segment`` (``left.offset == split_index``, ``right.offset == segment.offset - split_index``)
+    without mutating ``segment``. ``left`` preserves ``segment.sink_tokens`` while ``right`` sets
+    ``sink_tokens=0`` so radix split branches share common prefix nodes cleanly.
+    """
+    wrap, core = _resolve_kivi_pair(segment)
+    if core._batch > 1:
+        raise ValueError(f"split_kivi_cache_segment requires a B=1 prefix segment, got B={core._batch}")
+    total_len = int(core.offset)
+    idx = int(split_index)
+    if idx <= 0 or idx >= total_len:
+        raise ValueError(f"split_index ({split_index}) must satisfy 0 < split_index < {total_len}")
+    k_fp, v_fp = core.fetch_dequantized()
+
+    def _make_side(sink_t: int) -> FermatKIVICache | QuantizedKVCache:
+        kw = dict(
+            bits=int(core.bits),
+            group_size=int(core.group_size),
+            residual_len=int(core.residual_len),
+            block_step=int(core.block_step),
+            k_group_size=int(core.k_group_size),
+            k_outlier_ratio=float(core.k_outlier_ratio),
+            sink_tokens=int(sink_t),
+            k_salient_metric=str(core.k_salient_metric),
+            k_hi_crest_limit=core.k_hi_crest_limit,
+            v_group_size=(core._v_group_size_explicit if core.v_quant_mode == "rht_lm" else int(core.v_group_size)),
+            v_bits=int(core.v_bits),
+            v_quant_mode=str(core.v_quant_mode),
+        )
+        return FermatKIVICache(**kw) if isinstance(wrap, FermatKIVICache) else QuantizedKVCache(**kw)
+
+    left = _make_side(int(core.sink_tokens))
+    right = _make_side(0)
+    _, left_core = _resolve_kivi_pair(left)
+    _, right_core = _resolve_kivi_pair(right)
+    left_core.update(k_fp[:, :, :idx, :], v_fp[:, :, :idx, :])
+    right_core.update(k_fp[:, :, idx:total_len, :], v_fp[:, :, idx:total_len, :])
+    if flush_residual:
+        left_core.flush_residual()
+        right_core.flush_residual()
+    arrs = list(left_core.arrays()) + list(right_core.arrays())
+    if arrs:
+        mx.eval(*arrs)
+    return left, right
 
 
 def _patch_kivi_fused_decode(attn: nn.Module) -> None:
@@ -6629,7 +6696,13 @@ def _patch_kivi_fused_decode(attn: nn.Module) -> None:
                 if rope is not None:
                     queries = rope(queries, offset=cache.offset)
                     keys = rope(keys, offset=cache.offset)
-                output = cache.decode_attention(queries, keys, values, scale=self_attn.scale)
+                output = cache.decode_attention(
+                    queries,
+                    keys,
+                    values,
+                    scale=self_attn.scale,
+                    backend=getattr(cache, "_backend", "auto"),
+                )
                 output = output.reshape(1, 1, -1) if (B == 1 and L == 1) else output.transpose(0, 2, 1, 3).reshape(B, L, -1)
                 out_proj = getattr(self_attn, "o_proj", None) or getattr(self_attn, "out_proj", None)
                 return out_proj(output)
@@ -7647,6 +7720,7 @@ __all__ = [
     "FermatKIVICache",
     "SharedPrefixKVCache",
     "ChainedPrefixKVCache",
+    "split_kivi_cache_segment",
     "merge_flash_lse",
     "make_kivi_prompt_cache",
     "score_kvtuner_layer_sensitivities",

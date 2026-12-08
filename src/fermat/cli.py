@@ -1,4 +1,4 @@
-"""Command-line interface for xFermat Open Runtime (`info`, `bench`, `shared-bench`, `chain-bench`, and `run`)."""
+"""Command-line interface for xFermat Open Runtime (`info`, `bench`, `shared-bench`, `chain-bench`, `radix-bench`, and `run`)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -17,11 +18,13 @@ import numpy as np
 from fermat import (
     CRTModularGEMM,
     ContinuousBatchEngine,
+    DocumentKVStore,
     FermatConfig,
     FermatModel,
     FermatRegisterQuantLinear,
     HadamardQuantLinear,
     MultiDocChainedScheduler,
+    RadixPrefixKVTree,
     __version__,
     chunked_prefill_with_cache,
     flash_tiled_attention,
@@ -330,11 +333,36 @@ def _load_bench_model(model_arg: Optional[str]) -> tuple[Any, Any, int, str]:
     return _build_offline_shared_bench_model(), None, 128, model_label
 
 
-def _make_bench_tokens(tok: Any, vocab: int, length: int, *, seed: int, passage: str) -> list[int]:
+def _make_bench_tokens(
+    tok: Any,
+    vocab: int,
+    length: int,
+    *,
+    seed: int,
+    passage: str,
+    add_special_tokens: bool = True,
+) -> list[int]:
     if tok is not None:
-        seed_ids = tok.encode(passage) or [1, 2, 3, 4]
+        try:
+            seed_ids = tok.encode(passage, add_special_tokens=add_special_tokens)
+        except TypeError:
+            seed_ids = tok.encode(passage)
+        seed_ids = seed_ids or [1, 2, 3, 4]
         return [int(t) for t in (seed_ids * ((length // max(1, len(seed_ids))) + 2))[:length]]
-    return np.random.default_rng(seed).integers(0, vocab, size=(length,), dtype=np.int32).tolist()
+    out = np.random.default_rng(seed).integers(0, vocab, size=(length,), dtype=np.int32).tolist()
+    if out:
+        out[0] = int(seed % max(1, vocab))
+    return out
+
+
+def _parse_prefix_lens(raw: str) -> list[int]:
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not parts:
+        raise ValueError("--prefix-lens must contain at least one positive integer")
+    lens = [int(p) for p in parts]
+    if any(v < 1 for v in lens):
+        raise ValueError(f"--prefix-lens entries must all be >= 1, got {lens}")
+    return lens
 
 
 def _estimate_unshared_fp16_bytes(model: Any, prefix_len: int, suffix_len: int, max_tokens: int, n_seqs: int) -> int:
@@ -667,10 +695,229 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_radix_bench(args: argparse.Namespace) -> int:
+    try:
+        prefix_lens = _parse_prefix_lens(args.prefix_lens)
+    except ValueError as exc:
+        print(f"Invalid --prefix-lens for radix-bench: {exc}", file=sys.stderr)
+        return 2
+
+    B = int(args.batch_size)
+    num_leaves = int(args.num_leaves)
+    max_cached_nodes = int(args.max_cached_nodes)
+    suffix_len = int(args.suffix_len)
+    max_tokens = int(args.max_tokens)
+    use_async = bool(getattr(args, "use_async", False))
+    threads_raw = int(getattr(args, "threads", 0))
+    max_cached_bytes_raw = getattr(args, "max_cached_bytes_mb", None)
+    if B < 1 or num_leaves < 1 or max_cached_nodes < 1 or suffix_len < 1 or max_tokens < 1:
+        print("Invalid non-positive parameter for radix-bench.", file=sys.stderr)
+        return 2
+    if threads_raw < 0:
+        print("Invalid negative --threads for radix-bench.", file=sys.stderr)
+        return 2
+    max_cached_bytes_mb: Optional[float] = None
+    if max_cached_bytes_raw is not None:
+        max_cached_bytes_mb = float(max_cached_bytes_raw)
+        if not math.isfinite(max_cached_bytes_mb) or max_cached_bytes_mb <= 0:
+            print("Invalid non-positive --max-cached-bytes-mb for radix-bench.", file=sys.stderr)
+            return 2
+    n_threads = threads_raw if threads_raw > 0 else B
+
+    try:
+        model, tok, vocab, model_label = _load_bench_model(args.model)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    ancestors = [
+        _make_bench_tokens(
+            tok,
+            vocab,
+            seg_len,
+            seed=1900 + lvl,
+            passage=f"TenantPolicy Level {lvl}: enforce on-device hardware custody and verbatim audit traceability. ",
+            add_special_tokens=(lvl == 0),
+        )
+        for lvl, seg_len in enumerate(prefix_lens[:-1])
+    ]
+    leaf_leads = ("Clause", "Exhibit", "Schedule", "Directive", "Protocol", "Article")
+    leaves = [
+        _make_bench_tokens(
+            tok,
+            vocab,
+            prefix_lens[-1],
+            seed=1950 + leaf_idx * 17,
+            passage=f"{leaf_leads[leaf_idx % len(leaf_leads)]} {leaf_idx + 1}.1: Leaf vault rules in Facility {leaf_idx}. ",
+            add_special_tokens=(len(prefix_lens) == 1),
+        )
+        for leaf_idx in range(num_leaves)
+    ]
+    anc_keys = [f"anc-{lvl}-{seg_len}" for lvl, seg_len in enumerate(prefix_lens[:-1])]
+    rng = np.random.default_rng(1931)
+    n_req_per_leaf = max(B, B + 2) if B > 1 else 2
+    visit_order = list(range(num_leaves)) + [0]
+
+    if hasattr(mx, "reset_peak_memory"):
+        mx.reset_peak_memory()
+    t0 = time.perf_counter()
+
+    with tempfile.TemporaryDirectory(prefix="xfermat_radix_cli_") as tmpdir:
+        store = DocumentKVStore(tmpdir)
+        results = []
+        if use_async:
+            with ContinuousBatchEngine(
+                model,
+                store=store,
+                model_id=model_label,
+                kv_preset=args.kv_preset,
+                max_batch_size=B,
+                prefill_chunk_size=256,
+                max_cached_nodes=max_cached_nodes,
+                max_cached_bytes_mb=max_cached_bytes_mb,
+                flush_residual=bool(args.flush_residual),
+                in_place_slots=True,
+                adaptive_slots=True,
+                auto_start=False,
+            ) as eng:
+                for turn, leaf_idx in enumerate(visit_order):
+                    segs = ancestors + [leaves[leaf_idx]]
+                    s_keys = anc_keys + [f"leaf-{leaf_idx}-{prefix_lens[-1]}"]
+                    reqs_turn = []
+                    for q_idx in range(n_req_per_leaf):
+                        s_len = max(1, suffix_len - (q_idx % 4) * min(2, max(0, suffix_len - 1)))
+                        sids = rng.integers(0, vocab, size=(s_len,), dtype=np.int32).tolist()
+                        mt = max(1, max_tokens - (q_idx % 2) * min(1, max_tokens - 1))
+                        reqs_turn.append((f"t{turn}-l{leaf_idx}-q{q_idx}", sids, mt))
+                    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                        sub_futs = [
+                            pool.submit(
+                                eng.submit_radix,
+                                segs,
+                                sids,
+                                max_tokens=mt,
+                                segment_keys=s_keys,
+                                request_id=rid,
+                            )
+                            for rid, sids, mt in reqs_turn
+                        ]
+                        req_futs = [sf.result() for sf in sub_futs]
+                    if turn == 0:
+                        eng.start()
+                    results.extend(rf.result() for rf in req_futs)
+                st = eng.stats()
+            node_builds = int(st["radix_node_builds"])
+            node_hits = int(st["radix_node_hits"])
+            store_hits = int(st["radix_node_store_hits"])
+            node_evictions = int(st["radix_node_evictions"])
+            node_splits = int(st["radix_node_splits"])
+            coalesced = int(st["radix_coalesced_admissions"])
+            resident_nodes = int(st["radix_resident_nodes"])
+            total_nodes = int(st["radix_total_nodes"])
+            resident_bytes_mb = float(st["radix_resident_bytes"]) / float(1024**2)
+            peak_bytes_mb = float(st["radix_peak_bytes"]) / float(1024**2)
+            max_depth = int(st["radix_max_depth"])
+        else:
+            tree = RadixPrefixKVTree(
+                model,
+                store=store,
+                model_id=model_label,
+                kv_preset=args.kv_preset,
+                max_batch_size=B,
+                prefill_chunk_size=256,
+                max_cached_nodes=max_cached_nodes,
+                max_cached_bytes_mb=max_cached_bytes_mb,
+                flush_residual=bool(args.flush_residual),
+                in_place_slots=True,
+                adaptive_slots=True,
+            )
+            for turn, leaf_idx in enumerate(visit_order):
+                segs = ancestors + [leaves[leaf_idx]]
+                s_keys = anc_keys + [f"leaf-{leaf_idx}-{prefix_lens[-1]}"]
+                reqs_turn = []
+                for q_idx in range(n_req_per_leaf):
+                    s_len = max(1, suffix_len - (q_idx % 4) * min(2, max(0, suffix_len - 1)))
+                    sids = rng.integers(0, vocab, size=(s_len,), dtype=np.int32).tolist()
+                    mt = max(1, max_tokens - (q_idx % 2) * min(1, max_tokens - 1))
+                    reqs_turn.append((f"t{turn}-l{leaf_idx}-q{q_idx}", sids, mt))
+                results.extend(tree.serve_batch(segs, reqs_turn, segment_keys=s_keys))
+            st = tree.stats()
+            node_builds = int(st["node_builds"])
+            node_hits = int(st["node_hits"])
+            store_hits = int(st["node_store_hits"])
+            node_evictions = int(st["node_evictions"])
+            node_splits = int(st["node_splits"])
+            coalesced = 0
+            resident_nodes = int(st["resident_nodes"])
+            total_nodes = int(st["total_nodes"])
+            resident_bytes_mb = float(st["resident_bytes"]) / float(1024**2)
+            peak_bytes_mb = float(st["peak_resident_bytes"]) / float(1024**2)
+            max_depth = int(st["max_depth_seen"])
+
+    wall_s = max(time.perf_counter() - t0, 1e-6)
+    peak_gib = float(mx.get_peak_memory()) / float(1024**3) if hasattr(mx, "get_peak_memory") else 0.0
+    radix_kv_b = int(st["peak_kv_nbytes"]["total"])
+    total_gen = sum(len(r.tokens) for r in results)
+    tot_prefix_len = sum(prefix_lens)
+    fp16_unshared_b = _estimate_unshared_fp16_bytes(model, tot_prefix_len, suffix_len, max_tokens, B)
+
+    payload: dict[str, Any] = {
+        "version": __version__,
+        "device": str(mx.default_device()),
+        "model": model_label,
+        "mode": "radix",
+        "async": use_async,
+        "threads": n_threads if use_async else 1,
+        "kv_preset": args.kv_preset,
+        "flush_residual": bool(args.flush_residual),
+        "batch_size": B,
+        "prefix_lens": prefix_lens,
+        "depth": len(prefix_lens),
+        "total_prefix_len": tot_prefix_len,
+        "num_leaves": num_leaves,
+        "max_cached_nodes": max_cached_nodes,
+        "max_cached_bytes_mb": max_cached_bytes_mb,
+        "total_requests": len(results),
+        "total_generated_tokens": total_gen,
+        "wall_ms": round(wall_s * 1000.0, 2),
+        "agg_tok_s": round(total_gen / wall_s, 2),
+        "radix_kv_mb": round(radix_kv_b / (1024**2), 3),
+        "unshared_fp16_kv_mb": round(fp16_unshared_b / (1024**2), 3),
+        "kv_savings_vs_fp16_x": round(fp16_unshared_b / max(radix_kv_b, 1), 2),
+        "radix_node_builds": node_builds,
+        "radix_node_hits": node_hits,
+        "radix_node_store_hits": store_hits,
+        "radix_node_evictions": node_evictions,
+        "radix_node_splits": node_splits,
+        "radix_coalesced_admissions": coalesced,
+        "radix_resident_nodes": resident_nodes,
+        "radix_total_nodes": total_nodes,
+        "radix_resident_bytes_mb": round(resident_bytes_mb, 4),
+        "radix_peak_bytes_mb": round(peak_bytes_mb, 4),
+        "radix_max_depth": max_depth,
+        "slot_pool_hits": int(st["slot_pool_hits"]),
+        "trailing_trims": int(st["trailing_trims"]),
+        "slot_swaps": int(st["slot_swaps"]),
+        "compaction_copies": int(st["compaction_copies"]),
+        "peak_gpu_gib": round(peak_gib, 4),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"xFermat Open Runtime v{__version__} Radix-Prefix Benchmark [{'async' if use_async else 'sync'}] ({model_label})")
+        print(f"  Prefix Tree         : lens={prefix_lens} (total={tot_prefix_len}, max_depth={max_depth}), leaves={num_leaves}, builds={node_builds}, hits={node_hits}, store_hits={store_hits}, evictions={node_evictions}")
+        print(f"  Pool / Async        : threads={payload['threads']}, coalesced={coalesced}, peak_pool={payload['radix_peak_bytes_mb']:.3f} MB (nodes={max_cached_nodes}, budget={max_cached_bytes_mb})")
+        print(f"  Slot Pool Churn     : hits={payload['slot_pool_hits']}, trims={payload['trailing_trims']}, swaps={payload['slot_swaps']}, dense_compacts={payload['compaction_copies']}")
+        print(f"  Radix KV RAM        : {payload['radix_kv_mb']:.3f} MB vs {payload['unshared_fp16_kv_mb']:.3f} MB FP16 ({payload['kv_savings_vs_fp16_x']:.2f}x smaller)")
+        print(f"  Throughput / Wall   : {payload['agg_tok_s']:.1f} agg tok/s ({total_gen} tok in {payload['wall_ms']:.1f} ms)")
+        print(f"  Peak GPU RAM        : {payload['peak_gpu_gib']:.4f} GiB")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v1.9.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v1.10.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="Show version, device, bundled tensor status, and pillars.")
@@ -750,6 +997,53 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cb_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 
+    rb_p = sub.add_parser(
+        "radix-bench",
+        help="Run depth >= 3 RadixPrefixKVTree benchmark (sync or --async, byte-budgeted LRU + DocumentKVStore).",
+    )
+    rb_p.add_argument(
+        "--model",
+        default=None,
+        help="Optional Hugging Face / mlx-lm repo ID or local directory (omitted runs compact offline GQA self-check).",
+    )
+    rb_p.add_argument(
+        "--prefix-lens",
+        default="64,128,128",
+        help="Comma-separated positive segment lengths per radix depth (default: 64,128,128).",
+    )
+    rb_p.add_argument("--num-leaves", type=int, default=2, help="Distinct leaf branches to cycle across (default: 2).")
+    rb_p.add_argument("--max-cached-nodes", type=int, default=16, help="Radix pool node capacity (default: 16).")
+    rb_p.add_argument(
+        "--max-cached-bytes-mb",
+        type=float,
+        default=None,
+        help="Optional byte ceiling (MiB) for the radix KV cache pool (default: unbounded count-only).",
+    )
+    rb_p.add_argument("--batch-size", type=int, default=4, help="Max concurrent slots per batch (default: 4).")
+    rb_p.add_argument("--suffix-len", type=int, default=16, help="Base query suffix length (default: 16).")
+    rb_p.add_argument("--max-tokens", type=int, default=8, help="Decoded tokens per request (default: 8).")
+    rb_p.add_argument(
+        "--async",
+        dest="use_async",
+        action="store_true",
+        help="Use thread-safe ContinuousBatchEngine.submit_radix() async queue across caller threads.",
+    )
+    rb_p.add_argument("--threads", type=int, default=0, help="Concurrent caller threads in --async mode (default: batch size).")
+    rb_p.add_argument(
+        "--kv-preset",
+        default="balanced_3_16b",
+        choices=("balanced_3_16b", "ultra_1_85b", "ultra_1_81b", "high_3_48b"),
+        help="KVTuner / KIVI compression preset.",
+    )
+    rb_p.add_argument(
+        "--no-flush-residual",
+        dest="flush_residual",
+        action="store_false",
+        default=True,
+        help="Disable flush_residual() partial-tail seam alignment.",
+    )
+    rb_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+
     run_p = sub.add_parser("run", help="Load a compressed xFermat directory or Hugging Face / mlx-lm model and generate text.")
     run_p.add_argument("saved_dir", help="Local xFermat compressed model directory or Hugging Face / mlx-lm repo ID.")
     run_p.add_argument(
@@ -794,6 +1088,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_shared_bench(args)
     if args.command == "chain-bench":
         return _cmd_chain_bench(args)
+    if args.command == "radix-bench":
+        return _cmd_radix_bench(args)
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "compress":
