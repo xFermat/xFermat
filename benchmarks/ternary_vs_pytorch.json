@@ -1,0 +1,35 @@
+{
+  "shape": "2000x2000 (batch=8)",
+  "pytorch_benchmark_py_reference": {
+    "fp16_cpu_ms": 10.21,
+    "ternary_cpu_lut5_ms": 4.201,
+    "ram_saved_pct": 89.95,
+    "uniform_cos_pct": 94.267,
+    "outlier_cos_pct": 33.951
+  },
+  "m2_gpu_fp16": {
+    "bytes": 8000000,
+    "latency_ms": 0.917
+  },
+  "fermat_metal_1slice_ternary": {
+    "bytes_uniform": 804000,
+    "ram_saved_pct": 89.95,
+    "latency_ms": 1.6874,
+    "uniform_cos_pct": 94.276,
+    "outlier_cos_pct": 95.047
+  },
+  "fermat_metal_2slice_ozaki_ternary": {
+    "bytes_uniform": 1608000,
+    "ram_saved_pct": 79.9,
+    "latency_ms": 2.2133,
+    "uniform_cos_pct": 99.374,
+    "outlier_cos_pct": 99.234
+  },
+  "fermat_hadamard_2bit_simd": {
+    "bytes": 1536000,
+    "ram_saved_pct": 80.8,
+    "latency_ms": 0.4414,
+    "uniform_cos_pct": 92.539,
+    "outlier_cos_pct": 96.125
+  }
+}

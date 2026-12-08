@@ -1,0 +1,42 @@
+{
+  "hardware": "Colab-T4-CUDA",
+  "results": {
+    "lfm25_8b_moe": {
+      "model_id": "mlx-community/LFM2.5-8B-A1B-MLX-4bit",
+      "bf16_cast_fp16": true,
+      "load_s": 155.07,
+      "ctx_len": 4096,
+      "report": {
+        "model_type": "lfm2_moe",
+        "architecture": "hybrid-moe",
+        "n_layers": 24,
+        "n_fermat_kv": 6,
+        "n_moe_layers": 22,
+        "summary": "lfm2_moe [hybrid-moe] 24 layers: 6 full-attn 18 recurrent 22 MoE -> 6 Fermat KV caches | linear[register] wrapped=66",
+        "linear_wrapped": 66,
+        "linear_skipped_moe": 22,
+        "linear_skipped_router": 22,
+        "attach_warnings": [
+          "fused decode skipped for Attention: missing_o_proj (stock mlx-lm attention path kept)"
+        ]
+      },
+      "stock": {
+        "ttft_s_med": 48.759,
+        "decode_tps_med": 55.29,
+        "kv_mb": 51.14,
+        "peak_gib": 5.0436,
+        "passkey_hits": "0/3"
+      },
+      "fermat": {
+        "preset": "balanced_3_16b",
+        "ttft_s_med": 50.03,
+        "decode_tps_med": 22.89,
+        "kv_mb": 10.55,
+        "kv_compression": 4.85,
+        "peak_gib": 4.7363,
+        "passkey_hits": "0/3",
+        "doc_reopen_ms": 61.24
+      }
+    }
+  }
+}
