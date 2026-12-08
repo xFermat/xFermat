@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -439,9 +440,22 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
     max_cached_docs = int(args.max_cached_docs)
     suffix_len = int(args.suffix_len)
     max_tokens = int(args.max_tokens)
+    use_async = bool(getattr(args, "use_async", False))
+    threads_raw = int(getattr(args, "threads", 0))
+    max_cached_bytes_raw = getattr(args, "max_cached_bytes_mb", None)
     if B < 1 or sys_len < 0 or doc_len < 1 or num_docs < 1 or max_cached_docs < 1 or suffix_len < 1 or max_tokens < 1:
         print("Invalid non-positive parameter for chain-bench.", file=sys.stderr)
         return 2
+    if threads_raw < 0:
+        print("Invalid negative --threads for chain-bench.", file=sys.stderr)
+        return 2
+    max_cached_bytes_mb: Optional[float] = None
+    if max_cached_bytes_raw is not None:
+        max_cached_bytes_mb = float(max_cached_bytes_raw)
+        if not math.isfinite(max_cached_bytes_mb) or max_cached_bytes_mb <= 0:
+            print("Invalid non-positive --max-cached-bytes-mb for chain-bench.", file=sys.stderr)
+            return 2
+    n_threads = threads_raw if threads_raw > 0 else B
 
     eff_mode = "single" if (args.mode == "single" or sys_len == 0) else "two-level"
     try:
@@ -471,26 +485,94 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
             kv_preset=args.kv_preset,
             max_batch_size=B,
             prefill_chunk_size=256,
-            auto_start=False,
+            auto_start=use_async,
             in_place_slots=True,
             adaptive_slots=True,
             flush_residual=bool(args.flush_residual),
         ) as eng:
-            futs = []
+            reqs_single = []
             for d_idx, d_toks in enumerate(docs_tokens):
                 for q_idx in range(n_req_per_doc):
                     s_len = max(1, suffix_len - (q_idx % 4) * min(2, max(0, suffix_len - 1)))
                     sids = rng.integers(0, vocab, size=(s_len,), dtype=np.int32).tolist()
                     mt = max(1, max_tokens - (q_idx % 2) * min(1, max_tokens - 1))
-                    futs.append(eng.submit(d_toks, sids, max_tokens=mt, request_id=f"s-d{d_idx}-q{q_idx}"))
+                    reqs_single.append((d_toks, sids, mt, f"s-d{d_idx}-q{q_idx}"))
+            if use_async:
+                with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                    sub_futs = [
+                        pool.submit(eng.submit, d_toks, sids, max_tokens=mt, request_id=rid)
+                        for d_toks, sids, mt, rid in reqs_single
+                    ]
+                    futs = [sf.result() for sf in sub_futs]
+            else:
+                futs = [eng.submit(d_toks, sids, max_tokens=mt, request_id=rid) for d_toks, sids, mt, rid in reqs_single]
             results = [f.result() for f in futs]
             st = eng.stats()
         system_builds = 0
         doc_builds = int(st["prefix_builds"])
         doc_lru_hits = int(st["prefix_cache_hits"])
         doc_evictions = 0
+        doc_coalesced = int(st["prefix_coalesced_admissions"])
+        cached_doc_bytes_mb = 0.0
+        peak_doc_bytes_mb = 0.0
         tot_prefix_len = doc_len
         fp16_unshared_b = _estimate_unshared_fp16_bytes(model, tot_prefix_len, suffix_len, max_tokens, B * num_docs)
+    elif use_async:
+        sys_ids = _make_bench_tokens(
+            tok, vocab, sys_len, seed=1810,
+            passage="System Policy: obey confidentiality, cite exact clauses, keep all computation on-device. ",
+        )
+        visit_order = list(range(num_docs)) + ([0] if num_docs >= 2 else [0])
+        results = []
+        with ContinuousBatchEngine(
+            model,
+            model_id=model_label,
+            kv_preset=args.kv_preset,
+            max_batch_size=B,
+            prefill_chunk_size=256,
+            max_cached_docs=max_cached_docs,
+            max_cached_bytes_mb=max_cached_bytes_mb,
+            flush_residual=bool(args.flush_residual),
+            in_place_slots=True,
+            adaptive_slots=True,
+            auto_start=False,
+        ) as eng:
+            for turn, d_idx in enumerate(visit_order):
+                reqs_turn = []
+                for q_idx in range(n_req_per_doc):
+                    s_len = max(1, suffix_len - (q_idx % 4) * min(2, max(0, suffix_len - 1)))
+                    sids = rng.integers(0, vocab, size=(s_len,), dtype=np.int32).tolist()
+                    mt = max(1, max_tokens - (q_idx % 2) * min(1, max_tokens - 1))
+                    reqs_turn.append((f"t{turn}-d{d_idx}-q{q_idx}", sids, mt))
+                with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                    sub_futs = [
+                        pool.submit(
+                            eng.submit_chained,
+                            sys_ids,
+                            docs_tokens[d_idx],
+                            sids,
+                            max_tokens=mt,
+                            sys_key="cli-sys",
+                            doc_key=f"doc-{d_idx}",
+                            request_id=rid,
+                        )
+                        for rid, sids, mt in reqs_turn
+                    ]
+                    req_futs = [sf.result() for sf in sub_futs]
+                if turn == 0:
+                    eng.start()
+                results.extend(rf.result() for rf in req_futs)
+            st = eng.stats()
+        system_builds = int(st["chained_system_builds"])
+        doc_builds = int(st["chained_doc_builds"])
+        doc_lru_hits = int(st["chained_doc_lru_hits"])
+        doc_evictions = int(st["chained_doc_evictions"])
+        doc_coalesced = int(st["chained_doc_coalesced_admissions"])
+        cached_doc_bytes_mb = float(st["chained_cached_doc_bytes"]) / float(1024**2)
+        peak_doc_bytes_mb = float(st["chained_peak_doc_bytes"]) / float(1024**2)
+        tot_prefix_len = sys_len + doc_len
+        resident_docs = min(num_docs, max_cached_docs)
+        fp16_unshared_b = _estimate_unshared_fp16_bytes(model, tot_prefix_len, suffix_len, max_tokens, B * resident_docs)
     else:
         sys_ids = _make_bench_tokens(
             tok, vocab, sys_len, seed=1810,
@@ -504,6 +586,7 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
             max_batch_size=B,
             prefill_chunk_size=256,
             max_cached_docs=max_cached_docs,
+            max_cached_bytes_mb=max_cached_bytes_mb,
             flush_residual=bool(args.flush_residual),
             in_place_slots=True,
             adaptive_slots=True,
@@ -523,6 +606,9 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
         doc_builds = int(st["doc_builds"])
         doc_lru_hits = int(st["doc_lru_hits"])
         doc_evictions = int(st["doc_evictions"])
+        doc_coalesced = 0
+        cached_doc_bytes_mb = float(st["cached_doc_bytes"]) / float(1024**2)
+        peak_doc_bytes_mb = float(st["peak_doc_bytes"]) / float(1024**2)
         tot_prefix_len = sys_len + doc_len
         resident_docs = min(num_docs, max_cached_docs)
         fp16_unshared_b = _estimate_unshared_fp16_bytes(model, tot_prefix_len, suffix_len, max_tokens, B * resident_docs)
@@ -537,6 +623,8 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
         "device": str(mx.default_device()),
         "model": model_label,
         "mode": eff_mode,
+        "async": use_async,
+        "threads": n_threads if use_async else 1,
         "kv_preset": args.kv_preset,
         "flush_residual": bool(args.flush_residual),
         "batch_size": B,
@@ -544,6 +632,7 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
         "doc_len": doc_len,
         "num_docs": num_docs,
         "max_cached_docs": max_cached_docs,
+        "max_cached_bytes_mb": max_cached_bytes_mb,
         "total_requests": len(results),
         "total_generated_tokens": total_gen,
         "wall_ms": round(wall_s * 1000.0, 2),
@@ -555,6 +644,9 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
         "doc_builds": doc_builds,
         "doc_lru_hits": doc_lru_hits,
         "doc_evictions": doc_evictions,
+        "doc_coalesced_admissions": doc_coalesced,
+        "cached_doc_bytes_mb": round(cached_doc_bytes_mb, 4),
+        "peak_doc_bytes_mb": round(peak_doc_bytes_mb, 4),
         "slot_pool_hits": int(st["slot_pool_hits"]),
         "trailing_trims": int(st["trailing_trims"]),
         "slot_swaps": int(st["slot_swaps"]),
@@ -564,8 +656,10 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(f"xFermat Open Runtime v{__version__} Chained-Serving Benchmark [{eff_mode}] ({model_label})")
+        print(f"xFermat Open Runtime v{__version__} Chained-Serving Benchmark [{eff_mode}{'/async' if use_async else ''}] ({model_label})")
         print(f"  Prefix / Docs       : sys={payload['sys_len']}, doc={doc_len}, num_docs={num_docs}, max_cached={max_cached_docs} (sys_builds={system_builds}, doc_builds={doc_builds}, lru_hits={doc_lru_hits}, evictions={doc_evictions})")
+        if use_async or max_cached_bytes_mb is not None:
+            print(f"  Async / Byte Pool   : threads={payload['threads']}, coalesced={doc_coalesced}, peak_doc_pool={payload['peak_doc_bytes_mb']:.3f} MB (budget={max_cached_bytes_mb})")
         print(f"  Slot Pool Churn     : hits={payload['slot_pool_hits']}, trims={payload['trailing_trims']}, swaps={payload['slot_swaps']}, dense_compacts={payload['compaction_copies']}")
         print(f"  Chained KV RAM      : {payload['chained_kv_mb']:.3f} MB vs {payload['unshared_fp16_kv_mb']:.3f} MB FP16 ({payload['kv_savings_vs_fp16_x']:.2f}x smaller)")
         print(f"  Throughput / Wall   : {payload['agg_tok_s']:.1f} agg tok/s ({total_gen} tok in {payload['wall_ms']:.1f} ms)")
@@ -576,7 +670,7 @@ def _cmd_chain_bench(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v1.8.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v1.9.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="Show version, device, bundled tensor status, and pillars.")
@@ -608,7 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     cb_p = sub.add_parser(
         "chain-bench",
-        help="Run single-doc or 2-level SystemPolicy + Doc chained-prefix benchmark (MultiDocChainedScheduler).",
+        help="Run single-doc or 2-level SystemPolicy + Doc chained-prefix benchmark (sync or --async).",
     )
     cb_p.add_argument(
         "--model",
@@ -625,9 +719,22 @@ def build_parser() -> argparse.ArgumentParser:
     cb_p.add_argument("--doc-len", type=int, default=64, help="Document prefix length per doc (default: 64).")
     cb_p.add_argument("--num-docs", type=int, default=2, help="Distinct documents to cycle through (default: 2).")
     cb_p.add_argument("--max-cached-docs", type=int, default=2, help="LRU document delta cache capacity (default: 2).")
+    cb_p.add_argument(
+        "--max-cached-bytes-mb",
+        type=float,
+        default=None,
+        help="Optional byte ceiling (MiB) for the LRU document delta pool (default: unbounded count-only).",
+    )
     cb_p.add_argument("--batch-size", type=int, default=4, help="Max concurrent slots per batch (default: 4).")
     cb_p.add_argument("--suffix-len", type=int, default=16, help="Base query suffix length (default: 16).")
     cb_p.add_argument("--max-tokens", type=int, default=8, help="Decoded tokens per request (default: 8).")
+    cb_p.add_argument(
+        "--async",
+        dest="use_async",
+        action="store_true",
+        help="Use thread-safe ContinuousBatchEngine.submit_chained() async queue across caller threads.",
+    )
+    cb_p.add_argument("--threads", type=int, default=0, help="Concurrent caller threads in --async mode (default: batch size).")
     cb_p.add_argument(
         "--kv-preset",
         default="balanced_3_16b",

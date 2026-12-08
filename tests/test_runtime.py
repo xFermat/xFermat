@@ -1,4 +1,4 @@
-"""Verification suite for the xFermat v1.8.0 Open Runtime package (excludes private compiler IP)."""
+"""Verification suite for the xFermat v1.9.0 Open Runtime package (excludes private compiler IP)."""
 
 from __future__ import annotations
 
@@ -148,7 +148,7 @@ def test_hadamard_persistence_roundtrip(tmp_path: Path) -> None:
 
 
 def test_structured_ssd_conv_and_cli() -> None:
-    assert __version__ == "1.8.0"
+    assert __version__ == "1.9.0"
     assert kronecker_hadamard_factor(1536) == (12, 128)
     gate = mx.random.normal((2, 256)).astype(mx.float16)
     up = mx.random.normal((2, 256)).astype(mx.float16)
@@ -481,6 +481,64 @@ def test_v150_rht_kvtuner_plugin_doc_cache_and_labs(tmp_path: Path) -> None:
     assert st_m["system_builds"] == 1 and st_m["doc_builds"] == 2 and st_m["doc_lru_hits"] == 1
     assert cli_main(["chain-bench", "--batch-size", "3", "--sys-len", "64", "--doc-len", "64", "--max-tokens", "4", "--json"]) == 0
     assert cli_main(["chain-bench", "--mode", "single", "--batch-size", "2", "--doc-len", "64", "--max-tokens", "4", "--json"]) == 0
+
+    # 8. v1.9.0 M1: Async ContinuousBatchEngine.submit_chained + byte-budgeted LRU pool
+    chained_stream: list[int] = []
+    with ContinuousBatchEngine(
+        m,
+        store=store,
+        model_id="mini-lm",
+        max_batch_size=3,
+        max_cached_docs=2,
+        max_cached_bytes_mb=0.05,
+        auto_start=False,
+    ) as ceng:
+        sys_p = [1, 2, 3, 4]
+        doc_a = [10, 11, 12, 13, 14]
+        doc_b = [20, 21, 22, 23, 24]
+        with ThreadPoolExecutor(max_workers=2) as cpool:
+            cfuts = [
+                cpool.submit(
+                    ceng.submit_chained,
+                    sys_p,
+                    doc_a,
+                    [30 + i, 31],
+                    max_tokens=3,
+                    sys_key="sys-open",
+                    doc_key="doc-a",
+                    on_token=(lambda tok_id: chained_stream.append(tok_id)) if i == 0 else None,
+                    request_id=f"ch-a-{i}",
+                )
+                for i in range(2)
+            ]
+            rf_a = [f.result() for f in cfuts]
+        ceng.start()
+        res_ca = [r.result(timeout=15.0) for r in rf_a]
+        res_cb = ceng.submit_chained(
+            sys_p,
+            doc_b,
+            [35, 36],
+            max_tokens=2,
+            sys_key="sys-open",
+            doc_key="doc-b",
+        ).result(timeout=15.0)
+        assert len(res_ca) == 2 and len(chained_stream) == 3 and len(res_cb.tokens) == 2
+        st_c = ceng.stats()
+        assert st_c["chained_system_builds"] == 1
+        assert st_c["chained_doc_builds"] == 2
+        assert st_c["chained_doc_coalesced_admissions"] == 1
+        assert st_c["max_cached_bytes_mb"] == 0.05
+
+    # 9. v1.9.0 M2: CLI `chain-bench --async --threads --max-cached-bytes-mb`
+    assert cli_main([
+        "chain-bench", "--async", "--threads", "3", "--batch-size", "3",
+        "--sys-len", "64", "--doc-len", "64", "--max-tokens", "4",
+        "--max-cached-bytes-mb", "0.5", "--json",
+    ]) == 0
+    assert cli_main([
+        "chain-bench", "--mode", "single", "--async", "--threads", "2",
+        "--batch-size", "2", "--doc-len", "64", "--max-tokens", "4", "--json",
+    ]) == 0
 
     labs_info = list_labs()
     assert any(item.name == "rns_ozaki" and item.on_llm_serving_path is False for item in labs_info)

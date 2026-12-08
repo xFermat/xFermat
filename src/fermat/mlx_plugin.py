@@ -2070,6 +2070,27 @@ def _normalize_token_list(tokens: Sequence[int] | Any, *, name: str) -> list[int
     return vals
 
 
+def _normalize_store_key(
+    raw_key: Optional[str],
+    tokens_bytes: bytes,
+    *,
+    model_id: str,
+    config: Mapping[str, Any],
+    key_name: str = "cache key",
+) -> str:
+    """Resolve either an optional logical key or token bytes cleanly into a 64-hex DocumentKVStore key."""
+    from fermat.doc_cache import KEY_PATTERN, make_document_key  # lazy
+
+    if raw_key is not None:
+        raw_s = str(raw_key)
+        if not raw_s.strip():
+            raise ValueError(f"Explicit {key_name} cannot be empty")
+        if KEY_PATTERN.fullmatch(raw_s) is not None:
+            return raw_s
+        return make_document_key(raw_s.encode("utf-8"), model_id=model_id, config=config)
+    return make_document_key(tokens_bytes, model_id=model_id, config=config)
+
+
 @dataclass
 class _EngineSubmission:
     request_id: str
@@ -2083,17 +2104,23 @@ class _EngineSubmission:
     on_token_2args: bool
     metadata: dict[str, Any]
     future: Future[ScheduledClientResult]
+    is_chained: bool = False
+    sys_key: Optional[str] = None
+    sys_ids: list[int] = field(default_factory=list)
+    doc_store_key: Optional[str] = None
 
 
 class ContinuousBatchEngine:
     """Thread-safe async continuous-batch engine with automatic ``DocumentKVStore`` prefix coalescing.
 
-    Concurrent caller threads invoke :meth:`submit` and receive a standard
+    Concurrent caller threads invoke :meth:`submit` (single-level prefix) or :meth:`submit_chained`
+    (two-level ``SystemPolicy + DocK`` chained prefix) and receive a standard
     :class:`concurrent.futures.Future` resolving to :class:`ScheduledClientResult`. Requests
-    sharing identical ``prefix_tokens`` automatically coalesce onto one ``1×`` compressed prefix cache
-    and execute together inside :class:`SharedPrefixSlotScheduler` on a dedicated MLX/Metal worker
-    thread, guaranteeing zero command-queue contention and bounded queue admission up to
-    ``max_batch_size``.
+    sharing identical ``prefix_tokens`` or dual ``(sys_key, doc_key)`` pairs automatically coalesce
+    onto one ``1×`` compressed prefix cache and execute together inside
+    :class:`SharedPrefixSlotScheduler` on a dedicated MLX/Metal worker thread, guaranteeing zero
+    command-queue contention and bounded queue admission up to ``max_batch_size`` and
+    ``max_cached_bytes_mb``.
     """
 
     def __init__(
@@ -2112,11 +2139,20 @@ class ContinuousBatchEngine:
         in_place_slots: bool = True,
         adaptive_slots: bool = True,
         flush_residual: bool = False,
+        max_cached_docs: int = 2,
+        max_cached_bytes_mb: Optional[float] = None,
+        max_cached_systems: int = 2,
     ) -> None:
         if int(max_batch_size) < 1:
             raise ValueError(f"max_batch_size must be >= 1, got {max_batch_size}")
         if int(prefill_chunk_size) < 1:
             raise ValueError(f"prefill_chunk_size must be >= 1, got {prefill_chunk_size}")
+        if int(max_cached_docs) < 1:
+            raise ValueError(f"max_cached_docs must be >= 1, got {max_cached_docs}")
+        if int(max_cached_systems) < 1:
+            raise ValueError(f"max_cached_systems must be >= 1, got {max_cached_systems}")
+        if max_cached_bytes_mb is not None and float(max_cached_bytes_mb) <= 0.0:
+            raise ValueError(f"max_cached_bytes_mb must be > 0 when set, got {max_cached_bytes_mb}")
         self.model = model
         self.model_id = str(model_id)
         self.kv_preset = str(kv_preset)
@@ -2127,6 +2163,12 @@ class ContinuousBatchEngine:
         self.in_place_slots = bool(in_place_slots)
         self.adaptive_slots = bool(adaptive_slots) and self.in_place_slots
         self.flush_residual = bool(flush_residual)
+        self.max_cached_docs = int(max_cached_docs)
+        self.max_cached_bytes_mb: Optional[float] = float(max_cached_bytes_mb) if max_cached_bytes_mb is not None else None
+        self.max_cached_bytes: Optional[int] = (
+            int(round(float(max_cached_bytes_mb) * (1024**2))) if max_cached_bytes_mb is not None else None
+        )
+        self.max_cached_systems = int(max_cached_systems)
         if eos_token_ids is None:
             self.eos_token_ids: Optional[set[int]] = None
         elif isinstance(eos_token_ids, int):
@@ -2144,10 +2186,17 @@ class ContinuousBatchEngine:
             self._store = store
 
         self._doc_config = {"kv_preset": self.kv_preset, "sink_tokens": self.sink_tokens}
+        self._sys_chained_config = {
+            "kind": "chained_system_v1",
+            "kv_preset": self.kv_preset,
+            "sink_tokens": self.sink_tokens,
+            "flush_residual": True,
+        }
         self._cond = threading.Condition()
         self._pending: deque[_EngineSubmission] = deque()
         self._schedulers: dict[str, SharedPrefixSlotScheduler] = {}
         self._inflight: dict[str, dict[str, _EngineSubmission]] = {}
+        self._chained_managers: OrderedDict[str, MultiDocChainedScheduler] = OrderedDict()
         self._seen_req_ids: set[str] = set()
         self._next_req_seq: int = 0
         self._worker: Optional[threading.Thread] = None
@@ -2161,6 +2210,7 @@ class ContinuousBatchEngine:
         self._prefix_builds: int = 0
         self._prefix_cache_hits: int = 0
         self._prefix_coalesced_admissions: int = 0
+        self._chained_doc_coalesced_admissions: int = 0
         self._completed_count: int = 0
         self._last_kv_nbytes: dict[str, int] = {"fermat": 0, "other": 0, "total": 0}
         self._peak_kv_nbytes: dict[str, int] = {"fermat": 0, "other": 0, "total": 0}
@@ -2169,6 +2219,13 @@ class ContinuousBatchEngine:
         self._retired_trailing_trims: int = 0
         self._retired_slot_swaps: int = 0
         self._retired_compaction_copies: int = 0
+        self._retired_chained_sys_builds: int = 0
+        self._retired_chained_sys_hits: int = 0
+        self._retired_chained_doc_builds: int = 0
+        self._retired_chained_doc_lru_hits: int = 0
+        self._retired_chained_doc_store_hits: int = 0
+        self._retired_chained_doc_evictions: int = 0
+        self._peak_chained_doc_bytes: int = 0
 
         if auto_start:
             self.start()
@@ -2189,27 +2246,23 @@ class ContinuousBatchEngine:
             self._worker.start()
             return self
 
-    def submit(
+    def _enqueue_submission(
         self,
-        prefix_tokens: Sequence[int] | Any,
-        suffix_tokens: Sequence[int] | Any,
         *,
-        max_tokens: int = 64,
-        on_token: Optional[Callable[..., Any]] = None,
-        request_id: Optional[str] = None,
-        eos_token_ids: Optional[Sequence[int] | int] = None,
-        sampler: Optional[Callable[[Any], Any]] = None,
-        metadata: Optional[dict[str, Any]] = None,
+        sched_key: str,
+        prefix_ids: list[int],
+        suffix_ids: list[int],
+        max_tokens: int,
+        on_token: Optional[Callable[..., Any]],
+        request_id: Optional[str],
+        eos_token_ids: Optional[Sequence[int] | int],
+        sampler: Optional[Callable[[Any], Any]],
+        metadata: Optional[dict[str, Any]],
+        is_chained: bool = False,
+        sys_key: Optional[str] = None,
+        sys_ids: Optional[list[int]] = None,
+        doc_store_key: Optional[str] = None,
     ) -> Future[ScheduledClientResult]:
-        """Enqueue a request and immediately return a :class:`concurrent.futures.Future`."""
-        import numpy as np  # lazy
-        from fermat.doc_cache import make_document_key  # lazy
-
-        pre_ids = _normalize_token_list(prefix_tokens, name="prefix_tokens")
-        suf_ids = _normalize_token_list(suffix_tokens, name="suffix_tokens")
-        pre_bytes = np.asarray(pre_ids, dtype=np.int32).tobytes()
-        doc_key = make_document_key(pre_bytes, model_id=self.model_id, config=self._doc_config)
-
         if eos_token_ids is None:
             slot_eos = self.eos_token_ids
         elif isinstance(eos_token_ids, int):
@@ -2239,9 +2292,9 @@ class ContinuousBatchEngine:
             self._pending.append(
                 _EngineSubmission(
                     request_id=req_id,
-                    doc_key=doc_key,
-                    prefix_ids=pre_ids,
-                    suffix_ids=suf_ids,
+                    doc_key=sched_key,
+                    prefix_ids=prefix_ids,
+                    suffix_ids=suffix_ids,
                     max_tokens=int(max_tokens),
                     eos_token_ids=slot_eos,
                     sampler=sampler,
@@ -2249,14 +2302,123 @@ class ContinuousBatchEngine:
                     on_token_2args=cb_2args,
                     metadata=dict(metadata or {}),
                     future=fut,
+                    is_chained=is_chained,
+                    sys_key=sys_key,
+                    sys_ids=list(sys_ids) if sys_ids is not None else [],
+                    doc_store_key=doc_store_key,
                 )
             )
             self._cond.notify_all()
         return fut
 
+    def submit(
+        self,
+        prefix_tokens: Sequence[int] | Any,
+        suffix_tokens: Sequence[int] | Any,
+        *,
+        max_tokens: int = 64,
+        on_token: Optional[Callable[..., Any]] = None,
+        request_id: Optional[str] = None,
+        eos_token_ids: Optional[Sequence[int] | int] = None,
+        sampler: Optional[Callable[[Any], Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> Future[ScheduledClientResult]:
+        """Enqueue a single-prefix request and return a :class:`concurrent.futures.Future`."""
+        import numpy as np  # lazy
+        from fermat.doc_cache import make_document_key  # lazy
+
+        pre_ids = _normalize_token_list(prefix_tokens, name="prefix_tokens")
+        suf_ids = _normalize_token_list(suffix_tokens, name="suffix_tokens")
+        pre_bytes = np.asarray(pre_ids, dtype=np.int32).tobytes()
+        doc_key = make_document_key(pre_bytes, model_id=self.model_id, config=self._doc_config)
+        return self._enqueue_submission(
+            sched_key=doc_key,
+            prefix_ids=pre_ids,
+            suffix_ids=suf_ids,
+            max_tokens=max_tokens,
+            on_token=on_token,
+            request_id=request_id,
+            eos_token_ids=eos_token_ids,
+            sampler=sampler,
+            metadata=metadata,
+        )
+
+    def submit_chained(
+        self,
+        system_prefix_tokens: Sequence[int] | Any,
+        doc_delta_tokens: Sequence[int] | Any,
+        suffix_tokens: Sequence[int] | Any,
+        *,
+        max_tokens: int = 64,
+        sys_key: Optional[str] = None,
+        doc_key: Optional[str] = None,
+        on_token: Optional[Callable[..., Any]] = None,
+        request_id: Optional[str] = None,
+        eos_token_ids: Optional[Sequence[int] | int] = None,
+        sampler: Optional[Callable[[Any], Any]] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> Future[ScheduledClientResult]:
+        """Enqueue a two-level ``SystemPolicy + Doc`` chained request with dual-key coalescing.
+
+        Requests sharing identical ``(sys_key, doc_key)`` coalesce onto a single batched
+        ``ChainedPrefixKVCache`` scheduler, while requests sharing ``sys_key`` across different
+        documents reuse the pinned ``1×`` compressed ``SystemPolicy`` cache under byte-budgeted LRU.
+        """
+        import numpy as np  # lazy
+
+        sys_ids = _normalize_token_list(system_prefix_tokens, name="system_prefix_tokens")
+        doc_ids = _normalize_token_list(doc_delta_tokens, name="doc_delta_tokens")
+        suf_ids = _normalize_token_list(suffix_tokens, name="suffix_tokens")
+
+        sys_store_key = _normalize_store_key(
+            sys_key,
+            np.asarray(sys_ids, dtype=np.int32).tobytes(),
+            model_id=self.model_id,
+            config=self._sys_chained_config,
+            key_name="sys_key",
+        )
+        doc_store_key = _normalize_store_key(
+            doc_key,
+            np.asarray(doc_ids, dtype=np.int32).tobytes(),
+            model_id=self.model_id,
+            config={
+                "kind": "chained_delta_v1",
+                "sys_key": sys_store_key,
+                "kv_preset": self.kv_preset,
+                "sink_tokens": self.sink_tokens,
+                "flush_residual": True,
+            },
+            key_name="doc_key",
+        )
+        sched_key = f"chain:{sys_store_key}:{doc_store_key}"
+        return self._enqueue_submission(
+            sched_key=sched_key,
+            prefix_ids=doc_ids,
+            suffix_ids=suf_ids,
+            max_tokens=max_tokens,
+            on_token=on_token,
+            request_id=request_id,
+            eos_token_ids=eos_token_ids,
+            sampler=sampler,
+            metadata=metadata,
+            is_chained=True,
+            sys_key=sys_store_key,
+            sys_ids=sys_ids,
+            doc_store_key=doc_store_key,
+        )
+
     def stats(self) -> dict[str, Any]:
         with self._cond:
             active_reqs = sum(s.active_count for s in self._schedulers.values())
+            mgrs = list(self._chained_managers.values())
+            ch_sys_builds = self._retired_chained_sys_builds + sum(m.system_builds for m in mgrs)
+            ch_sys_hits = self._retired_chained_sys_hits + sum(m.system_cache_hits for m in mgrs)
+            ch_doc_builds = self._retired_chained_doc_builds + sum(m.doc_builds for m in mgrs)
+            ch_doc_lru_hits = self._retired_chained_doc_lru_hits + sum(m.doc_lru_hits for m in mgrs)
+            ch_doc_store_hits = self._retired_chained_doc_store_hits + sum(m.doc_store_hits for m in mgrs)
+            ch_doc_evictions = self._retired_chained_doc_evictions + sum(m.doc_evictions for m in mgrs)
+            ch_cached_docs = sum(len(m._doc_lru) for m in mgrs)
+            ch_cached_bytes = sum(m.cached_doc_bytes for m in mgrs)
             return {
                 "started": self._started,
                 "closed": self._closed,
@@ -2274,6 +2436,18 @@ class ContinuousBatchEngine:
                 "trailing_trims": self._retired_trailing_trims + sum(s.trailing_trims for s in self._schedulers.values()),
                 "slot_swaps": self._retired_slot_swaps + sum(s.slot_swaps for s in self._schedulers.values()),
                 "compaction_copies": self._retired_compaction_copies + sum(s.compaction_copies for s in self._schedulers.values()),
+                "chained_system_builds": ch_sys_builds,
+                "chained_system_cache_hits": ch_sys_hits,
+                "chained_doc_builds": ch_doc_builds,
+                "chained_doc_lru_hits": ch_doc_lru_hits,
+                "chained_doc_store_hits": ch_doc_store_hits,
+                "chained_doc_evictions": ch_doc_evictions,
+                "chained_doc_coalesced_admissions": self._chained_doc_coalesced_admissions,
+                "chained_cached_docs": ch_cached_docs,
+                "chained_cached_doc_bytes": ch_cached_bytes,
+                "chained_peak_doc_bytes": max(self._peak_chained_doc_bytes, ch_cached_bytes),
+                "max_cached_docs": self.max_cached_docs,
+                "max_cached_bytes_mb": self.max_cached_bytes_mb,
             }
 
     def close(self, *, wait: bool = True, timeout: Optional[float] = 30.0) -> None:
@@ -2301,6 +2475,7 @@ class ContinuousBatchEngine:
         with self._cond:
             self._schedulers.clear()
             self._inflight.clear()
+            self._chained_managers.clear()
             self._closed = True
             self._cond.notify_all()
 
@@ -2333,17 +2508,69 @@ class ContinuousBatchEngine:
             _LOG.warning("on_token callback failed for %s: %s", sub.request_id, exc)
 
     def _pop_admittable_locked(self) -> list[_EngineSubmission]:
-        """Select pending requests whose shared prefix scheduler has open slot capacity."""
+        """Select pending requests whose shared prefix scheduler has open slot capacity & byte budget."""
         admitted: list[_EngineSubmission] = []
         projected_used: dict[str, int] = {
             dk: sch.total_resident_slots for dk, sch in self._schedulers.items()
         }
+        active_docs_by_sys: dict[str, set[str]] = {}
+        active_bytes_by_sys: dict[str, int] = {}
+        pending_new_build_by_sys: set[str] = set()
+        for dk in self._schedulers:
+            if dk.startswith("chain:"):
+                _, s_k, d_k = dk.split(":", 2)
+                active_docs_by_sys.setdefault(s_k, set()).add(d_k)
+                mgr = self._chained_managers.get(s_k)
+                if mgr is not None:
+                    active_bytes_by_sys[s_k] = active_bytes_by_sys.get(s_k, 0) + mgr._doc_bytes.get(d_k, 0)
+
         remaining: deque[_EngineSubmission] = deque()
         while self._pending:
             sub = self._pending.popleft()
             if sub.future.cancelled():
                 continue
             used = projected_used.get(sub.doc_key, 0)
+            if sub.is_chained:
+                assert sub.sys_key is not None and sub.doc_store_key is not None
+                sk = sub.sys_key
+                dk_doc = sub.doc_store_key
+                docs_set = active_docs_by_sys.setdefault(sk, set())
+                if dk_doc not in docs_set:
+                    if len(docs_set) >= self.max_cached_docs:
+                        remaining.append(sub)
+                        continue
+                    if self.max_cached_bytes is not None and len(docs_set) >= 1:
+                        mgr = self._chained_managers.get(sk)
+                        known_bytes = mgr._doc_bytes.get(dk_doc) if mgr is not None else None
+                        if known_bytes is None:
+                            # Wait for active chained scheduler(s) before sizing an unknown doc under a byte cap.
+                            remaining.append(sub)
+                            continue
+                        if active_bytes_by_sys.get(sk, 0) + known_bytes > self.max_cached_bytes:
+                            remaining.append(sub)
+                            continue
+                    if mgr := self._chained_managers.get(sk):
+                        known_b = mgr._doc_bytes.get(dk_doc)
+                    else:
+                        known_b = None
+                    if known_b is None and sk in pending_new_build_by_sys and self.max_cached_bytes is not None:
+                        remaining.append(sub)
+                        continue
+                if used < self.max_batch_size:
+                    projected_used[sub.doc_key] = used + 1
+                    if dk_doc not in docs_set:
+                        docs_set.add(dk_doc)
+                        mgr = self._chained_managers.get(sk)
+                        known_b = mgr._doc_bytes.get(dk_doc) if mgr is not None else None
+                        if known_b is not None:
+                            active_bytes_by_sys[sk] = active_bytes_by_sys.get(sk, 0) + known_b
+                        else:
+                            pending_new_build_by_sys.add(sk)
+                    admitted.append(sub)
+                else:
+                    remaining.append(sub)
+                continue
+
             if used < self.max_batch_size:
                 projected_used[sub.doc_key] = used + 1
                 admitted.append(sub)
@@ -2352,9 +2579,89 @@ class ContinuousBatchEngine:
         self._pending = remaining
         return admitted
 
+    def _get_or_create_chained_manager(self, sys_key: str) -> "MultiDocChainedScheduler":
+        import mlx.core as mx  # lazy
+
+        with self._cond:
+            mgr = self._chained_managers.get(sys_key)
+            if mgr is not None:
+                self._chained_managers.move_to_end(sys_key)
+                return mgr
+            while len(self._chained_managers) >= self.max_cached_systems:
+                active_sys = {k.split(":", 2)[1] for k in self._schedulers if k.startswith("chain:")}
+                ev_sys = next((k for k in self._chained_managers if k not in active_sys), None)
+                if ev_sys is None:
+                    break
+                ev_mgr = self._chained_managers.pop(ev_sys)
+                self._retired_chained_sys_builds += int(ev_mgr.system_builds)
+                self._retired_chained_sys_hits += int(ev_mgr.system_cache_hits)
+                self._retired_chained_doc_builds += int(ev_mgr.doc_builds)
+                self._retired_chained_doc_lru_hits += int(ev_mgr.doc_lru_hits)
+                self._retired_chained_doc_store_hits += int(ev_mgr.doc_store_hits)
+                self._retired_chained_doc_evictions += int(ev_mgr.doc_evictions)
+                self._peak_chained_doc_bytes = max(self._peak_chained_doc_bytes, int(ev_mgr.peak_doc_bytes))
+                del ev_mgr
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+
+            mgr = MultiDocChainedScheduler(
+                self.model,
+                store=self._store,
+                model_id=self.model_id,
+                kv_preset=self.kv_preset,
+                sink_tokens=self.sink_tokens,
+                max_batch_size=self.max_batch_size,
+                prefill_chunk_size=self.prefill_chunk_size,
+                max_cached_docs=self.max_cached_docs,
+                max_cached_bytes_mb=self.max_cached_bytes_mb,
+                eos_token_ids=self.eos_token_ids,
+                attach_fused_decode=self.attach_fused_decode,
+                flush_residual=True,
+                in_place_slots=self.in_place_slots,
+                adaptive_slots=self.adaptive_slots,
+            )
+            self._chained_managers[sys_key] = mgr
+            return mgr
+
     def _build_or_load_scheduler(self, first_sub: _EngineSubmission) -> SharedPrefixSlotScheduler:
         import mlx.core as mx  # lazy
         from fermat.kv_quant import _extract_kv_cache_arrays, chunked_prefill_with_cache  # lazy
+
+        if first_sub.is_chained:
+            assert first_sub.sys_key is not None and first_sub.doc_store_key is not None
+            mgr = self._get_or_create_chained_manager(first_sub.sys_key)
+            mgr.register_system(first_sub.sys_ids, sys_key=first_sub.sys_key)
+            with self._cond:
+                protected_docs = {
+                    k.split(":", 2)[2]
+                    for k in self._schedulers
+                    if k.startswith(f"chain:{first_sub.sys_key}:")
+                }
+            _, delta = mgr.get_or_build_doc(
+                first_sub.prefix_ids,
+                doc_key=first_sub.doc_store_key,
+                protected_keys=protected_docs,
+            )
+            with self._cond:
+                self._peak_chained_doc_bytes = max(self._peak_chained_doc_bytes, int(mgr.peak_doc_bytes))
+            assert mgr.system_cache is not None
+            chained_tpl = make_chained_prefix_cache(
+                [mgr.system_cache, delta],
+                batch_size=1,
+                model=self.model,
+                attach_fused_decode=self.attach_fused_decode,
+                flush_residual=False,
+            )
+            return SharedPrefixSlotScheduler(
+                self.model,
+                chained_tpl,
+                eos_token_ids=self.eos_token_ids,
+                max_batch_size=self.max_batch_size,
+                prefill_chunk_size=self.prefill_chunk_size,
+                attach_fused_decode=self.attach_fused_decode,
+                in_place_slots=self.in_place_slots,
+                adaptive_slots=self.adaptive_slots,
+            )
 
         dk = first_sub.doc_key
         loaded = self._store.load_prompt_cache(dk, backend="mlx")
@@ -2412,6 +2719,7 @@ class ContinuousBatchEngine:
                 metadata=sub.metadata,
             )
             sub.prefix_ids = []  # free host int list once prefix cache & slot exist
+            sub.sys_ids = []
             if dk not in self._inflight:
                 self._inflight[dk] = {}
             self._inflight[dk][sub.request_id] = sub
@@ -2443,8 +2751,22 @@ class ContinuousBatchEngine:
             else:
                 with self._cond:
                     self._prefix_coalesced_admissions += 1
+                    if sub.is_chained:
+                        self._chained_doc_coalesced_admissions += 1
             self._admit_into_scheduler(sched, sub)
         return created_keys
+
+    def _combined_kv_nbytes(self) -> dict[str, int]:
+        entries: list[Any] = []
+        for sch in list(self._schedulers.values()):
+            src = sch.cache if sch.cache is not None else sch.prefix_cache
+            entries.extend(src)
+        for mgr in list(self._chained_managers.values()):
+            if mgr.system_cache is not None:
+                entries.extend(mgr.system_cache)
+            for delta in list(mgr._doc_lru.values()):
+                entries.extend(delta)
+        return kv_cache_nbytes(entries) if entries else {"fermat": 0, "other": 0, "total": 0}
 
     def _worker_loop(self) -> None:
         import mlx.core as mx  # lazy
@@ -2468,9 +2790,9 @@ class ContinuousBatchEngine:
                         self._admit_batch(extra_admit)
 
                 # Step active continuous-batch schedulers once cleanly.
-                total_kb = {"fermat": 0, "other": 0, "total": 0}
                 step_peak_kb = {"fermat": 0, "other": 0, "total": 0}
                 active_total_slots = 0
+                ran_step = False
                 for dk, sched in list(self._schedulers.items()):
                     inflight_map = self._inflight.get(dk, {})
                     cancel_ids = [rid for rid, sub in inflight_map.items() if sub.future.cancelled()]
@@ -2479,12 +2801,9 @@ class ContinuousBatchEngine:
                             inflight_map.pop(rec.request_id, None)
 
                     if sched.has_active:
+                        ran_step = True
                         active_total_slots += sched.active_count
                         emitted = sched.step_batch()
-                        kb_step = sched.kv_nbytes()
-                        step_peak_kb["fermat"] += kb_step["fermat"]
-                        step_peak_kb["other"] += kb_step["other"]
-                        step_peak_kb["total"] += kb_step["total"]
                         for rid, tok_id in emitted.items():
                             sub = inflight_map.get(rid)
                             if sub is not None:
@@ -2496,12 +2815,7 @@ class ContinuousBatchEngine:
                             with self._cond:
                                 self._completed_count += 1
 
-                    if sched.has_active:
-                        kb = sched.kv_nbytes()
-                        total_kb["fermat"] += kb["fermat"]
-                        total_kb["other"] += kb["other"]
-                        total_kb["total"] += kb["total"]
-                    else:
+                    if not sched.has_active:
                         with self._cond:
                             more_waiting = any(s.doc_key == dk for s in self._pending)
                             if not more_waiting:
@@ -2512,9 +2826,22 @@ class ContinuousBatchEngine:
                                     self._retired_slot_swaps += int(popped.slot_swaps)
                                     self._retired_compaction_copies += int(popped.compaction_copies)
                                 self._inflight.pop(dk, None)
+                                if dk.startswith("chain:"):
+                                    _, s_k, _ = dk.split(":", 2)
+                                    mgr = self._chained_managers.get(s_k)
+                                    if mgr is not None:
+                                        prot = {
+                                            k.split(":", 2)[2]
+                                            for k in self._schedulers
+                                            if k.startswith(f"chain:{s_k}:")
+                                        }
+                                        mgr.enforce_budget(protected_keys=prot)
                         if hasattr(mx, "clear_cache"):
                             mx.clear_cache()
 
+                if ran_step:
+                    step_peak_kb = self._combined_kv_nbytes()
+                total_kb = self._combined_kv_nbytes() if self._schedulers else {"fermat": 0, "other": 0, "total": 0}
                 with self._cond:
                     self._last_kv_nbytes = total_kb
                     if step_peak_kb["total"] > self._peak_kv_nbytes["total"]:
@@ -2574,6 +2901,7 @@ class MultiDocChainedScheduler:
         max_batch_size: int = 4,
         prefill_chunk_size: int = 256,
         max_cached_docs: int = 2,
+        max_cached_bytes_mb: Optional[float] = None,
         eos_token_ids: Optional[Sequence[int] | int] = None,
         attach_fused_decode: bool = True,
         flush_residual: bool = True,
@@ -2586,6 +2914,8 @@ class MultiDocChainedScheduler:
             raise ValueError(f"prefill_chunk_size must be >= 1, got {prefill_chunk_size}")
         if int(max_cached_docs) < 1:
             raise ValueError(f"max_cached_docs must be >= 1, got {max_cached_docs}")
+        if max_cached_bytes_mb is not None and float(max_cached_bytes_mb) <= 0.0:
+            raise ValueError(f"max_cached_bytes_mb must be > 0 when set, got {max_cached_bytes_mb}")
         self.model = model
         self._store = store
         self.model_id = str(model_id)
@@ -2594,6 +2924,10 @@ class MultiDocChainedScheduler:
         self.max_batch_size = int(max_batch_size)
         self.prefill_chunk_size = int(prefill_chunk_size)
         self.max_cached_docs = int(max_cached_docs)
+        self.max_cached_bytes_mb: Optional[float] = float(max_cached_bytes_mb) if max_cached_bytes_mb is not None else None
+        self.max_cached_bytes: Optional[int] = (
+            int(round(float(max_cached_bytes_mb) * (1024**2))) if max_cached_bytes_mb is not None else None
+        )
         self.attach_fused_decode = bool(attach_fused_decode)
         self.flush_residual = bool(flush_residual)
         self.in_place_slots = bool(in_place_slots)
@@ -2614,6 +2948,10 @@ class MultiDocChainedScheduler:
         self._system_cache: Optional[list[Any]] = None
         self._system_key: Optional[str] = None
         self._doc_lru: OrderedDict[str, list[Any]] = OrderedDict()
+        self._doc_bytes: dict[str, int] = {}
+        self._doc_fermat_bytes: dict[str, int] = {}
+        self._doc_other_bytes: dict[str, int] = {}
+        self._doc_token_lens: dict[str, int] = {}
         self._doc_labels: dict[str, str] = {}
 
         # Telemetry counters
@@ -2623,6 +2961,8 @@ class MultiDocChainedScheduler:
         self.doc_lru_hits: int = 0
         self.doc_store_hits: int = 0
         self.doc_evictions: int = 0
+        self.cached_doc_bytes: int = 0
+        self.peak_doc_bytes: int = 0
         self.total_requests: int = 0
         self.slot_pool_hits: int = 0
         self.trailing_trims: int = 0
@@ -2661,33 +3001,40 @@ class MultiDocChainedScheduler:
         system_prefix_tokens: Optional[Sequence[int] | Any] = None,
         *,
         system_cache: Optional[Sequence[Any]] = None,
+        sys_key: Optional[str] = None,
     ) -> list[Any]:
         """Build or bind the persistent ``1×`` SystemPolicy cache once."""
         import mlx.core as mx  # lazy
         import numpy as np  # lazy
-        from fermat.doc_cache import make_document_key  # lazy
         from fermat.kv_quant import _extract_kv_cache_arrays, chunked_prefill_with_cache  # lazy
 
         if system_cache is not None:
             cache_list = list(system_cache)
             if system_prefix_tokens is not None:
                 sys_ids = _normalize_token_list(system_prefix_tokens, name="system_prefix_tokens")
-                sys_key = make_document_key(
+                resolved_sys_key = _normalize_store_key(
+                    sys_key,
                     np.asarray(sys_ids, dtype=np.int32).tobytes(),
                     model_id=self.model_id,
                     config=self._sys_config,
                 )
             else:
                 off_sum = sum(int(getattr(c, "offset", 0) or 0) for c in cache_list if c is not None)
-                sys_key = make_document_key(
+                resolved_sys_key = _normalize_store_key(
+                    sys_key,
                     f"external:{len(cache_list)}:{off_sum}".encode("utf-8"),
                     model_id=self.model_id,
                     config=self._sys_config,
                 )
-            if self._system_key != sys_key:
+            if self._system_key != resolved_sys_key:
                 self._doc_lru.clear()
+                self._doc_bytes.clear()
+                self._doc_fermat_bytes.clear()
+                self._doc_other_bytes.clear()
+                self._doc_token_lens.clear()
+                self.cached_doc_bytes = 0
             self._system_cache = cache_list
-            self._system_key = sys_key
+            self._system_key = resolved_sys_key
             self.system_cache_hits += 1
             self._update_peak_kv()
             return self._system_cache
@@ -2695,19 +3042,25 @@ class MultiDocChainedScheduler:
         if system_prefix_tokens is None:
             raise ValueError("register_system requires system_prefix_tokens or system_cache")
         sys_ids = _normalize_token_list(system_prefix_tokens, name="system_prefix_tokens")
-        sys_key = make_document_key(
+        resolved_sys_key = _normalize_store_key(
+            sys_key,
             np.asarray(sys_ids, dtype=np.int32).tobytes(),
             model_id=self.model_id,
             config=self._sys_config,
         )
-        if self._system_cache is not None and self._system_key == sys_key:
+        if self._system_cache is not None and self._system_key == resolved_sys_key:
             self.system_cache_hits += 1
             return self._system_cache
 
-        if self._system_key is not None and self._system_key != sys_key:
+        if self._system_key is not None and self._system_key != resolved_sys_key:
             self._doc_lru.clear()
+            self._doc_bytes.clear()
+            self._doc_fermat_bytes.clear()
+            self._doc_other_bytes.clear()
+            self._doc_token_lens.clear()
+            self.cached_doc_bytes = 0
 
-        loaded = self._store.load_prompt_cache(sys_key, backend="mlx") if self._store is not None else None
+        loaded = self._store.load_prompt_cache(resolved_sys_key, backend="mlx") if self._store is not None else None
         if loaded is not None:
             self._system_cache = loaded
             self.system_cache_hits += 1
@@ -2733,20 +3086,20 @@ class MultiDocChainedScheduler:
             if arrs:
                 mx.eval(*arrs)
             if self._store is not None:
-                self._store.save_prompt_cache(sys_key, sys_c, flush_residual=self.flush_residual)
+                self._store.save_prompt_cache(resolved_sys_key, sys_c, flush_residual=self.flush_residual)
             self._system_cache = sys_c
             self.system_builds += 1
 
-        self._system_key = sys_key
+        self._system_key = resolved_sys_key
         self._update_peak_kv()
         return self._system_cache
 
-    def _compute_doc_key(self, doc_ids: list[int]) -> str:
+    def _compute_doc_key(self, doc_ids: list[int], *, doc_key: Optional[str] = None) -> str:
         import numpy as np  # lazy
-        from fermat.doc_cache import make_document_key  # lazy
 
         assert self._system_key is not None
-        return make_document_key(
+        return _normalize_store_key(
+            doc_key,
             np.asarray(doc_ids, dtype=np.int32).tobytes(),
             model_id=self.model_id,
             config={
@@ -2758,11 +3111,73 @@ class MultiDocChainedScheduler:
             },
         )
 
+    def _evict_one_lru_doc(self, protected: set[str]) -> bool:
+        ev_key = next((k for k in self._doc_lru if k not in protected), None)
+        if ev_key is None:
+            return False
+        self._doc_lru.pop(ev_key, None)
+        ev_bytes = self._doc_bytes.pop(ev_key, 0)
+        self._doc_fermat_bytes.pop(ev_key, None)
+        self._doc_other_bytes.pop(ev_key, None)
+        self._doc_token_lens.pop(ev_key, None)
+        self.cached_doc_bytes = max(0, self.cached_doc_bytes - ev_bytes)
+        self.doc_evictions += 1
+        return True
+
+    def _estimate_new_doc_bytes(self, n_tokens: int) -> int:
+        if self.max_cached_bytes is None or not self._doc_bytes:
+            return 0
+        known_tok = sum(self._doc_token_lens.get(k, 0) for k in self._doc_bytes)
+        fermat_sum = sum(self._doc_fermat_bytes.get(k, 0) for k in self._doc_bytes)
+        other_max = max((self._doc_other_bytes.get(k, 0) for k in self._doc_bytes), default=0)
+        est_fermat = int(round((fermat_sum / float(known_tok)) * max(1, n_tokens))) if known_tok > 0 else 0
+        return est_fermat + other_max
+
+    def _pre_evict_before_admit(self, protected: set[str], *, est_new_bytes: int) -> None:
+        import mlx.core as mx  # lazy
+
+        pre_ev = False
+        while len(self._doc_lru) >= self.max_cached_docs:
+            if not self._evict_one_lru_doc(protected):
+                break
+            pre_ev = True
+        if self.max_cached_bytes is not None:
+            while len(self._doc_lru) >= 1 and (
+                self.cached_doc_bytes >= self.max_cached_bytes
+                or (est_new_bytes > 0 and self.cached_doc_bytes + est_new_bytes > self.max_cached_bytes)
+            ):
+                if not self._evict_one_lru_doc(protected):
+                    break
+                pre_ev = True
+        if pre_ev and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+    def enforce_budget(self, *, protected_keys: Sequence[str] = ()) -> int:
+        """Evict oldest unprotected LRU document deltas until doc count and byte budget fit."""
+        import mlx.core as mx  # lazy
+
+        prot = {str(k) for k in protected_keys}
+        evicted = 0
+        while len(self._doc_lru) > self.max_cached_docs:
+            if not self._evict_one_lru_doc(prot):
+                break
+            evicted += 1
+        if self.max_cached_bytes is not None:
+            while len(self._doc_lru) > 1 and self.cached_doc_bytes > self.max_cached_bytes:
+                if not self._evict_one_lru_doc(prot):
+                    break
+                evicted += 1
+        if evicted > 0 and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        return evicted
+
     def get_or_build_doc(
         self,
         doc_tokens: Sequence[int] | Any,
         *,
         doc_id: Optional[str] = None,
+        doc_key: Optional[str] = None,
+        protected_keys: Sequence[str] = (),
     ) -> tuple[str, list[Any]]:
         """Fetch an LRU-cached document delta cache or build it atop ``SystemPolicy`` without recomputing system."""
         if self._system_cache is None or self._system_key is None:
@@ -2771,16 +3186,18 @@ class MultiDocChainedScheduler:
         import mlx.core as mx  # lazy
 
         doc_ids = _normalize_token_list(doc_tokens, name="doc_tokens")
-        doc_key = self._compute_doc_key(doc_ids)
+        resolved_doc_key = self._compute_doc_key(doc_ids, doc_key=doc_key)
         if doc_id is not None:
-            self._doc_labels[doc_key] = str(doc_id)
+            self._doc_labels[resolved_doc_key] = str(doc_id)
 
-        if doc_key in self._doc_lru:
-            self._doc_lru.move_to_end(doc_key)
+        if resolved_doc_key in self._doc_lru:
+            self._doc_lru.move_to_end(resolved_doc_key)
             self.doc_lru_hits += 1
-            return doc_key, self._doc_lru[doc_key]
+            return resolved_doc_key, self._doc_lru[resolved_doc_key]
 
-        delta = self._store.load_prompt_cache(doc_key, backend="mlx") if self._store is not None else None
+        prot_set = {str(k) for k in protected_keys} | {resolved_doc_key}
+        self._pre_evict_before_admit(prot_set, est_new_bytes=self._estimate_new_doc_bytes(len(doc_ids)))
+        delta = self._store.load_prompt_cache(resolved_doc_key, backend="mlx") if self._store is not None else None
         if delta is not None:
             self.doc_store_hits += 1
         else:
@@ -2794,20 +3211,23 @@ class MultiDocChainedScheduler:
             )
             self.doc_builds += 1
             if self._store is not None:
-                self._store.save_prompt_cache(doc_key, delta, flush_residual=self.flush_residual)
+                self._store.save_prompt_cache(resolved_doc_key, delta, flush_residual=self.flush_residual)
 
-        self._doc_lru[doc_key] = delta
-        self._doc_lru.move_to_end(doc_key)
-        while len(self._doc_lru) > self.max_cached_docs:
-            ev_key, ev_cache = self._doc_lru.popitem(last=False)
-            del ev_key, ev_cache
-            self.doc_evictions += 1
-            if hasattr(mx, "clear_cache"):
-                mx.clear_cache()
+        nb = kv_cache_nbytes(delta)
+        delta_bytes = int(nb["total"])
+        self._doc_lru[resolved_doc_key] = delta
+        self._doc_bytes[resolved_doc_key] = delta_bytes
+        self._doc_fermat_bytes[resolved_doc_key] = int(nb["fermat"])
+        self._doc_other_bytes[resolved_doc_key] = int(nb["other"])
+        self._doc_token_lens[resolved_doc_key] = len(doc_ids)
+        self.cached_doc_bytes += delta_bytes
+        self._doc_lru.move_to_end(resolved_doc_key)
 
+        self.enforce_budget(protected_keys=list(prot_set))
+        self.peak_doc_bytes = max(self.peak_doc_bytes, self.cached_doc_bytes)
         self._peak_doc_resident_count = max(self._peak_doc_resident_count, len(self._doc_lru))
         self._update_peak_kv()
-        return doc_key, delta
+        return resolved_doc_key, delta
 
     def make_doc_cache(
         self,
@@ -2965,6 +3385,11 @@ class MultiDocChainedScheduler:
         import mlx.core as mx  # lazy
 
         self._doc_lru.clear()
+        self._doc_bytes.clear()
+        self._doc_fermat_bytes.clear()
+        self._doc_other_bytes.clear()
+        self._doc_token_lens.clear()
+        self.cached_doc_bytes = 0
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
 
@@ -2978,6 +3403,10 @@ class MultiDocChainedScheduler:
             "doc_evictions": self.doc_evictions,
             "cached_doc_count": len(self._doc_lru),
             "cached_doc_keys": list(self._doc_lru.keys()),
+            "cached_doc_bytes": self.cached_doc_bytes,
+            "peak_doc_bytes": self.peak_doc_bytes,
+            "max_cached_bytes": self.max_cached_bytes,
+            "max_cached_bytes_mb": self.max_cached_bytes_mb,
             "peak_doc_resident_count": self._peak_doc_resident_count,
             "max_cached_docs": self.max_cached_docs,
             "total_requests": self.total_requests,
