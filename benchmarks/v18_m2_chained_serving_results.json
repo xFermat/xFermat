@@ -1,0 +1,761 @@
+{
+  "benchmark": "v18_m2_adaptive_slot_pool_and_multidoc_chained_serving",
+  "device": "Device(gpu, 0)",
+  "stages": {
+    "stage1_churn_15b_8k": {
+      "model": "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
+      "load_peak_gib": 0.8117,
+      "prefix_len": 8192,
+      "max_batch_size": 4,
+      "num_requests": 12,
+      "total_generated_tokens": 170,
+      "n_trials": 3,
+      "prefix_kb": 47304.14,
+      "architecture": "dense",
+      "build_peak_gib": 1.0738,
+      "adaptive_slot_pool": {
+        "in_place_slots": true,
+        "adaptive_slots": true,
+        "wall_total_s": {
+          "median": 7.473,
+          "iqr": 4.087,
+          "p25": 7.056,
+          "p75": 11.143,
+          "min": 6.639,
+          "max": 14.813,
+          "n": 3
+        },
+        "admit_retire_churn_ms": {
+          "median": 3961.76,
+          "iqr": 1346.79,
+          "p25": 3733.96,
+          "p75": 5080.75,
+          "min": 3506.15,
+          "max": 6199.74,
+          "n": 3
+        },
+        "decode_s": {
+          "median": 3.472,
+          "iqr": 2.74,
+          "p25": 3.281,
+          "p75": 6.021,
+          "min": 3.09,
+          "max": 8.57,
+          "n": 3
+        },
+        "agg_decode_tok_s": {
+          "median": 48.96,
+          "iqr": 17.59,
+          "p25": 34.4,
+          "p75": 51.98,
+          "min": 19.84,
+          "max": 55.01,
+          "n": 3
+        },
+        "peak_kv_mb": 49.28,
+        "max_peak_gpu_gib": 0.9412,
+        "slot_pool_hits": 8,
+        "trailing_trims": 3,
+        "slot_swaps": 1,
+        "compaction_copies": 0,
+        "exact_token_matches_vs_b1": "12/12"
+      },
+      "in_place_slots": {
+        "in_place_slots": true,
+        "adaptive_slots": false,
+        "wall_total_s": {
+          "median": 8.046,
+          "iqr": 4.493,
+          "p25": 7.502,
+          "p75": 11.995,
+          "min": 6.959,
+          "max": 15.945,
+          "n": 3
+        },
+        "admit_retire_churn_ms": {
+          "median": 4076.55,
+          "iqr": 2100.85,
+          "p25": 3744.88,
+          "p75": 5845.74,
+          "min": 3413.22,
+          "max": 7614.93,
+          "n": 3
+        },
+        "decode_s": {
+          "median": 3.937,
+          "iqr": 2.086,
+          "p25": 3.728,
+          "p75": 5.814,
+          "min": 3.519,
+          "max": 7.69,
+          "n": 3
+        },
+        "agg_decode_tok_s": {
+          "median": 43.18,
+          "iqr": 13.1,
+          "p25": 32.64,
+          "p75": 45.74,
+          "min": 22.11,
+          "max": 48.31,
+          "n": 3
+        },
+        "peak_kv_mb": 49.28,
+        "max_peak_gpu_gib": 0.9412,
+        "slot_pool_hits": 8,
+        "trailing_trims": 0,
+        "slot_swaps": 0,
+        "compaction_copies": 0,
+        "exact_token_matches_vs_b1": "12/12"
+      },
+      "copy_compact": {
+        "in_place_slots": false,
+        "adaptive_slots": false,
+        "wall_total_s": {
+          "median": 8.62,
+          "iqr": 1.447,
+          "p25": 7.992,
+          "p75": 9.439,
+          "min": 7.364,
+          "max": 10.258,
+          "n": 3
+        },
+        "admit_retire_churn_ms": {
+          "median": 4406.41,
+          "iqr": 842.5,
+          "p25": 4111.36,
+          "p75": 4953.86,
+          "min": 3816.3,
+          "max": 5501.31,
+          "n": 3
+        },
+        "decode_s": {
+          "median": 4.178,
+          "iqr": 0.599,
+          "p25": 3.848,
+          "p75": 4.447,
+          "min": 3.518,
+          "max": 4.717,
+          "n": 3
+        },
+        "agg_decode_tok_s": {
+          "median": 40.69,
+          "iqr": 6.14,
+          "p25": 38.37,
+          "p75": 44.5,
+          "min": 36.04,
+          "max": 48.32,
+          "n": 3
+        },
+        "peak_kv_mb": 49.28,
+        "max_peak_gpu_gib": 0.9412,
+        "slot_pool_hits": 0,
+        "trailing_trims": 0,
+        "slot_swaps": 0,
+        "compaction_copies": 9,
+        "exact_token_matches_vs_b1": "12/12"
+      },
+      "comparisons": {
+        "adaptive_vs_in_place_wall_x": 1.077,
+        "adaptive_vs_in_place_decode_x": 1.134,
+        "adaptive_vs_copy_compact_wall_x": 1.153,
+        "adaptive_vs_copy_compact_decode_x": 1.203,
+        "compaction_copies_eliminated_vs_compact": 9
+      }
+    },
+    "stage2_churn_3b_8k": {
+      "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+      "load_peak_gib": 1.617,
+      "prefix_len": 8192,
+      "max_batch_size": 4,
+      "num_requests": 12,
+      "total_generated_tokens": 170,
+      "n_trials": 3,
+      "prefix_kb": 60814.79,
+      "architecture": "dense",
+      "build_peak_gib": 1.9122,
+      "adaptive_slot_pool": {
+        "in_place_slots": true,
+        "adaptive_slots": true,
+        "wall_total_s": {
+          "median": 11.777,
+          "iqr": 0.741,
+          "p25": 11.715,
+          "p75": 12.456,
+          "min": 11.654,
+          "max": 13.136,
+          "n": 3
+        },
+        "admit_retire_churn_ms": {
+          "median": 5585.55,
+          "iqr": 219.78,
+          "p25": 5561.01,
+          "p75": 5780.79,
+          "min": 5536.47,
+          "max": 5976.03,
+          "n": 3
+        },
+        "decode_s": {
+          "median": 6.185,
+          "iqr": 0.552,
+          "p25": 6.104,
+          "p75": 6.656,
+          "min": 6.023,
+          "max": 7.127,
+          "n": 3
+        },
+        "agg_decode_tok_s": {
+          "median": 27.49,
+          "iqr": 2.19,
+          "p25": 25.67,
+          "p75": 27.86,
+          "min": 23.85,
+          "max": 28.23,
+          "n": 3
+        },
+        "peak_kv_mb": 63.355,
+        "max_peak_gpu_gib": 1.7709,
+        "slot_pool_hits": 8,
+        "trailing_trims": 3,
+        "slot_swaps": 1,
+        "compaction_copies": 0,
+        "exact_token_matches_vs_b1": "12/12"
+      },
+      "in_place_slots": {
+        "in_place_slots": true,
+        "adaptive_slots": false,
+        "wall_total_s": {
+          "median": 12.419,
+          "iqr": 2.721,
+          "p25": 11.882,
+          "p75": 14.603,
+          "min": 11.344,
+          "max": 16.787,
+          "n": 3
+        },
+        "admit_retire_churn_ms": {
+          "median": 5528.33,
+          "iqr": 1171.75,
+          "p25": 5312.23,
+          "p75": 6483.98,
+          "min": 5096.13,
+          "max": 7439.64,
+          "n": 3
+        },
+        "decode_s": {
+          "median": 6.838,
+          "iqr": 1.53,
+          "p25": 6.524,
+          "p75": 8.054,
+          "min": 6.21,
+          "max": 9.27,
+          "n": 3
+        },
+        "agg_decode_tok_s": {
+          "median": 24.86,
+          "iqr": 4.52,
+          "p25": 21.6,
+          "p75": 26.12,
+          "min": 18.34,
+          "max": 27.37,
+          "n": 3
+        },
+        "peak_kv_mb": 63.355,
+        "max_peak_gpu_gib": 1.7709,
+        "slot_pool_hits": 8,
+        "trailing_trims": 0,
+        "slot_swaps": 0,
+        "compaction_copies": 0,
+        "exact_token_matches_vs_b1": "12/12"
+      },
+      "copy_compact": {
+        "in_place_slots": false,
+        "adaptive_slots": false,
+        "wall_total_s": {
+          "median": 11.782,
+          "iqr": 1.576,
+          "p25": 11.735,
+          "p75": 13.312,
+          "min": 11.688,
+          "max": 14.841,
+          "n": 3
+        },
+        "admit_retire_churn_ms": {
+          "median": 5652.36,
+          "iqr": 768.93,
+          "p25": 5596.97,
+          "p75": 6365.89,
+          "min": 5541.57,
+          "max": 7079.42,
+          "n": 3
+        },
+        "decode_s": {
+          "median": 6.112,
+          "iqr": 0.8,
+          "p25": 6.093,
+          "p75": 6.894,
+          "min": 6.074,
+          "max": 7.675,
+          "n": 3
+        },
+        "agg_decode_tok_s": {
+          "median": 27.81,
+          "iqr": 2.92,
+          "p25": 24.98,
+          "p75": 27.9,
+          "min": 22.15,
+          "max": 27.99,
+          "n": 3
+        },
+        "peak_kv_mb": 63.355,
+        "max_peak_gpu_gib": 1.7709,
+        "slot_pool_hits": 0,
+        "trailing_trims": 0,
+        "slot_swaps": 0,
+        "compaction_copies": 9,
+        "exact_token_matches_vs_b1": "12/12"
+      },
+      "comparisons": {
+        "adaptive_vs_in_place_wall_x": 1.055,
+        "adaptive_vs_in_place_decode_x": 1.106,
+        "adaptive_vs_copy_compact_wall_x": 1.0,
+        "adaptive_vs_copy_compact_decode_x": 0.988,
+        "compaction_copies_eliminated_vs_compact": 9
+      }
+    },
+    "stage3_lfm25_hybrid_8k_16k": {
+      "hybrid_8k": {
+        "model": "mlx-community/LFM2.5-1.2B-Instruct-4bit",
+        "load_peak_gib": 0.6133,
+        "prefix_len": 8192,
+        "max_batch_size": 4,
+        "num_requests": 12,
+        "total_generated_tokens": 170,
+        "n_trials": 3,
+        "prefix_kb": 20735.41,
+        "architecture": "hybrid",
+        "build_peak_gib": 0.9166,
+        "adaptive_slot_pool": {
+          "in_place_slots": true,
+          "adaptive_slots": true,
+          "wall_total_s": {
+            "median": 4.23,
+            "iqr": 0.381,
+            "p25": 4.118,
+            "p75": 4.499,
+            "min": 4.005,
+            "max": 4.767,
+            "n": 3
+          },
+          "admit_retire_churn_ms": {
+            "median": 1839.32,
+            "iqr": 97.79,
+            "p25": 1796.73,
+            "p75": 1894.52,
+            "min": 1754.13,
+            "max": 1949.72,
+            "n": 3
+          },
+          "decode_s": {
+            "median": 2.376,
+            "iqr": 0.283,
+            "p25": 2.307,
+            "p75": 2.59,
+            "min": 2.237,
+            "max": 2.803,
+            "n": 3
+          },
+          "agg_decode_tok_s": {
+            "median": 71.54,
+            "iqr": 7.67,
+            "p25": 66.09,
+            "p75": 73.77,
+            "min": 60.65,
+            "max": 76.0,
+            "n": 3
+          },
+          "peak_kv_mb": 21.855,
+          "max_peak_gpu_gib": 0.7702,
+          "slot_pool_hits": 8,
+          "trailing_trims": 3,
+          "slot_swaps": 1,
+          "compaction_copies": 0,
+          "exact_token_matches_vs_b1": "10/12"
+        },
+        "in_place_slots": {
+          "in_place_slots": true,
+          "adaptive_slots": false,
+          "wall_total_s": {
+            "median": 4.276,
+            "iqr": 0.491,
+            "p25": 4.203,
+            "p75": 4.694,
+            "min": 4.13,
+            "max": 5.113,
+            "n": 3
+          },
+          "admit_retire_churn_ms": {
+            "median": 1799.3,
+            "iqr": 198.1,
+            "p25": 1745.47,
+            "p75": 1943.56,
+            "min": 1691.63,
+            "max": 2087.82,
+            "n": 3
+          },
+          "decode_s": {
+            "median": 2.463,
+            "iqr": 0.293,
+            "p25": 2.444,
+            "p75": 2.737,
+            "min": 2.425,
+            "max": 3.011,
+            "n": 3
+          },
+          "agg_decode_tok_s": {
+            "median": 69.02,
+            "iqr": 6.83,
+            "p25": 62.74,
+            "p75": 69.57,
+            "min": 56.45,
+            "max": 70.11,
+            "n": 3
+          },
+          "peak_kv_mb": 21.855,
+          "max_peak_gpu_gib": 0.7702,
+          "slot_pool_hits": 8,
+          "trailing_trims": 0,
+          "slot_swaps": 0,
+          "compaction_copies": 0,
+          "exact_token_matches_vs_b1": "10/12"
+        },
+        "copy_compact": {
+          "in_place_slots": false,
+          "adaptive_slots": false,
+          "wall_total_s": {
+            "median": 4.138,
+            "iqr": 0.342,
+            "p25": 4.048,
+            "p75": 4.391,
+            "min": 3.959,
+            "max": 4.644,
+            "n": 3
+          },
+          "admit_retire_churn_ms": {
+            "median": 1807.14,
+            "iqr": 157.02,
+            "p25": 1772.78,
+            "p75": 1929.8,
+            "min": 1738.42,
+            "max": 2052.46,
+            "n": 3
+          },
+          "decode_s": {
+            "median": 2.318,
+            "iqr": 0.185,
+            "p25": 2.262,
+            "p75": 2.447,
+            "min": 2.207,
+            "max": 2.577,
+            "n": 3
+          },
+          "agg_decode_tok_s": {
+            "median": 73.35,
+            "iqr": 5.54,
+            "p25": 69.66,
+            "p75": 75.2,
+            "min": 65.96,
+            "max": 77.04,
+            "n": 3
+          },
+          "peak_kv_mb": 21.809,
+          "max_peak_gpu_gib": 0.7702,
+          "slot_pool_hits": 0,
+          "trailing_trims": 0,
+          "slot_swaps": 0,
+          "compaction_copies": 9,
+          "exact_token_matches_vs_b1": "10/12"
+        },
+        "comparisons": {
+          "adaptive_vs_in_place_wall_x": 1.011,
+          "adaptive_vs_in_place_decode_x": 1.037,
+          "adaptive_vs_copy_compact_wall_x": 0.978,
+          "adaptive_vs_copy_compact_decode_x": 0.976,
+          "compaction_copies_eliminated_vs_compact": 9
+        }
+      },
+      "hybrid_16k": {
+        "model": "mlx-community/LFM2.5-1.2B-Instruct-4bit",
+        "load_peak_gib": 0.6133,
+        "prefix_len": 16384,
+        "max_batch_size": 4,
+        "num_requests": 12,
+        "total_generated_tokens": 170,
+        "n_trials": 3,
+        "prefix_kb": 40779.41,
+        "architecture": "hybrid",
+        "build_peak_gib": 0.9357,
+        "adaptive_slot_pool": {
+          "in_place_slots": true,
+          "adaptive_slots": true,
+          "wall_total_s": {
+            "median": 4.802,
+            "iqr": 0.441,
+            "p25": 4.591,
+            "p75": 5.032,
+            "min": 4.381,
+            "max": 5.262,
+            "n": 3
+          },
+          "admit_retire_churn_ms": {
+            "median": 1997.24,
+            "iqr": 191.46,
+            "p25": 1992.97,
+            "p75": 2184.43,
+            "min": 1988.69,
+            "max": 2371.61,
+            "n": 3
+          },
+          "decode_s": {
+            "median": 2.786,
+            "iqr": 0.25,
+            "p25": 2.579,
+            "p75": 2.828,
+            "min": 2.371,
+            "max": 2.871,
+            "n": 3
+          },
+          "agg_decode_tok_s": {
+            "median": 61.02,
+            "iqr": 6.24,
+            "p25": 60.12,
+            "p75": 66.36,
+            "min": 59.21,
+            "max": 71.69,
+            "n": 3
+          },
+          "peak_kv_mb": 41.43,
+          "max_peak_gpu_gib": 0.7893,
+          "slot_pool_hits": 8,
+          "trailing_trims": 3,
+          "slot_swaps": 1,
+          "compaction_copies": 0,
+          "exact_token_matches_vs_b1": "10/12"
+        },
+        "in_place_slots": {
+          "in_place_slots": true,
+          "adaptive_slots": false,
+          "wall_total_s": {
+            "median": 5.137,
+            "iqr": 0.169,
+            "p25": 4.993,
+            "p75": 5.163,
+            "min": 4.85,
+            "max": 5.188,
+            "n": 3
+          },
+          "admit_retire_churn_ms": {
+            "median": 2189.81,
+            "iqr": 89.83,
+            "p25": 2137.93,
+            "p75": 2227.75,
+            "min": 2086.05,
+            "max": 2265.7,
+            "n": 3
+          },
+          "decode_s": {
+            "median": 2.904,
+            "iqr": 0.092,
+            "p25": 2.824,
+            "p75": 2.916,
+            "min": 2.745,
+            "max": 2.928,
+            "n": 3
+          },
+          "agg_decode_tok_s": {
+            "median": 58.54,
+            "iqr": 1.94,
+            "p25": 58.3,
+            "p75": 60.24,
+            "min": 58.06,
+            "max": 61.93,
+            "n": 3
+          },
+          "peak_kv_mb": 41.43,
+          "max_peak_gpu_gib": 0.7893,
+          "slot_pool_hits": 8,
+          "trailing_trims": 0,
+          "slot_swaps": 0,
+          "compaction_copies": 0,
+          "exact_token_matches_vs_b1": "9/12"
+        },
+        "copy_compact": {
+          "in_place_slots": false,
+          "adaptive_slots": false,
+          "wall_total_s": {
+            "median": 4.818,
+            "iqr": 0.475,
+            "p25": 4.731,
+            "p75": 5.205,
+            "min": 4.643,
+            "max": 5.593,
+            "n": 3
+          },
+          "admit_retire_churn_ms": {
+            "median": 2204.49,
+            "iqr": 201.36,
+            "p25": 2165.22,
+            "p75": 2366.58,
+            "min": 2125.95,
+            "max": 2528.68,
+            "n": 3
+          },
+          "decode_s": {
+            "median": 2.593,
+            "iqr": 0.27,
+            "p25": 2.546,
+            "p75": 2.816,
+            "min": 2.499,
+            "max": 3.038,
+            "n": 3
+          },
+          "agg_decode_tok_s": {
+            "median": 65.57,
+            "iqr": 6.04,
+            "p25": 60.76,
+            "p75": 66.8,
+            "min": 55.95,
+            "max": 68.03,
+            "n": 3
+          },
+          "peak_kv_mb": 41.383,
+          "max_peak_gpu_gib": 0.7893,
+          "slot_pool_hits": 0,
+          "trailing_trims": 0,
+          "slot_swaps": 0,
+          "compaction_copies": 9,
+          "exact_token_matches_vs_b1": "10/12"
+        },
+        "comparisons": {
+          "adaptive_vs_in_place_wall_x": 1.07,
+          "adaptive_vs_in_place_decode_x": 1.042,
+          "adaptive_vs_copy_compact_wall_x": 1.003,
+          "adaptive_vs_copy_compact_decode_x": 0.931,
+          "compaction_copies_eliminated_vs_compact": 9
+        }
+      }
+    },
+    "stage4_multidoc_15b_8k": {
+      "model": "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
+      "load_peak_gib": 0.8117,
+      "L_sys": 2048,
+      "L_doc": 6144,
+      "L_total": 8192,
+      "max_cached_docs": 2,
+      "max_batch_size": 4,
+      "n_lru_switch_samples": 6,
+      "sys_build_s": 5.092,
+      "doc_a_cold_serve_s": 26.576,
+      "doc_b_cold_serve_s": 29.353,
+      "doc_c_evict_serve_s": 27.48,
+      "doc_lru_hit_serve_s": {
+        "median": 2.56,
+        "iqr": 0.212,
+        "p25": 2.363,
+        "p75": 2.574,
+        "min": 2.226,
+        "max": 2.692,
+        "n": 6
+      },
+      "evicted_doc_ram_rebuild_serve_s": 25.86,
+      "evicted_doc_disk_store_reload_serve_s": 2.962,
+      "lru_switch_speedup_vs_cold_x": 10.38,
+      "disk_reload_speedup_vs_cold_x": 8.97,
+      "lru_hit_turn_tok_s": {
+        "median": 20.31,
+        "iqr": 1.85,
+        "p25": 20.2,
+        "p75": 22.05,
+        "min": 19.31,
+        "max": 23.36,
+        "n": 6
+      },
+      "ram_lru_stats": {
+        "system_builds": 1,
+        "doc_builds": 4,
+        "doc_lru_hits": 7,
+        "doc_evictions": 2,
+        "cached_doc_count": 2,
+        "slot_pool_hits": 0,
+        "trailing_trims": 33,
+        "slot_swaps": 22,
+        "compaction_copies": 0
+      },
+      "disk_store_stats": {
+        "system_builds": 1,
+        "doc_builds": 2,
+        "doc_store_hits": 1,
+        "doc_evictions": 2
+      },
+      "chained_peak_kv_mb": 80.908,
+      "unshared_2doc_b8_fp16_mb": 1792.0,
+      "kv_savings_vs_b8_fp16_x": 22.15,
+      "cos_vs_flat_8k_b1": 0.994038,
+      "top1_match_vs_flat_8k": true,
+      "max_peak_gpu_gib": 1.1604
+    },
+    "stage5_multidoc_3b_8k": {
+      "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+      "load_peak_gib": 1.617,
+      "L_sys": 2048,
+      "L_doc": 6144,
+      "L_total": 8192,
+      "max_cached_docs": 2,
+      "max_batch_size": 4,
+      "n_lru_switch_samples": 6,
+      "sys_build_s": 11.602,
+      "doc_a_cold_serve_s": 52.026,
+      "doc_b_cold_serve_s": 59.751,
+      "doc_c_evict_serve_s": 73.724,
+      "doc_lru_hit_serve_s": {
+        "median": 5.665,
+        "iqr": 0.368,
+        "p25": 5.346,
+        "p75": 5.714,
+        "min": 5.219,
+        "max": 7.162,
+        "n": 6
+      },
+      "evicted_doc_ram_rebuild_serve_s": null,
+      "evicted_doc_disk_store_reload_serve_s": null,
+      "lru_switch_speedup_vs_cold_x": 9.18,
+      "disk_reload_speedup_vs_cold_x": null,
+      "lru_hit_turn_tok_s": {
+        "median": 9.18,
+        "iqr": 0.64,
+        "p25": 9.1,
+        "p75": 9.74,
+        "min": 7.26,
+        "max": 9.96,
+        "n": 6
+      },
+      "ram_lru_stats": {
+        "system_builds": 1,
+        "doc_builds": 3,
+        "doc_lru_hits": 7,
+        "doc_evictions": 1,
+        "cached_doc_count": 2,
+        "slot_pool_hits": 0,
+        "trailing_trims": 30,
+        "slot_swaps": 20,
+        "compaction_copies": 0
+      },
+      "disk_store_stats": null,
+      "chained_peak_kv_mb": 104.016,
+      "unshared_2doc_b8_fp16_mb": 2304.0,
+      "kv_savings_vs_b8_fp16_x": 22.15,
+      "cos_vs_flat_8k_b1": 0.995617,
+      "top1_match_vs_flat_8k": true,
+      "max_peak_gpu_gib": 2.0504
+    }
+  }
+}

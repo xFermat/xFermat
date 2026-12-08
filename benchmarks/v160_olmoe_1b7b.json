@@ -1,0 +1,42 @@
+{
+  "hardware": "Colab-T4-CUDA",
+  "results": {
+    "olmoe_1b7b": {
+      "model_id": "mlx-community/OLMoE-1B-7B-0125-Instruct-4bit",
+      "bf16_cast_fp16": false,
+      "load_s": 62.42,
+      "ctx_len": 4096,
+      "report": {
+        "model_type": "olmoe",
+        "architecture": "moe",
+        "n_layers": 16,
+        "n_fermat_kv": 16,
+        "n_moe_layers": 16,
+        "summary": "olmoe [moe] 16 layers: 16 full-attn 16 MoE -> 16 Fermat KV caches | linear[register] wrapped=64",
+        "linear_wrapped": 64,
+        "linear_skipped_moe": 16,
+        "linear_skipped_router": 16,
+        "attach_warnings": [
+          "fused decode skipped for Attention: q_norm_not_per_head (stock mlx-lm attention path kept)"
+        ]
+      },
+      "stock": {
+        "ttft_s_med": 38.935,
+        "decode_tps_med": 47.96,
+        "kv_mb": 512.0,
+        "peak_gib": 4.7831,
+        "passkey_hits": "2/3"
+      },
+      "fermat": {
+        "preset": "balanced_3_16b",
+        "ttft_s_med": 50.104,
+        "decode_tps_med": 2.8,
+        "kv_mb": 106.91,
+        "kv_compression": 4.79,
+        "peak_gib": 4.7815,
+        "passkey_hits": "2/3",
+        "doc_reopen_ms": 149.46
+      }
+    }
+  }
+}
