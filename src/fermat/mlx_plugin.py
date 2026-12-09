@@ -55,7 +55,9 @@ __all__ = [
     "ScheduledClientResult",
     "SharedPrefixSlotScheduler",
     "attach_fermat_kv",
+    "attach_fermat_moe_streaming",
     "classify_cache_entry",
+    "estimate_radix_kv_memory",
     "find_decoder_layers",
     "inspect_mlx_model",
     "kv_cache_nbytes",
@@ -116,8 +118,8 @@ _LAYER_TYPE_KIND: Mapping[str, str] = {
     "gla": "recurrent",
 }
 
-_MOE_CLASS_NAMES = frozenset({"SwitchGLU", "SwitchMLP", "SwitchLinear", "QuantizedSwitchLinear"})
-_EXPERT_STACK_CLASS_NAMES = frozenset({"SwitchLinear", "QuantizedSwitchLinear"})
+_MOE_CLASS_NAMES = frozenset({"SwitchGLU", "SwitchMLP", "SwitchLinear", "QuantizedSwitchLinear", "StreamingSwitchGLU"})
+_EXPERT_STACK_CLASS_NAMES = frozenset({"SwitchLinear", "QuantizedSwitchLinear", "StreamingSwitchGLU"})
 _MOE_ATTR_NAMES = ("switch_mlp", "experts")
 _ATTENTION_ATTRS = ("self_attn", "attention", "attn")
 _RECURRENT_ATTRS = (
@@ -574,7 +576,7 @@ def _moe_info(layer: Any) -> tuple[bool, Optional[int], Optional[int], bool]:
         if moe_node:
             is_moe = True
         if names & _EXPERT_STACK_CLASS_NAMES:
-            if "QuantizedSwitchLinear" in names:
+            if "QuantizedSwitchLinear" in names or "StreamingSwitchGLU" in names:
                 quantized = True
             if n_experts is None:
                 n_experts = _int_attr(mod, ("num_experts",)) or _shape0(_get(mod, "weight"))
@@ -583,6 +585,19 @@ def _moe_info(layer: Any) -> tuple[bool, Optional[int], Optional[int], bool]:
         # Restrict top-k discovery to the MoE block level (never deep inside experts / attention).
         if top_k is None and len(segs) <= 2 and not in_expert_list and (moe_node or leaf in _MOE_BLOCK_NAMES):
             top_k = _int_attr(mod, _TOPK_ATTRS)
+    for blk_attr in _MOE_BLOCK_NAMES:
+        blk = _get(layer, blk_attr)
+        if blk is None:
+            continue
+        sw = _get(blk, "switch_mlp")
+        if sw is not None and bool(_class_names(sw) & _MOE_CLASS_NAMES):
+            is_moe = True
+            if "StreamingSwitchGLU" in _class_names(sw) or "QuantizedSwitchLinear" in _class_names(sw):
+                quantized = True
+            if n_experts is None:
+                n_experts = _int_attr(sw, ("num_experts",)) or _int_attr(blk, _NEXPERT_ATTRS)
+            if top_k is None:
+                top_k = _int_attr(blk, _TOPK_ATTRS) or _int_attr(sw, _TOPK_ATTRS)
     if not is_moe:
         return False, None, None, False
     if n_experts is None and expert_list_idx:
@@ -1002,6 +1017,20 @@ def attach_fermat_kv(
     )
     _LOG.info("attach_fermat_kv: %s", report.summary())
     return out, report
+
+
+def attach_fermat_moe_streaming(
+    model_or_dir: Any,
+    **kwargs: Any,
+) -> Any:
+    """Convert routed experts to ``.fermat-moe`` and attach Metal ``StreamingSwitchGLU`` + Fermat KIVI KV.
+
+    Lazily delegates to :func:`fermat.moe_stream.convert_and_attach_moe_streaming` so ``mlx``
+    stays uninitialized until explicitly invoked.
+    """
+    from fermat.moe_stream import convert_and_attach_moe_streaming
+
+    return convert_and_attach_moe_streaming(model_or_dir, **kwargs)
 
 
 def _replicate_state_for_batch(state: Any, batch_size: int) -> Any:
@@ -4008,7 +4037,8 @@ class RadixPrefixKVTree:
         protected: set[str],
     ) -> RadixPrefixNode:
         """Split ``child`` at ``0 < lcp < len(child.tokens)`` into flush-aligned prefix & suffix nodes."""
-        from fermat.kv_quant import FermatKIVICache, QuantizedKVCache, split_kivi_cache_segment  # lazy
+        from fermat.doc_cache import split_prompt_cache  # lazy
+        from fermat.kv_quant import FermatKIVICache, QuantizedKVCache  # lazy
 
         old_cache = self._ensure_node_resident(child, protected)
         # Do not count split's internal resident assurance as a caller hit.
@@ -4021,16 +4051,7 @@ class RadixPrefixKVTree:
 
         pure_kivi = all(e is None or isinstance(e, (FermatKIVICache, QuantizedKVCache)) for e in old_cache)
         if pure_kivi:
-            left_cache: list[Any] = []
-            right_cache: list[Any] = []
-            for entry in old_cache:
-                if entry is None:
-                    left_cache.append(None)
-                    right_cache.append(None)
-                else:
-                    l_seg, r_seg = split_kivi_cache_segment(entry, lcp, flush_residual=self.flush_residual)
-                    left_cache.append(l_seg)
-                    right_cache.append(r_seg)
+            left_cache, right_cache = split_prompt_cache(old_cache, lcp, flush_residual=self.flush_residual)
         else:
             parent_caches = parent.path_caches() if parent is not self._root else []
             # Release the superseded full-node hybrid cache before rebuilding split segments to bound peak GPU RAM.
@@ -4501,3 +4522,116 @@ def kv_cache_nbytes(cache: Sequence[Any]) -> dict[str, int]:
             seen_other_ids.add(id(entry))
             other_b += nb
     return {"fermat": fermat_b, "other": other_b, "total": fermat_b + other_b}
+
+
+_PRESET_EFFECTIVE_BPW: Mapping[str, float] = {
+    "balanced_3_16b": 3.16,
+    "ultra_1_85b": 1.85,
+    "ultra_1_81b": 1.81,
+    "high_3_48b": 3.48,
+}
+
+_MAC_UNIFIED_GPU_CAP_GB: Mapping[int, float] = {
+    8: 2.5,
+    16: 10.5,
+    24: 18.5,
+    32: 25.0,
+    48: 38.0,
+    64: 52.0,
+}
+
+
+def estimate_radix_kv_memory(
+    model: Optional[Any] = None,
+    *,
+    n_full_attn: Optional[int] = None,
+    n_kv_heads: Optional[int] = None,
+    head_dim: Optional[int] = None,
+    n_recurrent_layers: int = 0,
+    recurrent_mb_per_node: float = 0.0,
+    prefix_len: int = 32768,
+    suffix_len: int = 128,
+    batch_size: int = 4,
+    resident_nodes: int = 3,
+    kv_preset: str = "balanced_3_16b",
+    effective_bpw: Optional[float] = None,
+    model_weights_gb: Optional[float] = None,
+    runtime_headroom_gb: float = 1.0,
+) -> dict[str, Any]:
+    """Estimate shared-prefix Radix KV memory and Apple Silicon tier fit for dense/MoE/hybrid models.
+
+    Works on either a live model (via :func:`inspect_mlx_model`) or explicit architecture dimensions
+    so large Sparse MoE models such as ``Qwen3-30B-A3B`` can be sized offline for ``24-64 GB`` Macs.
+    """
+    if model is not None:
+        rep = inspect_mlx_model(model)
+        full_layers = [lp for lp in rep.layers if lp.attention == "full"]
+        eff_attn = len(full_layers) if n_full_attn is None else int(n_full_attn)
+        eff_rec = rep.n_recurrent if n_recurrent_layers == 0 else int(n_recurrent_layers)
+        cfg = getattr(model, "args", None)
+        eff_kv_heads = int(
+            n_kv_heads
+            if n_kv_heads is not None
+            else (getattr(cfg, "num_key_value_heads", None) or (full_layers[0].n_kv_heads if full_layers else None) or 2)
+        )
+        eff_head_dim = int(
+            head_dim
+            if head_dim is not None
+            else ((full_layers[0].head_dim if full_layers else None) or getattr(cfg, "head_dim", None) or 128)
+        )
+    else:
+        if n_full_attn is None or n_kv_heads is None or head_dim is None:
+            raise ValueError("Provide either `model` or all of `(n_full_attn, n_kv_heads, head_dim)`")
+        eff_attn = int(n_full_attn)
+        eff_kv_heads = int(n_kv_heads)
+        eff_head_dim = int(head_dim)
+        eff_rec = int(n_recurrent_layers)
+
+    if effective_bpw is None:
+        if kv_preset not in _PRESET_EFFECTIVE_BPW:
+            raise ValueError(f"Unknown kv_preset {kv_preset!r}; expected one of {tuple(_PRESET_EFFECTIVE_BPW)}")
+        bpw = float(_PRESET_EFFECTIVE_BPW[kv_preset])
+    else:
+        bpw = float(effective_bpw)
+
+    if eff_attn < 0 or eff_kv_heads < 1 or eff_head_dim < 1 or prefix_len < 0 or suffix_len < 0 or batch_size < 1:
+        raise ValueError("Invalid negative or zero sizing dimension passed to estimate_radix_kv_memory")
+
+    elems_per_tok = 2 * eff_attn * eff_kv_heads * eff_head_dim
+    fp16_unshared_b = batch_size * elems_per_tok * (prefix_len + suffix_len) * 2
+    fermat_shared_prefix_b = (elems_per_tok * prefix_len * bpw) / 8.0
+    fermat_suffix_b = (batch_size * elems_per_tok * suffix_len * bpw) / 8.0
+    recurrent_b = max(1, int(resident_nodes)) * float(recurrent_mb_per_node) * (1024**2)
+    fermat_total_b = fermat_shared_prefix_b + fermat_suffix_b + recurrent_b
+
+    fp16_mb = fp16_unshared_b / (1024**2)
+    fermat_mb = fermat_total_b / (1024**2)
+    out: dict[str, Any] = {
+        "n_full_attn": eff_attn,
+        "n_recurrent_layers": eff_rec,
+        "n_kv_heads": eff_kv_heads,
+        "head_dim": eff_head_dim,
+        "prefix_len": int(prefix_len),
+        "suffix_len": int(suffix_len),
+        "batch_size": int(batch_size),
+        "resident_nodes": max(1, int(resident_nodes)),
+        "kv_preset": kv_preset,
+        "effective_bpw": bpw,
+        "fp16_unshared_kv_mb": round(fp16_mb, 2),
+        "fermat_radix_shared_kv_mb": round(fermat_mb, 2),
+        "fermat_recurrent_mb": round(recurrent_b / (1024**2), 2),
+        "kv_savings_vs_fp16_x": round(fp16_mb / max(fermat_mb, 1e-6), 2),
+        "recommended_radix_budget_mb": round(max(1.0, fermat_mb * 1.15), 2),
+    }
+    if model_weights_gb is not None:
+        w_gb = float(model_weights_gb)
+        unshared_ws = w_gb + fp16_mb / 1024.0 + float(runtime_headroom_gb)
+        fermat_ws = w_gb + fermat_mb / 1024.0 + float(runtime_headroom_gb)
+        out["model_weights_gb"] = round(w_gb, 2)
+        out["unshared_fp16_working_set_gb"] = round(unshared_ws, 2)
+        out["fermat_radix_working_set_gb"] = round(fermat_ws, 2)
+        out["fits_mac_ram_gb"] = {f"{ram}GB": bool(fermat_ws <= cap) for ram, cap in _MAC_UNIFIED_GPU_CAP_GB.items()}
+        out["unshared_fp16_fits_mac_ram_gb"] = {
+            f"{ram}GB": bool(unshared_ws <= cap) for ram, cap in _MAC_UNIFIED_GPU_CAP_GB.items()
+        }
+    return out

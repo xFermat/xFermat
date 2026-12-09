@@ -1,4 +1,4 @@
-"""Command-line interface for xFermat Open Runtime (`info`, `bench`, `shared-bench`, `chain-bench`, `radix-bench`, and `run`)."""
+"""Command-line interface for xFermat Open Runtime (`info`, `bench`, `shared-bench`, `chain-bench`, `radix-bench`, `moe-bench`, and `run`)."""
 
 from __future__ import annotations
 
@@ -23,11 +23,16 @@ from fermat import (
     FermatModel,
     FermatRegisterQuantLinear,
     HadamardQuantLinear,
+    KNOWN_MOE_SPECS,
     MultiDocChainedScheduler,
     RadixPrefixKVTree,
     __version__,
+    build_offline_moe_transformer,
     chunked_prefill_with_cache,
+    convert_and_attach_moe_streaming,
+    estimate_moe_streaming_budget,
     flash_tiled_attention,
+    generate_moe_streaming,
     inspect_mlx_model,
     load_compressed_model,
     make_kivi_prompt_cache,
@@ -914,10 +919,112 @@ def _cmd_radix_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_moe_bench(args: argparse.Namespace) -> int:
+    bits = float(args.bits)
+    group_size = max(32, int(args.group_size))
+    cache_mb = max(4.0, float(args.cache_mb))
+    context_len = max(8, int(args.context_len))
+    steps = max(2, int(args.steps))
+    kv_preset = None if str(args.kv_preset) == "none" else str(args.kv_preset)
+    prefetch_ahead = bool(args.prefetch_ahead)
+
+    if args.model:
+        source_obj: Any = str(args.model)
+        model_label = Path(args.model).name
+    else:
+        source_obj = build_offline_moe_transformer(
+            vocab_size=2048,
+            hidden_size=max(128, int(args.hidden_size)),
+            moe_intermediate_size=max(128, int(args.intermediate_size)),
+            n_layers=max(2, int(args.n_layers)),
+            n_experts=max(4, int(args.n_experts)),
+            top_k=max(1, min(int(args.top_k), int(args.n_experts))),
+            include_ple_conv1d=True,
+            ple_pytorch_layout=True,
+            seed=2026,
+        )
+        model_label = f"offline-moe-{args.n_layers}L-{args.n_experts}E-A{args.top_k}"
+
+    if hasattr(mx, "reset_peak_memory"):
+        mx.reset_peak_memory()
+
+    with convert_and_attach_moe_streaming(
+        source_obj,
+        bits=bits,
+        group_size=group_size,
+        max_expert_cache_mb=cache_mb,
+        prefetch_ahead=prefetch_ahead,
+        kv_preset=kv_preset,
+        resident_mode="metal",
+    ) as handle:
+        vocab_n = int(getattr(getattr(handle.model, "args", None), "vocab_size", 2048))
+        rng = np.random.default_rng(7)
+        prompt_ids = rng.integers(0, vocab_n, size=context_len, dtype=np.int32).tolist()
+        chunk_sz = min(256, max(16, context_len))
+
+        _ = generate_moe_streaming(
+            handle,
+            prompt_ids[: min(32, context_len)],
+            max_tokens=2,
+            chunk_size=min(32, chunk_sz),
+            kv_preset=kv_preset,
+        )
+        res = generate_moe_streaming(
+            handle,
+            prompt_ids,
+            max_tokens=steps,
+            chunk_size=chunk_sz,
+            kv_preset=kv_preset,
+        )
+        st = handle.stats()
+        q4_35b_budget = estimate_moe_streaming_budget(
+            KNOWN_MOE_SPECS["Qwen4-35B-A3B"],
+            bits=bits,
+            group_size=group_size,
+            max_expert_cache_mb=max(cache_mb, 640.0),
+        )
+
+    payload = {
+        "command": "moe-bench",
+        "version": __version__,
+        "device": str(mx.default_device()),
+        "model": model_label,
+        "bits": bits,
+        "group_size": group_size,
+        "cache_mb": cache_mb,
+        "kv_preset": kv_preset,
+        "prefetch_ahead": prefetch_ahead,
+        "pinned_mb": st.get("pinned_mb", 0.0),
+        "resident_mb": res.expert_cache_mb,
+        "peak_resident_mb": st.get("peak_resident_mb", res.expert_cache_mb),
+        "peak_gpu_gib": res.peak_gpu_gb,
+        "qwen4_35b_budget": q4_35b_budget,
+        **res.to_dict(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"xFermat Open Runtime v{__version__} MoE Streaming Benchmark ({model_label})")
+        print(
+            f"  Expert Quant/Cache  : {bits:.1f}-bit Hadamard (gs={group_size}), "
+            f"resident={res.expert_cache_mb:.2f} MB / cap={cache_mb:.1f} MB, hit_rate={res.hit_rate:.3f}"
+        )
+        print(
+            f"  Async Prefetch      : ahead={prefetch_ahead}, submitted={res.prefetch_submitted}, "
+            f"hits={res.prefetch_hits}, sync_loads={res.sync_loads}, conv1d_norm={res.conv1d_normalized_count}"
+        )
+        print(
+            f"  Prefill / Decode    : {context_len} tok in {res.prefill_ms:.1f} ms | "
+            f"{res.generated_tokens} tok ({res.decode_tok_s:.1f} tok/s), KV={res.kv_cache_mb:.2f} MB"
+        )
+        print(f"  Peak GPU RAM        : {res.peak_gpu_gb:.4f} GiB")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v1.10.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v2.0.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="Show version, device, bundled tensor status, and pillars.")
@@ -1044,6 +1151,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rb_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 
+    mb_p = sub.add_parser(
+        "moe-bench",
+        help="Benchmark Sparse-MoE .fermat-moe expert streaming, 2.5-3-bit Hadamard packing, prefetch overlap & KIVI KV.",
+    )
+    mb_p.add_argument(
+        "--bits",
+        type=float,
+        default=2.5,
+        choices=(2.5, 3.0, 4.0),
+        help="Expert Hadamard quantization bitwidth (default: 2.5).",
+    )
+    mb_p.add_argument("--group-size", type=int, default=256, help="Quantization group size (default: 256).")
+    mb_p.add_argument("--cache-mb", type=float, default=128.0, help="Hot-expert Metal LRU cache capacity in MiB.")
+    mb_p.add_argument("--context-len", type=int, default=512, help="Prefill prompt token count (default: 512).")
+    mb_p.add_argument("--steps", type=int, default=24, help="Tokens to generate during decode (default: 24).")
+    mb_p.add_argument("--n-layers", type=int, default=6, help="Offline MoE layers when --model is omitted (default: 6).")
+    mb_p.add_argument("--n-experts", type=int, default=32, help="Offline experts per layer when --model is omitted (default: 32).")
+    mb_p.add_argument("--top-k", type=int, default=4, help="Offline active experts per token (default: 4).")
+    mb_p.add_argument("--hidden-size", type=int, default=512, help="Offline hidden size (default: 512).")
+    mb_p.add_argument("--intermediate-size", type=int, default=512, help="Offline MoE intermediate size (default: 512).")
+    mb_p.add_argument("--model", default=None, help="Optional local safetensors/HF MoE model directory.")
+    mb_p.add_argument(
+        "--kv-preset",
+        default="balanced_3_16b",
+        choices=("balanced_3_16b", "ultra_1_85b", "ultra_1_81b", "high_3_48b", "none"),
+        help="Fermat KVTuner / KIVI preset (or 'none' for FP16 KVCache).",
+    )
+    mb_p.add_argument("--no-prefetch", dest="prefetch_ahead", action="store_false", default=True, help="Disable layer-ahead async prefetching.")
+    mb_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+
     run_p = sub.add_parser("run", help="Load a compressed xFermat directory or Hugging Face / mlx-lm model and generate text.")
     run_p.add_argument("saved_dir", help="Local xFermat compressed model directory or Hugging Face / mlx-lm repo ID.")
     run_p.add_argument(
@@ -1090,6 +1227,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_chain_bench(args)
     if args.command == "radix-bench":
         return _cmd_radix_bench(args)
+    if args.command == "moe-bench":
+        return _cmd_moe_bench(args)
     if args.command == "run":
         return _cmd_run(args)
     if args.command == "compress":

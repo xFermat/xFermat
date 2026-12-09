@@ -4,6 +4,25 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.0.0` — 2026-12-09
+
+**SemVer Rationale (`MAJOR`):** `v2.0.0` introduces xFermat's NVMe-to-Metal MoE streaming runtime (`.fermat-moe` v1 packed expert format with `pread`/`F_NOCACHE` zero page-cache bloat, hot-expert Metal residency pinning + LRU expert cache, PLE `Conv1d` state normalization, `generate_moe_streaming`, `convert_safetensors_moe_to_fermat_moe`, and the `xfermat moe-bench` CLI).
+
+### Highlights
+- **End-to-End MoE NVMe → Metal Streaming on `8 GB` Apple M2 (`< 2.50 GiB` Budget):**
+  - Real 16-layer **`OLMoE-1B-7B-0125-Instruct`** (`1,024` experts) packed into `2.5b` (`2.12 GB`) and `3.0b` (`2.52 GB`) `.fermat-moe` bundles (`pack_workers=4` deterministic packing in `206.07 s`).
+  - **Teacher-Forced 2-Layer Parity (`max_tokens=1`):** `2.5b` logit cosine **`0.96047`** (`top1=1`, `top5=4/5`) and `3.0b` logit cosine **`0.97801`** (`top1=1`, `top5=5/5`) at **`0.5514 GiB`** peak Metal GPU memory.
+  - **16-Layer End-to-End `OLMoE-1B-7B` Decode (`640 MB` hot cache, `prefetch_ahead=False`):** **`7.877 ± 1.309 tok/s`** (`1,405.9 ms` TTFT, **`0.9300 GiB`** peak GPU, `44.7%` cache hit rate, `255.91 MB` pinned, `639.77 MB` resident, `4.875 MB` TurboQuant KV) — `+69.4%` faster than synchronous lookahead prefetch (`4.651 tok/s`) and `+29.8%` faster than evicting `64 MB` cache (`6.068 tok/s`).
+  - **`Qwen4-35B` PLE `Conv1d` + TurboQuant KV:** `4/4` `(8192, 1, 4)` PLE tensors normalized cleanly; `4096`-token KV **`5.22×`** smaller (`3.257 MB` vs `17.0 MB`, `64.64 tok/s`, `0.324 GiB`), `512`-token KV **`6.55×`** smaller (`0.458 MB` vs `3.0 MB`, `111.91 tok/s`).
+  - **Colab A100 `40L` `Qwen3.5-35B-A3B` Verification (`benchmarks/colab/v20_35b_moe_colab.json`):** `32K` KV **`162.02 MB`** vs `706.41 MB` FP16 (**`4.36×`** via `ultra_1_85b`, **`3/3`** Passkey across `4K`/`16K`/`32K`); `16K` `DocumentKVStore` reopen **`125.12 ms`**; 40-layer WikiText-2 (`8,176` tok) **`10.1783`** (`3.0b`) and **`11.0102`** (`2.5b`, KL `0.1186`) vs `9.6298` (`4b`) and `12.2865` (`rtn_2bit`); `537,600` real router trace events cut decode NVMe I/O **`-52.83%`** on `8 GB` and **`-96.07%`** on `16 GB`.
+  - **New Public API & CLI (`Option-A` Open Runtime):** `fermat.moe_stream` (`MoEStreamingHandle`, `MoEResidencyPlanner`, `PackedExpertWriter`, `convert_safetensors_moe_to_fermat_moe`, `convert_and_attach_moe_streaming`, `generate_moe_streaming`, `stream_generate_moe_streaming`, `make_moe_decode_step`, `load_fermat_moe_handle`) and `xfermat moe-bench`.
+
+### Honest Boundaries
+- **Lookahead Prefetch Overhead:** Uncalibrated single-step pre-attention prefetch (`prefetch_ahead=True`) hits `13.3–14.2%` on micro traces and slows real M2 `OLMoE-7B` decode (`4.651` vs `7.877 tok/s` with `prefetch_ahead=False`); `prefetch_ahead=False` is the M2 default until learned cross-layer routers land.
+- **Local `35B` Weights:** Full `~18 GB` `Qwen3.5-35B-A3B` checkpoints have been end-to-end verified on Colab A100 (`v20_35b_moe_colab.json`) while real M2 SSD streaming was verified locally end-to-end on `OLMoE-1B-7B` (`1,024` experts, `0.9469 GiB` max peak GPU).
+
+---
+
 ## `v1.10.0` — 2026-12-08
 
 > **SemVer Rationale (`MINOR` per `AGENTS.md §2.7` Rule 2 & Rule 4):** Introduces genuinely new public multi-level prefix tree APIs and CLI subcommands ([`fermat.mlx_plugin`](src/fermat/mlx_plugin.py), [`fermat.kv_quant`](src/fermat/kv_quant.py), [`fermat.doc_cache`](src/fermat/doc_cache.py), [`fermat.cli`](src/fermat/cli.py)) — **`RadixPrefixKVTree`**, **`RadixPrefixNode`**, **`ContinuousBatchEngine.submit_radix(...)`** (arbitrary depth $n \ge 2$ `TenantPolicy -> Corpus -> SubDoc`, flush-aligned LCP dynamic node splitting, leaf-first byte-budgeted LRU + `DocumentKVStore` reload), **`split_kivi_cache_segment(...)`**, **`make_radix_path_key(...)`**, **`fermat radix-bench`** CLI, hybrid **`LFM2.5` `16K`/`32K` depth-3 radix serving**, and rotated **`BatchRotatingKVCache` ring-buffer `_move_cache_slot` fix** (`20/20` `PYTHONHASHSEED` parity) — verified end-to-end on uncontended Apple `M2` (`8 GB`, `<= 2.0989 GiB < 2.50 GiB` peak GPU, [`benchmarks/v110_m1_radix_32k_results.json`](benchmarks/v110_m1_radix_32k_results.json), [`benchmarks/v110_m2_hybrid_cli_results.json`](benchmarks/v110_m2_hybrid_cli_results.json)), while preserving **20 foundational bibliography papers** (`17` peer-reviewed + `3` arXiv preprints).

@@ -1,4 +1,4 @@
-"""Verification suite for the xFermat v1.10.0 Open Runtime package (excludes private compiler IP)."""
+"""Verification suite for the xFermat v2.0.0 Open Runtime package (excludes private compiler IP)."""
 
 from __future__ import annotations
 
@@ -14,9 +14,12 @@ from fermat import (
     ChainedPrefixKVCache,
     ContinuousBatchEngine,
     DocumentKVStore,
+    ExpertPrefetcher,
     FermatConfig,
     FermatEngine,
     FermatKIVICache,
+    FermatMoEReader,
+    FermatMoEWriter,
     FermatModel,
     FermatRegisterQuantLinear,
     HadamardQuantLinear,
@@ -29,13 +32,21 @@ from fermat import (
     ScheduledClientResult,
     SharedPrefixKVCache,
     SharedPrefixSlotScheduler,
+    StreamingSwitchGLU,
     WinogradConv2d,
     __version__,
     alphaevolve_4x4_complex_matmul,
     attach_fermat_kv,
+    build_offline_moe_transformer,
     chunked_prefill_with_cache,
+    convert_and_attach_moe_streaming,
+    estimate_moe_mac_profiles,
+    estimate_moe_streaming_budget,
+    estimate_radix_kv_memory,
     flash_tiled_attention,
+    forward_swiglu_mlx,
     fused_swiglu_rht,
+    generate_moe_streaming,
     inspect_mlx_model,
     kronecker_hadamard_factor,
     kv_cache_nbytes,
@@ -49,11 +60,14 @@ from fermat import (
     make_radix_path_key,
     make_shared_prefix_cache,
     merge_flash_lse,
+    normalize_ple_conv1d_weight,
+    pack_expert_weights,
     prefill_prefix_segment,
     register_quantized_matmul,
     save_compressed_model,
     score_kvtuner_layer_sensitivities,
     split_kivi_cache_segment,
+    split_prompt_cache,
 )
 from fermat.cli import main as cli_main
 
@@ -152,7 +166,7 @@ def test_hadamard_persistence_roundtrip(tmp_path: Path) -> None:
 
 
 def test_structured_ssd_conv_and_cli() -> None:
-    assert __version__ == "1.10.0"
+    assert __version__ == "2.0.0"
     assert kronecker_hadamard_factor(1536) == (12, 128)
     gate = mx.random.normal((2, 256)).astype(mx.float16)
     up = mx.random.normal((2, 256)).astype(mx.float16)
@@ -579,6 +593,72 @@ def test_v150_rht_kvtuner_plugin_doc_cache_and_labs(tmp_path: Path) -> None:
         "--max-tokens", "4", "--json",
     ]) == 0
     assert cli_main(["radix-bench", "--prefix-lens", "0,16"]) == 2
+
+    # 12. v1.11.0 M1: DocumentKVStore offline snapshot splitting & MoE Radix KV sizing telemetry
+    split_src_key = make_document_key(b"v111-split-doc", model_id="mini-moe")
+    store.save_prompt_cache(split_src_key, sys_c, flush_residual=True)
+    lk_split = make_document_key(b"v111-split-left", model_id="mini-moe")
+    rk_split = make_document_key(b"v111-split-right", model_id="mini-moe")
+    l_snap, r_snap = store.split_prompt_cache(split_src_key, 24, left_key=lk_split, right_key=rk_split, flush_residual=True)
+    assert l_snap[0].offset == 24 and r_snap[0].offset == sys_c[0].offset - 24
+    assert store.load_prompt_cache(lk_split, backend="mlx")[0].offset == 24
+    q30b_sz = estimate_radix_kv_memory(
+        n_full_attn=48, n_kv_heads=4, head_dim=128, prefix_len=32768, batch_size=4, model_weights_gb=16.0
+    )
+    assert q30b_sz["kv_savings_vs_fp16_x"] > 15.0 and q30b_sz["fits_mac_ram_gb"]["24GB"] is True
+
+    # 13. v2.0.0 M1: .fermat-moe expert streaming, Metal pool & ple.conv1d normalization
+    moe_est = estimate_moe_streaming_budget("Qwen4-35B-A3B", max_expert_cache_mb=640.0, bits=2.5, group_size=256)
+    assert moe_est["fits_8gb_m2_budget_2_5gb"] is True and moe_est["hot_experts_capacity_gain_pct"] >= 65.0
+    mac_prof = estimate_moe_mac_profiles("Qwen4-35B-A3B", kv_context=16384)
+    assert mac_prof["profiles"]["8GB"]["quant_modes"]["2.5bit"]["fits_profile_cap"] is True
+    assert normalize_ple_conv1d_weight(np.zeros((64, 1, 4), dtype=np.float32)).shape == (64, 4, 1)
+    rng_moe = np.random.default_rng(19)
+    moe_dir = tmp_path / "moe_rt"
+    moe_dir.mkdir(parents=True, exist_ok=True)
+    arch_moe = moe_dir / "mini.fermat-moe"
+    ew = {
+        "gate_proj": rng_moe.normal(0.0, 0.04, (128, 128)).astype(np.float32),
+        "up_proj": rng_moe.normal(0.0, 0.04, (128, 128)).astype(np.float32),
+        "down_proj": rng_moe.normal(0.0, 0.04, (128, 128)).astype(np.float32),
+    }
+    with FermatMoEWriter(arch_moe, n_layers=1, n_experts=1) as mw:
+        mw.write_expert(pack_expert_weights(0, 0, ew, bits=2.5, group_size=64))
+    with FermatMoEReader(arch_moe, io_mode="pread") as mr:
+        with ExpertPrefetcher(mr, max_expert_cache_mb=4.0, resident_mode="metal") as pf:
+            sl_moe = StreamingSwitchGLU(layer_idx=0, prefetcher=pf, top_k=1)
+            xm = mx.array(rng_moe.normal(0.0, 0.5, (1, 128)).astype(np.float16))
+            ym = sl_moe(xm, np.array([[0]]), mx.ones((1, 1), dtype=mx.float16))
+            mx.eval(ym)
+            assert ym.shape == (1, 128) and pf.stats()["resident_experts"] == 1
+
+    # 14. v2.0.0 M2: End-to-end MoE streaming runner + CLI `moe-bench`
+    moe_m = build_offline_moe_transformer(
+        vocab_size=256,
+        hidden_size=128,
+        moe_intermediate_size=128,
+        n_layers=2,
+        n_experts=8,
+        top_k=2,
+        include_ple_conv1d=True,
+        ple_pytorch_layout=True,
+        seed=2026,
+    )
+    with convert_and_attach_moe_streaming(
+        moe_m,
+        archive_path=moe_dir / "e2e.fermat-moe",
+        bits=2.5,
+        group_size=64,
+        max_expert_cache_mb=16.0,
+        kv_preset="balanced_3_16b",
+    ) as mh:
+        mres = generate_moe_streaming(mh, [1, 2, 3, 4, 5, 6], max_tokens=4, chunk_size=4)
+        assert mres.generated_tokens == 4 and mres.conv1d_normalized_count == 2 and mres.peak_gpu_gb < 2.5
+    assert cli_main([
+        "moe-bench", "--bits", "2.5", "--cache-mb", "32", "--context-len", "32", "--steps", "4",
+        "--n-layers", "2", "--n-experts", "8", "--top-k", "2", "--hidden-size", "128",
+        "--intermediate-size", "128", "--json",
+    ]) == 0
 
     labs_info = list_labs()
     assert any(item.name == "rns_ozaki" and item.on_llm_serving_path is False for item in labs_info)

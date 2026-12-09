@@ -1,0 +1,1093 @@
+{
+  "benchmark": "v2.0-M2 End-to-End MoE Streaming, Async Prefetch Overlap, OLMoE-7B & Qwen4",
+  "trials_per_condition": 3,
+  "wall_seconds": 1406.64,
+  "vm_swapusage_before_mb": {
+    "total": 7168.0,
+    "used": 6528.5,
+    "free": 639.5
+  },
+  "vm_swapusage_after_mb": {
+    "total": 9216.0,
+    "used": 8366.0,
+    "free": 850.0
+  },
+  "vm_swap_used_delta_mb": 1837.5,
+  "async_prefetch_overlap": {
+    "cached_prefetch_on": {
+      "n_trials": 3,
+      "decode_tok_s": {
+        "n": 3,
+        "median": 78.364,
+        "iqr": 19.8305,
+        "min": 66.234,
+        "max": 105.895
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 395.589,
+        "iqr": 87.6485,
+        "min": 292.743,
+        "max": 468.04
+      },
+      "prefill_ms": {
+        "n": 3,
+        "median": 237.465,
+        "iqr": 44.8425,
+        "min": 189.501,
+        "max": 279.186
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 239.441,
+        "iqr": 45.0615,
+        "min": 190.265,
+        "max": 280.388
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.9015,
+        "iqr": 0.0,
+        "min": 0.9015,
+        "max": 0.9015
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 162.0,
+        "iqr": 0.0,
+        "min": 162.0,
+        "max": 162.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 23.0,
+        "iqr": 0.0,
+        "min": 23.0,
+        "max": 23.0
+      },
+      "sync_loads": {
+        "n": 3,
+        "median": 93.0,
+        "iqr": 0.0,
+        "min": 93.0,
+        "max": 93.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 28.632,
+        "iqr": 0.0,
+        "min": 28.632,
+        "max": 28.632
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.0762,
+        "iqr": 0.0015,
+        "min": 0.0734,
+        "max": 0.0763
+      },
+      "token_head": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "cached_no_prefetch": {
+      "n_trials": 3,
+      "decode_tok_s": {
+        "n": 3,
+        "median": 112.387,
+        "iqr": 18.725,
+        "min": 101.052,
+        "max": 138.502
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 275.832,
+        "iqr": 41.4745,
+        "min": 223.823,
+        "max": 306.772
+      },
+      "prefill_ms": {
+        "n": 3,
+        "median": 174.288,
+        "iqr": 17.95,
+        "min": 157.598,
+        "max": 193.498
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 175.082,
+        "iqr": 18.031,
+        "min": 158.156,
+        "max": 194.218
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.9015,
+        "iqr": 0.0,
+        "min": 0.9015,
+        "max": 0.9015
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "sync_loads": {
+        "n": 3,
+        "median": 116.0,
+        "iqr": 0.0,
+        "min": 116.0,
+        "max": 116.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 28.632,
+        "iqr": 0.0,
+        "min": 28.632,
+        "max": 28.632
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.0741,
+        "iqr": 0.0024,
+        "min": 0.0741,
+        "max": 0.0789
+      },
+      "token_head": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "uncached_tight_lru": {
+      "n_trials": 3,
+      "decode_tok_s": {
+        "n": 3,
+        "median": 132.489,
+        "iqr": 8.054,
+        "min": 126.313,
+        "max": 142.421
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 233.982,
+        "iqr": 13.8795,
+        "min": 217.664,
+        "max": 245.423
+      },
+      "prefill_ms": {
+        "n": 3,
+        "median": 163.736,
+        "iqr": 5.6485,
+        "min": 154.47,
+        "max": 165.767
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 164.369,
+        "iqr": 5.6485,
+        "min": 155.058,
+        "max": 166.355
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.8311,
+        "iqr": 0.0,
+        "min": 0.8311,
+        "max": 0.8311
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "sync_loads": {
+        "n": 3,
+        "median": 199.0,
+        "iqr": 0.0,
+        "min": 199.0,
+        "max": 199.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 135.0,
+        "iqr": 0.0,
+        "min": 135.0,
+        "max": 135.0
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 15.797,
+        "iqr": 0.0,
+        "min": 15.797,
+        "max": 15.797
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.0662,
+        "iqr": 0.0007,
+        "min": 0.0659,
+        "max": 0.0673
+      },
+      "token_head": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "speedup_vs_uncached_tight_lru_x": 0.591,
+    "speedup_vs_cached_no_prefetch_x": 0.697,
+    "token_parity_identical": true
+  },
+  "qwen4_35b_ple_conv1d_context": {
+    "ctx_512": {
+      "fermat_balanced_3_16b": {
+        "n_trials": 3,
+        "prefill_ms": {
+          "n": 3,
+          "median": 355.843,
+          "iqr": 32.718,
+          "min": 299.761,
+          "max": 365.197
+        },
+        "decode_tok_s": {
+          "n": 3,
+          "median": 111.907,
+          "iqr": 18.0235,
+          "min": 80.293,
+          "max": 116.34
+        },
+        "kv_cache_mb": {
+          "n": 3,
+          "median": 0.458,
+          "iqr": 0.0,
+          "min": 0.458,
+          "max": 0.458
+        },
+        "peak_gpu_gb": {
+          "n": 3,
+          "median": 0.3176,
+          "iqr": 0.0,
+          "min": 0.3176,
+          "max": 0.3177
+        },
+        "resident_mb": {
+          "n": 3,
+          "median": 63.188,
+          "iqr": 0.0,
+          "min": 63.188,
+          "max": 63.188
+        },
+        "pinned_mb": {
+          "n": 3,
+          "median": 76.535,
+          "iqr": 0.0,
+          "min": 76.535,
+          "max": 76.535
+        },
+        "conv1d_normalized_count": 4,
+        "kv_savings_vs_fp16_x": 6.55
+      },
+      "fp16_kv": {
+        "n_trials": 3,
+        "prefill_ms": {
+          "n": 3,
+          "median": 234.994,
+          "iqr": 10.2345,
+          "min": 222.775,
+          "max": 243.244
+        },
+        "decode_tok_s": {
+          "n": 3,
+          "median": 132.245,
+          "iqr": 3.519,
+          "min": 130.561,
+          "max": 137.599
+        },
+        "kv_cache_mb": {
+          "n": 3,
+          "median": 3.0,
+          "iqr": 0.0,
+          "min": 3.0,
+          "max": 3.0
+        },
+        "peak_gpu_gb": {
+          "n": 3,
+          "median": 0.3195,
+          "iqr": 0.0,
+          "min": 0.3194,
+          "max": 0.3195
+        }
+      }
+    },
+    "ctx_4096": {
+      "fermat_balanced_3_16b": {
+        "n_trials": 3,
+        "prefill_ms": {
+          "n": 3,
+          "median": 1470.622,
+          "iqr": 30.63,
+          "min": 1463.519,
+          "max": 1524.779
+        },
+        "decode_tok_s": {
+          "n": 3,
+          "median": 64.641,
+          "iqr": 3.0015,
+          "min": 61.252,
+          "max": 67.255
+        },
+        "kv_cache_mb": {
+          "n": 3,
+          "median": 3.257,
+          "iqr": 0.0,
+          "min": 3.257,
+          "max": 3.257
+        },
+        "peak_gpu_gb": {
+          "n": 3,
+          "median": 0.324,
+          "iqr": 0.0,
+          "min": 0.324,
+          "max": 0.324
+        },
+        "resident_mb": {
+          "n": 3,
+          "median": 63.188,
+          "iqr": 0.0,
+          "min": 63.188,
+          "max": 63.188
+        },
+        "pinned_mb": {
+          "n": 3,
+          "median": 76.535,
+          "iqr": 0.0,
+          "min": 76.535,
+          "max": 76.535
+        },
+        "conv1d_normalized_count": 4,
+        "kv_savings_vs_fp16_x": 5.22
+      },
+      "fp16_kv": {
+        "n_trials": 3,
+        "prefill_ms": {
+          "n": 3,
+          "median": 1277.47,
+          "iqr": 62.914,
+          "min": 1209.841,
+          "max": 1335.669
+        },
+        "decode_tok_s": {
+          "n": 3,
+          "median": 123.071,
+          "iqr": 5.9435,
+          "min": 121.937,
+          "max": 133.824
+        },
+        "kv_cache_mb": {
+          "n": 3,
+          "median": 17.0,
+          "iqr": 0.0,
+          "min": 17.0,
+          "max": 17.0
+        },
+        "peak_gpu_gb": {
+          "n": 3,
+          "median": 0.3301,
+          "iqr": 0.0,
+          "min": 0.3301,
+          "max": 0.3301
+        }
+      }
+    }
+  },
+  "olmoe_1b_7b_real": {
+    "status": "measured",
+    "model_dir": "/Users/aris/.cache/huggingface/hub/models--mlx-community--OLMoE-1B-7B-0125-Instruct-4bit/snapshots/e23844197887b031e7ddddbb0b8959c5a6853a7b",
+    "conversion": {
+      "2.5bit": {
+        "out_path": "/var/folders/fp/8smp3lwx3011bxd2c81kr8zr0000gn/T/bench_olmoe_aj_zdef_/olmoe_2.5.fermat-moe",
+        "archive_bytes": 2118240113,
+        "experts_written": 1024,
+        "total_packed_bytes": 2117074944,
+        "conv1d_normalized_count": 0,
+        "conv1d_normalized": [],
+        "convert_s": 375.538
+      },
+      "3.0bit": {
+        "out_path": "/var/folders/fp/8smp3lwx3011bxd2c81kr8zr0000gn/T/bench_olmoe_aj_zdef_/olmoe_3.0.fermat-moe",
+        "archive_bytes": 2520893382,
+        "experts_written": 1024,
+        "total_packed_bytes": 2516582400,
+        "conv1d_normalized_count": 0,
+        "conv1d_normalized": [],
+        "convert_s": 397.536
+      }
+    },
+    "two_layer_real_parity": {
+      "2.5bit": {
+        "logit_cosine": 0.96047,
+        "peak_gpu_gb": 0.5514,
+        "top1_match": 1,
+        "top5_overlap": 4
+      },
+      "3.0bit": {
+        "logit_cosine": 0.97801,
+        "peak_gpu_gb": 0.5514,
+        "top1_match": 1,
+        "top5_overlap": 5
+      }
+    },
+    "olmoe_2_5bit_cache640_prefetch": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 1795.38,
+        "iqr": 106.1105,
+        "min": 1778.82,
+        "max": 1991.041
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 4084.892,
+        "iqr": 466.65,
+        "min": 3846.954,
+        "max": 4780.254
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 1795.927,
+        "iqr": 105.9965,
+        "min": 1779.57,
+        "max": 1991.563
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 4.651,
+        "iqr": 0.482,
+        "min": 3.975,
+        "max": 4.939
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.9368,
+        "iqr": 0.0014,
+        "min": 0.9365,
+        "max": 0.9393
+      },
+      "pinned_mb": {
+        "n": 3,
+        "median": 255.91,
+        "iqr": 0.0,
+        "min": 255.91,
+        "max": 255.91
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 639.773,
+        "iqr": 0.0,
+        "min": 639.773,
+        "max": 639.773
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 4.875,
+        "iqr": 0.0,
+        "min": 4.875,
+        "max": 4.875
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.447,
+        "iqr": 0.0,
+        "min": 0.447,
+        "max": 0.447
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 2022.0,
+        "iqr": 42.0,
+        "min": 2016.0,
+        "max": 2100.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 267.0,
+        "iqr": 16.0,
+        "min": 244.0,
+        "max": 276.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 1743.0,
+        "iqr": 0.0,
+        "min": 1743.0,
+        "max": 1743.0
+      },
+      "text_preview": "The Mixture-of-Experts (MoE) approach allows for the combination of"
+    },
+    "olmoe_3_0bit_cache640_prefetch": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 2084.163,
+        "iqr": 532.116,
+        "min": 1536.068,
+        "max": 2600.3
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 4518.8,
+        "iqr": 966.017,
+        "min": 4333.085,
+        "max": 6265.119
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 2084.77,
+        "iqr": 532.114,
+        "min": 1536.671,
+        "max": 2600.899
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 4.205,
+        "iqr": 0.676,
+        "min": 3.033,
+        "max": 4.385
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.9469,
+        "iqr": 0.0023,
+        "min": 0.9423,
+        "max": 0.9469
+      },
+      "pinned_mb": {
+        "n": 3,
+        "median": 255.91,
+        "iqr": 0.0,
+        "min": 255.91,
+        "max": 255.91
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 639.844,
+        "iqr": 0.0,
+        "min": 639.844,
+        "max": 639.844
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 4.875,
+        "iqr": 0.0,
+        "min": 4.875,
+        "max": 4.875
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.3614,
+        "iqr": 0.0,
+        "min": 0.3614,
+        "max": 0.3614
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 2177.0,
+        "iqr": 28.0,
+        "min": 2137.0,
+        "max": 2193.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 289.0,
+        "iqr": 31.5,
+        "min": 255.0,
+        "max": 318.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 2114.0,
+        "iqr": 0.0,
+        "min": 2114.0,
+        "max": 2114.0
+      },
+      "text_preview": "Each expert model is trained to specialize in a task, reducing the need for extensive parameter"
+    },
+    "olmoe_2_5bit_cache64_evicting_no_pf": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 1569.471,
+        "iqr": 296.846,
+        "min": 1157.608,
+        "max": 1751.3
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 3131.231,
+        "iqr": 1095.2525,
+        "min": 2926.869,
+        "max": 5117.374
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 1570.057,
+        "iqr": 297.1125,
+        "min": 1158.156,
+        "max": 1752.381
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 6.068,
+        "iqr": 1.3895,
+        "min": 3.713,
+        "max": 6.492
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.4482,
+        "iqr": 0.0003,
+        "min": 0.4481,
+        "max": 0.4486
+      },
+      "pinned_mb": {
+        "n": 3,
+        "median": 255.91,
+        "iqr": 0.0,
+        "min": 255.91,
+        "max": 255.91
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 63.188,
+        "iqr": 0.0,
+        "min": 63.188,
+        "max": 63.188
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 4.875,
+        "iqr": 0.0,
+        "min": 4.875,
+        "max": 4.875
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.0043,
+        "iqr": 0.0,
+        "min": 0.0043,
+        "max": 0.0043
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 3690.0,
+        "iqr": 0.0,
+        "min": 3690.0,
+        "max": 3690.0
+      },
+      "text_preview": "The Mixture-of-Experts (MoE) approach allows for the combination of"
+    },
+    "olmoe_2_5bit_cache640_no_pf": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 1405.321,
+        "iqr": 232.977,
+        "min": 1146.299,
+        "max": 1612.253
+      },
+      "decode_ms": {
+        "n": 3,
+        "median": 2412.041,
+        "iqr": 599.8805,
+        "min": 2411.308,
+        "max": 3611.069
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 1405.914,
+        "iqr": 233.1665,
+        "min": 1146.875,
+        "max": 1613.208
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 7.877,
+        "iqr": 1.309,
+        "min": 5.262,
+        "max": 7.88
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 0.93,
+        "iqr": 0.0013,
+        "min": 0.9293,
+        "max": 0.932
+      },
+      "pinned_mb": {
+        "n": 3,
+        "median": 255.91,
+        "iqr": 0.0,
+        "min": 255.91,
+        "max": 255.91
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 639.773,
+        "iqr": 0.0,
+        "min": 639.773,
+        "max": 639.773
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 4.875,
+        "iqr": 0.0,
+        "min": 4.875,
+        "max": 4.875
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.447,
+        "iqr": 0.0,
+        "min": 0.447,
+        "max": 0.447
+      },
+      "prefetch_submitted": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 0.0,
+        "iqr": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "evictions": {
+        "n": 3,
+        "median": 1743.0,
+        "iqr": 0.0,
+        "min": 1743.0,
+        "max": 1743.0
+      },
+      "text_preview": "The Mixture-of-Experts (MoE) approach allows for the combination of"
+    }
+  },
+  "cli_moe_bench": {
+    "2.5bit": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 185.197,
+        "iqr": 15.5305,
+        "min": 183.066,
+        "max": 214.127
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 104.219,
+        "iqr": 8.6475,
+        "min": 102.489,
+        "max": 119.784
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 185.418,
+        "iqr": 15.533,
+        "min": 183.282,
+        "max": 214.348
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 30.113,
+        "iqr": 0.0,
+        "min": 30.113,
+        "max": 30.113
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 0.476,
+        "iqr": 0.0,
+        "min": 0.476,
+        "max": 0.476
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.8681,
+        "iqr": 0.0,
+        "min": 0.8681,
+        "max": 0.8681
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 26.0,
+        "iqr": 0.0,
+        "min": 26.0,
+        "max": 26.0
+      },
+      "peak_gpu_gib": {
+        "n": 3,
+        "median": 0.1271,
+        "iqr": 0.0009,
+        "min": 0.127,
+        "max": 0.1287
+      },
+      "qwen4_35b_budget": {
+        "model": "Qwen4-35B-A3B",
+        "n_layers": 40,
+        "n_routed_experts": 256,
+        "total_experts": 10240,
+        "experts_per_token": 8,
+        "bits": 2.5,
+        "group_size": 256,
+        "effective_bpw_hadamard": 2.6289,
+        "effective_bpw_q4_ref": 4.5,
+        "expert_mb_q4": 1.6875,
+        "expert_mb_hadamard": 0.9858,
+        "disk_archive_gb_q4": 16.875,
+        "disk_archive_gb_hadamard": 9.883,
+        "max_expert_cache_mb": 640.0,
+        "hot_experts_capacity_q4": 379,
+        "hot_experts_capacity_hadamard": 649,
+        "hot_experts_capacity_gain_pct": 71.24,
+        "active_experts_mb_per_layer_q4": 13.5,
+        "active_experts_mb_per_layer_hadamard": 7.887,
+        "estimated_working_set_gb": 2.166,
+        "fits_8gb_m2_budget_2_5gb": true
+      }
+    },
+    "3.0bit": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 225.534,
+        "iqr": 40.2475,
+        "min": 150.326,
+        "max": 230.821
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 142.763,
+        "iqr": 13.548,
+        "min": 116.622,
+        "max": 143.718
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 225.744,
+        "iqr": 40.231,
+        "min": 150.572,
+        "max": 231.034
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 36.621,
+        "iqr": 0.0,
+        "min": 36.621,
+        "max": 36.621
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 0.476,
+        "iqr": 0.0,
+        "min": 0.476,
+        "max": 0.476
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.8652,
+        "iqr": 0.0,
+        "min": 0.8652,
+        "max": 0.8652
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 25.0,
+        "iqr": 0.0,
+        "min": 25.0,
+        "max": 25.0
+      },
+      "peak_gpu_gib": {
+        "n": 3,
+        "median": 0.1329,
+        "iqr": 0.0063,
+        "min": 0.1206,
+        "max": 0.1332
+      },
+      "qwen4_35b_budget": {
+        "model": "Qwen4-35B-A3B",
+        "n_layers": 40,
+        "n_routed_experts": 256,
+        "total_experts": 10240,
+        "experts_per_token": 8,
+        "bits": 3.0,
+        "group_size": 256,
+        "effective_bpw_hadamard": 3.125,
+        "effective_bpw_q4_ref": 4.5,
+        "expert_mb_q4": 1.6875,
+        "expert_mb_hadamard": 1.1719,
+        "disk_archive_gb_q4": 16.875,
+        "disk_archive_gb_hadamard": 11.719,
+        "max_expert_cache_mb": 640.0,
+        "hot_experts_capacity_q4": 379,
+        "hot_experts_capacity_hadamard": 546,
+        "hot_experts_capacity_gain_pct": 44.06,
+        "active_experts_mb_per_layer_q4": 13.5,
+        "active_experts_mb_per_layer_hadamard": 9.375,
+        "estimated_working_set_gb": 2.166,
+        "fits_8gb_m2_budget_2_5gb": true
+      }
+    },
+    "4.0bit": {
+      "n_trials": 3,
+      "prefill_ms": {
+        "n": 3,
+        "median": 241.066,
+        "iqr": 42.227,
+        "min": 183.063,
+        "max": 267.517
+      },
+      "decode_tok_s": {
+        "n": 3,
+        "median": 112.373,
+        "iqr": 18.93,
+        "min": 101.42,
+        "max": 139.28
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 241.272,
+        "iqr": 42.2325,
+        "min": 183.269,
+        "max": 267.734
+      },
+      "resident_mb": {
+        "n": 3,
+        "median": 47.18,
+        "iqr": 0.0,
+        "min": 47.18,
+        "max": 47.18
+      },
+      "kv_cache_mb": {
+        "n": 3,
+        "median": 0.476,
+        "iqr": 0.0,
+        "min": 0.476,
+        "max": 0.476
+      },
+      "hit_rate": {
+        "n": 3,
+        "median": 0.8681,
+        "iqr": 0.0,
+        "min": 0.8681,
+        "max": 0.8681
+      },
+      "prefetch_hits": {
+        "n": 3,
+        "median": 26.0,
+        "iqr": 0.0,
+        "min": 26.0,
+        "max": 26.0
+      },
+      "peak_gpu_gib": {
+        "n": 3,
+        "median": 0.1399,
+        "iqr": 0.0126,
+        "min": 0.1329,
+        "max": 0.1581
+      },
+      "qwen4_35b_budget": {
+        "model": "Qwen4-35B-A3B",
+        "n_layers": 40,
+        "n_routed_experts": 256,
+        "total_experts": 10240,
+        "experts_per_token": 8,
+        "bits": 4.0,
+        "group_size": 256,
+        "effective_bpw_hadamard": 4.125,
+        "effective_bpw_q4_ref": 4.5,
+        "expert_mb_q4": 1.6875,
+        "expert_mb_hadamard": 1.5469,
+        "disk_archive_gb_q4": 16.875,
+        "disk_archive_gb_hadamard": 15.469,
+        "max_expert_cache_mb": 640.0,
+        "hot_experts_capacity_q4": 379,
+        "hot_experts_capacity_hadamard": 413,
+        "hot_experts_capacity_gain_pct": 8.97,
+        "active_experts_mb_per_layer_q4": 13.5,
+        "active_experts_mb_per_layer_hadamard": 12.375,
+        "estimated_working_set_gb": 2.166,
+        "fits_8gb_m2_budget_2_5gb": true
+      }
+    }
+  },
+  "max_peak_gpu_gib": 0.9469,
+  "under_2_50_gib_budget": true
+}

@@ -1,11 +1,11 @@
-# xFermat Technical White Paper (`v1.10.0`)
+# xFermat Technical White Paper (`v2.0.0`)
 
-**Algebraic Weight-and-KV Compression, Multi-Level `RadixPrefixKVTree` (`32K` Async Serving), Hybrid & Sparse MoE `mlx-lm` Plugin, and Hardware-Aware Dispatch on Apple Silicon & Pure-MLX CUDA Backends**
+**NVMe-to-Metal `.fermat-moe` Streaming, Algebraic Weight-and-KV Compression, Multi-Level `RadixPrefixKVTree` (`32K` Async Serving), Hybrid & Sparse MoE `mlx-lm` Plugin, and Hardware-Aware Dispatch on Apple Silicon & Pure-MLX CUDA Backends**
 
 - **Document ID:** `XF-WP-2026-20`
-- **Version:** `v1.10.0` (December 2026 — Minor Release: Generalized Depth ≥ 3 `RadixPrefixKVTree`, `ContinuousBatchEngine.submit_radix`, Hybrid `LFM2.5` `32K` Radix Serving & `fermat radix-bench` CLI)
-- **Hardware Reference:** `Apple Silicon Unified GPU (applegpu_g14g, 8 GB)` (`5.33 GB` max recommended working set, `mlx 0.32.4`, `mlx-lm 0.32.2`) + Cross-Backend `Tesla T4 15.36 GB` (`mlx[cuda] 0.32.5`)
-- **Verification Suite:** Automated Core unit and integration suites (`tests/test_*.py`), streamed $16,384 > D_{\text{max}}$ calibration tokens ($D_{\text{max}} \in [4864, 11008]$), full $301,680$-token `WikiText-2` test set (`0.5B`) + $65,504$-token test set (`1.1B`, `1.5B`, `3B`) at 2048–4096 context, token-level KLD ($n=1024$), 5-run / 3-run median $\pm$ IQR statistics, head-to-head `mlx-lm` baselines, and core public benchmark artifacts ([`benchmarks/v110_m2_hybrid_cli_results.json`](benchmarks/v110_m2_hybrid_cli_results.json), [`benchmarks/v110_m1_radix_32k_results.json`](benchmarks/v110_m1_radix_32k_results.json), [`benchmarks/v19_m2_hybrid_16k_results.json`](benchmarks/v19_m2_hybrid_16k_results.json), [`benchmarks/v150_head2head_mac.json`](benchmarks/v150_head2head_mac.json)). Per-version release history and historical artifacts are archived in [`CHANGELOG.md`](CHANGELOG.md) and git release tags.
+- **Version:** `v2.0.0` (December 2026 — Major Release: `.fermat-moe` NVMe-to-Metal MoE Streaming, Hot-Expert Residency Planner, PLE `Conv1d` Adapters, `generate_moe_streaming` & `xfermat moe-bench` CLI)
+- **Hardware Reference:** `Apple Silicon Unified GPU (applegpu_g14g, 8 GB)` (`5.33 GB` max recommended working set, `mlx 0.32.4`, `mlx-lm 0.32.2`) + Cross-Backend `Tesla T4 15.36 GB` (`mlx[cuda] 0.32.5`) + Verification `NVIDIA A100-SXM4-80GB` (`v20_35b_moe_colab.json`)
+- **Verification Suite:** Automated Core unit and integration suites (`tests/test_*.py`), streamed $16,384 > D_{\text{max}}$ calibration tokens ($D_{\text{max}} \in [4864, 11008]$), full $301,680$-token `WikiText-2` test set (`0.5B`) + $65,504$-token test set (`1.1B`, `1.5B`, `3B`), 40-layer `Qwen3.5-35B-A3B` `8,176`-token WT2 & `32K` Passkey (`A100`), real 16-layer `OLMoE-1B-7B` `.fermat-moe` `8 GB` M2 streaming (`0.9469 GiB` max peak GPU), and core public benchmark artifacts ([`benchmarks/v20_m2_moe_e2e_results.json`](benchmarks/v20_m2_moe_e2e_results.json), [`benchmarks/colab/v20_35b_moe_colab.json`](benchmarks/v20_35b_moe_colab.json), [`benchmarks/v110_m2_hybrid_cli_results.json`](benchmarks/v110_m2_hybrid_cli_results.json), [`benchmarks/v110_m1_radix_32k_results.json`](benchmarks/v110_m1_radix_32k_results.json), [`benchmarks/v150_head2head_mac.json`](benchmarks/v150_head2head_mac.json)). Per-version release history and historical artifacts are archived in [`CHANGELOG.md`](CHANGELOG.md) and git release tags.
 
 ---
 
@@ -36,6 +36,7 @@ Standard open-source quantization toolkits confront practitioners with severe co
 | **`Qwen2.5-3B` 8 GB Memory Recovery** | BF16: `5,886 MB` (~5.75 GiB > 5.33 GiB → OOM) | **`1,474 MB` (`10.42` PPL @ `29.1 tok/s`) / `1,193 MB` mixed (`56.9 tok/s`)** | **Unlocks 3B on 8 GB unified memory** cleanly |
 | **`16K` Context Mixed KIVI KV Cache** | FP16 `448.0 MB` (`16.0 bpw`) | **`88.6 MB` (`5.06×` smaller, `3.16 bpw`), `5/5` Passkey** | Holds 100% Passkey through 16K; decode parity at 8K (`43.3 vs 43.6 t/s`) |
 | **Real `0.5B` 3:1 Hybrid Conversion** | Student init: `129.96` PPL ($3 \times 256$ val) | **`14.46` final PPL (`0.575` KL, `6618 MB` peak)** | **-24.56% 8K KV cache** with near-teacher generation quality |
+| **`v2.0.0` MoE Streaming (`OLMoE-7B` & `35B`)** | Lookahead `prefetch_ahead=True`: `4.651 tok/s` (`OLMoE-7B`) / FP16 KV `706.41 MB` (`35B` `32K`) | **`7.877 tok/s` (`0.930 GiB`, `2.5b`) · `35B` `32K` KV `162.02 MB` (`4.36×`), WT2 `10.18`/`11.01` (`A100`)** | **`+69.4%` decode on `8 GB` M2 (`0.9469 GiB` max)**; `-52.83%` decode NVMe I/O on `8 GB` traces |
 
 ---
 
@@ -405,6 +406,15 @@ Live LLM evaluation performed using `Qwen/Qwen2.5-1.5B-Instruct` across context 
   - **`Qwen2.5-3B` `16K` Semantic Isolation Fix (`chunk=128`, `2.0989 GiB`):** **`doc_isolation_verified=True` (`4/4`)** and **`semantic_entity_isolation=True`**, with **`5.202 ± 0.279 s` LRU (`21.58×` vs `112.265 s` cold, `15.38 ± 0.76 tok/s`)**, **`5.094 s` reload (`22.04×`)**, **`123.48 MB` vs `2,307.94 MB` FP16 (`18.69×` KV)**, `4/4` exact, `4K FP16` `cos=0.989122` (`top1_match=True`), honest `exact_match_1lvl_vs_3lvl_prompt0=False`.
   - **Live Async CLI (`xfermat radix-bench --prefix-lens 1024,3072,4096 --async --threads 4 --batch-size 4 --max-cached-nodes 8 --max-tokens 16 --json`):** `LFM2.5-1.2B` **`23,662.32 ± 358.14 ms` (`11.79 tok/s`, `17.83×` KV, `0.9937 GiB` peak)**; `Qwen2.5-1.5B` **`36,518.12 ± 302.56 ms` (`7.64 tok/s`, `18.62×` KV, `1.0879 GiB` peak)**.
 
+### 4.10 Current Release (`v2.0.0`): NVMe-to-Metal `.fermat-moe` Streaming, Hot-Expert Residency & `Qwen4` / `Qwen3.5-35B-A3B` Verification
+
+- **Open `.fermat-moe` Format & Zero Page-Cache I/O (`src/fermat/moe_stream.py`):** Packs routed MoE expert weights (`2.5b` / `3.0b` / `4.0b` Hadamard-rotated affinity-quantized tiles) with 4 KiB-aligned page offsets and streams misses via raw `pread` + macOS `F_NOCACHE`, eliminating OS buffer bloat inside `8 GB` unified memory while pinning hot experts and managing remaining slots via a dynamic Metal LRU cache.
+- **Real `8 GB` Apple M2 End-to-End Verification (`benchmarks/v20_m2_moe_e2e_results.json`, `0.9469 GiB` Max Peak GPU):**
+  - `OLMoE-1B-7B-0125-Instruct` (`16` layers, `1,024` experts): packed `2.12 GB` (`2.5b`, `pack_workers=4` in `206.07 s`) and `2.52 GB` (`3.0b`). Teacher-forced 2-layer parity (`max_tokens=1`) achieves `0.96047` cosine (`top1=1`, `top5=4/5`) at `2.5b` and `0.97801` (`top1=1`, `top5=5/5`) at `3.0b` (`0.5514 GiB` peak).
+  - Full 16-layer `OLMoE-1B-7B` `2.5b` decode (`640 MB` hot cache, `prefetch_ahead=False`): **`7.877 ± 1.309 tok/s`** (`1,405.9 ms` TTFT, **`0.9300 GiB`** peak GPU, `44.7%` cache hit rate, `255.91 MB` pinned, `639.77 MB` resident, `4.875 MB` KV) — `+69.4%` vs `prefetch_ahead=True` (`4.651 tok/s`) and `+29.8%` vs `64 MB` evicting (`6.068 tok/s`).
+  - `Qwen4-35B` PLE `Conv1d` `(8192, 1, 4)` normalization (`4/4` layers verified), TurboQuant KV (`6.55×` at `512` ctx, `5.22×` at `4096` ctx @ `0.324 GiB`), and `xfermat moe-bench` CLI (`104.22–142.76 tok/s` synthetic; analytical `35B` `8 GB` footprint `2.166 GiB < 2.50 GiB`, `+71.24%` hot-expert capacity).
+- **Colab A100 40-Layer `Qwen3.5-35B-A3B` Verification (`benchmarks/colab/v20_35b_moe_colab.json`):** `32K` TurboQuant KV **`162.02 MB`** vs `706.41 MB` FP16 (**`4.36×`** via `ultra_1_85b`, **`3/3`** Passkey across `4K`/`16K`/`32K`); `16K` `.fkv` reopen **`125.12 ms`**; 40-layer WikiText-2 (`8,176` tok) **`10.1783`** (`3.0b`) and **`11.0102`** (`2.5b`, KL `0.1186`) vs `9.6298` (`4b`) and `12.2865` (`rtn_2bit`); `537,600` router trace events cut decode NVMe I/O **`-52.83%`** on `8 GB` and **`-96.07%`** on `16 GB`.
+
 ---
 
 ## 5. Honest Engineering Boundaries, Null Results & Autotuner Routing
@@ -423,39 +433,38 @@ xFermat establishes clear boundaries where specific optimizations do **not** pro
 9. **`v1.9.0` Async Coalescing & Hybrid Two-Level Boundaries:** On `Qwen2.5-1.5B 8K` multi-thread batched decode (`B=4`), interleaved thread batching scores `2/4` exact vs `B=1` (while holding `cos=0.997065` and `top1_match=True`), whereas `16K` (`1.5B`) and `12K`/`16K` (`3B`) achieve **`4/4`** exact parity on both cold & evicted `DocumentKVStore` reload inside `2.0192 GiB`. On hybrid `LFM2.5-1.2B`, store reload matches cold `4/4` across `8K`/`16K` with `doc_isolation_verified=True` and `cos=0.998922–0.999192`, while holding `3/4` exact vs `B=1` and `exact_match_1lvl_vs_2lvl_prompt0=False` at `16K` due to recurrent `ArraysCache` + `bfloat16` tie-flips.
 10. **`v1.10.0` Depth-3 Radix Equivalence & Short-Suffix Hybrid Isolation Boundaries:** Across depth-3 radix trees, discrete `KIVI 3.16 bpw` / `4-bit` rounding plus hybrid `ArraysCache` recurrence causes `top1_match_fp16_vs_3lvl=False` on `LFM2.5-1.2B` at `32K` (`cos=0.978025` vs `16K` `cos=0.986699` / `top1=True`), and `exact_match_1lvl_vs_3lvl_prompt0=False` on `Qwen2.5-3B` `16K` (`cos=0.989122`, `top1_match_4k_fp16=True`). On `LFM2.5-1.2B` `32K`, `doc_isolation_verified=True` (`4/4` distinct output sequences), while `semantic_entity_isolation=False` reflects 16-token raw untemplated continuation overlap where both `Qwen2.5-3B` `16K` (`chunk=128`) and `LFM2.5-1.2B` `16K` pass both token and semantic entity isolation (`True`).
 
+11. **Uncalibrated Single-Step MoE Lookahead Prefetch Slower Than Demand Paging (`v2.0.0`, Observed `v20_m2_moe_e2e_results.json`):** Single-step pre-attention router lookahead (`prefetch_ahead=True`) hits only `13.3–14.2%` on micro traces (`speedup_vs_cached_no_prefetch_x = 0.697`) and slows real 16-layer `OLMoE-1B-7B` `2.5b` decode (`4.651` vs `7.877 tok/s` with `prefetch_ahead=False`). Default M2 streaming sets `prefetch_ahead=False`; additionally, full `~18 GB` `Qwen3.5-35B-A3B` checkpoints were end-to-end verified on Colab A100 while local Mac SSD streaming ran end-to-end on `OLMoE-1B-7B`.
+
 ---
 
-## 6. Deployment Guide & CLI Usage (`v1.10.0`)
+## 6. Deployment Guide & CLI Usage (`v2.0.0`)
 
-xFermat Open Inference Runtime (`v1.10.0+`) is distributed on PyPI (`xfermat`) under **Apache License 2.0** alongside `xFermat Studio Pro` & `Private Document Appliance`:
+xFermat Open Inference Runtime (`v2.0.0+`) is distributed on PyPI (`xfermat`) under **Apache License 2.0** alongside `xFermat Studio Pro` & `Private Document Appliance`:
 
 ```bash
 # Install xFermat Apache-2.0 Open Runtime with LLM streaming & mlx-lm plugin support
 pip install "xfermat[llm]"
 
-# Verify GPU kernels / pure-MLX fallbacks, single, chained, and radix prefix concurrency & Labs
+# Verify GPU kernels / pure-MLX fallbacks, radix prefix concurrency & MoE NVMe streaming
 xfermat info
 xfermat bench --json
 xfermat shared-bench --batch-size 4 --threads 4 --json
 xfermat chain-bench --mode two-level --async --threads 4 --batch-size 4 --sys-len 512 --doc-len 1024 --max-cached-bytes-mb 12 --json
 xfermat radix-bench --prefix-lens 1024,3072,4096 --async --threads 4 --batch-size 4 --max-cached-nodes 8 --json
+xfermat moe-bench --bits 2.5 --cache-mb 128 --json
 
 # Run local model with fused 4-bit or 3.16-bit KIVI KV cache & 512-tok chunked prefill
 xfermat run Qwen/Qwen2.5-1.5B-Instruct --kv-bits 4 --prefill-chunk-size 512 --prompt "Explain Fermat's principle of least time."
 
-# Serve arbitrary-depth radix prefix paths sharing ancestor KV once via ContinuousBatchEngine.submit_radix
+# Pack & stream a real MoE checkpoint from NVMe SSD (F_NOCACHE) into 8 GB Metal hot cache
 python -c '
 import mlx_lm
-from fermat import ContinuousBatchEngine, DocumentKVStore
-model, tok = mlx_lm.load("mlx-community/Qwen2.5-1.5B-Instruct-4bit")
-store = DocumentKVStore()
-with ContinuousBatchEngine(model, store=store, max_cached_bytes_mb=120.0, max_cached_nodes=8) as eng:
-    fut = eng.submit_radix(
-        [tok.encode("Corporate policy ..."), tok.encode("NDA Annex ..."), tok.encode("Clause 4 ...")],
-        tok.encode("Summarize key risks."),
-        max_tokens=64, segment_keys=["tenant-v1", "nda-2026", "clause-4"],
-    )
-    print(tok.decode(fut.result().tokens))
+from fermat import convert_and_attach_moe_streaming, generate_moe_streaming
+model, tok = mlx_lm.load("mlx-community/OLMoE-1B-7B-0125-Instruct-4bit")
+handle = convert_and_attach_moe_streaming(model, "./olmoe-2.5b.fermat-moe", bits=2.5, group_size=256, max_resident_mb=640.0, prefetch_ahead=False)
+out = generate_moe_streaming(model, tok, "Summarize key risks.", handle=handle, max_tokens=64)
+print(out.text)
+handle.close()
 '
 ```
 

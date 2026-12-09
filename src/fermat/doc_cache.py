@@ -56,6 +56,7 @@ __all__ = [
     "read_safetensors_bytes",
     "restore_prompt_cache",
     "snapshot_prompt_cache",
+    "split_prompt_cache",
     "validate_key",
     "write_safetensors_bytes",
 ]
@@ -692,6 +693,46 @@ def restore_prompt_cache(
     return out
 
 
+def split_prompt_cache(
+    cache: Sequence[Any],
+    split_index: int,
+    *,
+    flush_residual: bool = True,
+) -> tuple[list[Any], list[Any]]:
+    """Split a pure-KIVI ``batch_size=1`` prompt cache at ``split_index`` without re-prefilling.
+
+    Splits every :class:`fermat.kv_quant.FermatKIVICache` / ``QuantizedKVCache`` layer cleanly via
+    :func:`fermat.kv_quant.split_kivi_cache_segment`, preserving ``None`` layer placeholders.
+    Raises :class:`DocCacheError` if any layer stores causal non-KIVI state (``ArraysCache``,
+    ``RotatingKVCache``, ``CacheList``), since recurrent state requires causal model re-prefill.
+    """
+    idx = int(split_index)
+    if idx < 1:
+        raise DocCacheError(f"split_index must be >= 1, got {split_index}")
+    from fermat.kv_quant import split_kivi_cache_segment  # lazy: imports mlx
+
+    left_layers: list[Any] = []
+    right_layers: list[Any] = []
+    for i, entry in enumerate(cache):
+        if entry is None:
+            left_layers.append(None)
+            right_layers.append(None)
+            continue
+        _, core = _kivi_core(entry)
+        if core is None:
+            raise DocCacheError(
+                f"layer {i}: cannot offline-split non-KIVI cache of type {type(entry).__name__!r}; "
+                "recurrent/sliding states require causal model re-prefill"
+            )
+        try:
+            l_seg, r_seg = split_kivi_cache_segment(entry, idx, flush_residual=flush_residual)
+        except ValueError as exc:
+            raise DocCacheError(f"layer {i}: {exc}") from exc
+        left_layers.append(l_seg)
+        right_layers.append(r_seg)
+    return left_layers, right_layers
+
+
 # --------------------------------------------------------------------------------------------------
 # Store
 # --------------------------------------------------------------------------------------------------
@@ -1143,6 +1184,37 @@ class DocumentKVStore:
             attach_fused_decode=attach_fused_decode,
             flush_residual=flush_residual,
         )
+
+    def split_prompt_cache(
+        self,
+        src_key: str,
+        split_index: int,
+        *,
+        left_key: Optional[str] = None,
+        right_key: Optional[str] = None,
+        flush_residual: bool = True,
+        metadata: Optional[Mapping[str, str]] = None,
+        delete_source: bool = False,
+        fermat_factory: Optional[Callable[[str, Mapping[str, Any]], Any]] = None,
+    ) -> tuple[list[Any], list[Any]]:
+        """Load stored pure-KIVI snapshot ``src_key``, split at ``split_index``, and persist branches.
+
+        Enables Sparse MoE and dense KIVI radix branches (``OLMoE``, ``Qwen3-30B-A3B``, ``Qwen2.5``)
+        to split an already-persisted `.safetensors` prefix snapshot directly on disk without loading
+        full model weights.
+        """
+        src_cache = self.load_prompt_cache(src_key, backend="mlx", fermat_factory=fermat_factory)
+        if src_cache is None:
+            raise DocCacheError(f"prompt cache entry not found for key {src_key!r}")
+        left_layers, right_layers = split_prompt_cache(src_cache, split_index, flush_residual=flush_residual)
+        del src_cache
+        if left_key is not None:
+            self.save_prompt_cache(left_key, left_layers, metadata=metadata, flush_residual=flush_residual)
+        if right_key is not None:
+            self.save_prompt_cache(right_key, right_layers, metadata=metadata, flush_residual=flush_residual)
+        if delete_source:
+            self.delete(src_key)
+        return left_layers, right_layers
 
     def delete(self, key: str) -> bool:
         """Remove ``key``; returns ``True`` if an entry was deleted."""
