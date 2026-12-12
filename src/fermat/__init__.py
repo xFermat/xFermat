@@ -1,4 +1,4 @@
-"""xFermat Open Runtime (`v2.0.0`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
+"""xFermat Open Runtime (`v2.1.0`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
 
 Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE): free for personal,
 academic, and internal corporate evaluation and use.
@@ -95,6 +95,7 @@ from fermat.moe_stream import (
     OfflineMoETransformer,
     PackedHadamardMatrix,
     StreamingMoEHandle,
+    StreamingNGramTable,
     StreamingSwitchGLU,
     build_offline_moe_transformer,
     convert_and_attach_moe_streaming,
@@ -112,9 +113,11 @@ from fermat.moe_stream import (
     inspect_moe_safetensors_dir,
     normalize_ple_conv1d_weight,
     pack_expert_weights,
+    prefill_moe_layer_major,
     quantize_weight_hadamard,
     read_safetensors_header,
     read_safetensors_tensor,
+    reorder_archive_by_coactivation,
     serialize_expert_payload,
 )
 from fermat.persistence import load_compressed_model, save_compressed_model
@@ -136,7 +139,7 @@ from fermat.structured import (
 )
 from fermat.ternary import OzakiHadamardTernaryLinear
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "CRTModularGEMM",
@@ -187,6 +190,7 @@ __all__ = [
     "SharedPrefixKVCache",
     "SharedPrefixSlotScheduler",
     "StreamingMoEHandle",
+    "StreamingNGramTable",
     "StreamingSwitchGLU",
     "WinogradConv2d",
     "alphaevolve_4x4_complex_matmul",
@@ -240,12 +244,14 @@ __all__ = [
     "merge_flash_lse",
     "normalize_ple_conv1d_weight",
     "pack_expert_weights",
+    "prefill_moe_layer_major",
     "prefill_prefix_segment",
     "quantize_weight_hadamard",
     "read_safetensors_bytes",
     "read_safetensors_header",
     "read_safetensors_tensor",
     "register_quantized_matmul",
+    "reorder_archive_by_coactivation",
     "restore_prompt_cache",
     "save_compressed_model",
     "score_kvtuner_layer_sensitivities",

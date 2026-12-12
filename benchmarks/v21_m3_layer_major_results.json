@@ -1,0 +1,343 @@
+{
+  "benchmark": "v2.1-M3 Layer-Major Prefill & Shared Gate/Up Seed (8 GB M2)",
+  "model": "Qwen4-35B-A3B-2.5bit-moe",
+  "load_s": 5.487,
+  "pinned_mb": 1546.7,
+  "cache_cap_mb": 448.0,
+  "max_tokens": 64,
+  "vm_swapusage_before_mb": {
+    "total": 9216.0,
+    "used": 7999.19,
+    "free": 1216.81
+  },
+  "vm_swapusage_after_mb": {
+    "total": 11264.0,
+    "used": 9933.62,
+    "free": 1330.38
+  },
+  "vm_swap_used_delta_mb": 1934.43,
+  "max_peak_gpu_gb": 2.45,
+  "under_2_50_gb_budget": true,
+  "comparison_pdf_3k": {
+    "ttft_speedup_x": 2.23,
+    "ssd_read_reduction_pct": 59.27,
+    "cold_sync_load_reduction_pct": -1.8
+  },
+  "cases": {
+    "short_exact_top8": {
+      "summary": {
+        "n_trials": 3,
+        "decode_tps": {
+          "n": 3,
+          "median": 4.8,
+          "iqr": 0.5,
+          "min": 4.4,
+          "max": 5.4
+        },
+        "prefill_tps": {
+          "n": 3,
+          "median": 10.6,
+          "iqr": 1.25,
+          "min": 8.7,
+          "max": 11.2
+        },
+        "ttft_ms": {
+          "n": 3,
+          "median": 4731.7,
+          "iqr": 623.75,
+          "min": 4472.4,
+          "max": 5719.9
+        },
+        "peak_gb": {
+          "n": 3,
+          "median": 2.204,
+          "iqr": 0.001,
+          "min": 2.202,
+          "max": 2.204
+        },
+        "cold_sync_loads": {
+          "n": 3,
+          "median": 10807.0,
+          "iqr": 542.0,
+          "min": 10541.0,
+          "max": 11625.0
+        },
+        "reader_calls": {
+          "n": 3,
+          "median": 13035.0,
+          "iqr": 514.0,
+          "min": 12801.0,
+          "max": 13829.0
+        },
+        "ssd_read_gib": {
+          "n": 3,
+          "median": 14.0038,
+          "iqr": 0.5221,
+          "min": 13.7476,
+          "max": 14.7918
+        },
+        "trial_hit_rate": {
+          "n": 3,
+          "median": 0.4074,
+          "iqr": 0.0221,
+          "min": 0.374,
+          "max": 0.4182
+        },
+        "wall_s": {
+          "n": 3,
+          "median": 17.754,
+          "iqr": 1.767,
+          "min": 16.712,
+          "max": 20.246
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 20.246,
+          "decode_tps": 4.4,
+          "prefill_tps": 8.7,
+          "ttft_ms": 5719.9,
+          "peak_gb": 2.202,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 10541,
+          "reader_calls": 12801,
+          "ssd_read_gib": 13.7476,
+          "trial_hit_rate": 0.4182,
+          "text_preview": "# Binomial Coefficients: The Bridge Between Pascal's Triangle, Finite Differences, and Interpolation\n\nThe core link is this: **the $k$-th finite difference of a degree-$n$ polynomi"
+        },
+        {
+          "trial": 2,
+          "wall_s": 16.712,
+          "decode_tps": 5.4,
+          "prefill_tps": 10.6,
+          "ttft_ms": 4731.7,
+          "peak_gb": 2.204,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 10807,
+          "reader_calls": 13035,
+          "ssd_read_gib": 14.0038,
+          "trial_hit_rate": 0.4074,
+          "text_preview": "# Pascal's Triangle, Finite Differences, and Polynomial Interpolation\n\n## The Core Connection\n\nPascal's triangle encodes the binomial coefficients $\\binom{n}{k}$, which are exactly"
+        },
+        {
+          "trial": 3,
+          "wall_s": 17.754,
+          "decode_tps": 4.8,
+          "prefill_tps": 11.2,
+          "ttft_ms": 4472.4,
+          "peak_gb": 2.204,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 11625,
+          "reader_calls": 13829,
+          "ssd_read_gib": 14.7918,
+          "trial_hit_rate": 0.374,
+          "text_preview": "# Pascal's Triangle, Finite Differences, and Polynomial Interpolation\n\n## The Core Connection\n\nPascal's triangle encodes the coefficients that appear in finite difference operators"
+        }
+      ]
+    },
+    "pdf_3k_chunked_512": {
+      "summary": {
+        "n_trials": 1,
+        "decode_tps": {
+          "n": 1,
+          "median": 4.5,
+          "iqr": 0.0,
+          "min": 4.5,
+          "max": 4.5
+        },
+        "prefill_tps": {
+          "n": 1,
+          "median": 64.9,
+          "iqr": 0.0,
+          "min": 64.9,
+          "max": 64.9
+        },
+        "ttft_ms": {
+          "n": 1,
+          "median": 55107.8,
+          "iqr": 0.0,
+          "min": 55107.8,
+          "max": 55107.8
+        },
+        "peak_gb": {
+          "n": 1,
+          "median": 2.45,
+          "iqr": 0.0,
+          "min": 2.45,
+          "max": 2.45
+        },
+        "cold_sync_loads": {
+          "n": 1,
+          "median": 11420.0,
+          "iqr": 0.0,
+          "min": 11420.0,
+          "max": 11420.0
+        },
+        "reader_calls": {
+          "n": 1,
+          "median": 28741.0,
+          "iqr": 0.0,
+          "min": 28741.0,
+          "max": 28741.0
+        },
+        "ssd_read_gib": {
+          "n": 1,
+          "median": 45.9605,
+          "iqr": 0.0,
+          "min": 45.9605,
+          "max": 45.9605
+        },
+        "trial_hit_rate": {
+          "n": 1,
+          "median": 0.1846,
+          "iqr": 0.0,
+          "min": 0.1846,
+          "max": 0.1846
+        },
+        "wall_s": {
+          "n": 1,
+          "median": 69.394,
+          "iqr": 0.0,
+          "min": 69.394,
+          "max": 69.394
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 69.394,
+          "decode_tps": 4.5,
+          "prefill_tps": 64.9,
+          "ttft_ms": 55107.8,
+          "peak_gb": 2.45,
+          "prompt_tokens": 3576,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 11420,
+          "reader_calls": 28741,
+          "ssd_read_gib": 45.9605,
+          "trial_hit_rate": 0.1846,
+          "text_preview": "# Analysis of the Mathematical Note\n\n## Core Hypothesis\n\nThe document's central claim is that **integer exponentiation** (as in $x^n + y^n = z^n$) can be reformulated as a problem "
+        }
+      ]
+    },
+    "pdf_3k_layer_major": {
+      "summary": {
+        "n_trials": 3,
+        "decode_tps": {
+          "n": 3,
+          "median": 4.6,
+          "iqr": 0.35,
+          "min": 4.2,
+          "max": 4.9
+        },
+        "prefill_tps": {
+          "n": 3,
+          "median": 144.7,
+          "iqr": 0.9,
+          "min": 143.2,
+          "max": 145.0
+        },
+        "ttft_ms": {
+          "n": 3,
+          "median": 24716.1,
+          "iqr": 154.65,
+          "min": 24670.2,
+          "max": 24979.5
+        },
+        "peak_gb": {
+          "n": 3,
+          "median": 2.375,
+          "iqr": 0.0005,
+          "min": 2.374,
+          "max": 2.375
+        },
+        "cold_sync_loads": {
+          "n": 3,
+          "median": 11626.0,
+          "iqr": 228.5,
+          "min": 11277.0,
+          "max": 11734.0
+        },
+        "reader_calls": {
+          "n": 3,
+          "median": 14723.0,
+          "iqr": 231.5,
+          "min": 14411.0,
+          "max": 14874.0
+        },
+        "ssd_read_gib": {
+          "n": 3,
+          "median": 18.721,
+          "iqr": 0.2176,
+          "min": 18.3896,
+          "max": 18.8249
+        },
+        "trial_hit_rate": {
+          "n": 3,
+          "median": 0.3208,
+          "iqr": 0.008,
+          "min": 0.317,
+          "max": 0.3329
+        },
+        "wall_s": {
+          "n": 3,
+          "median": 38.973,
+          "iqr": 1.066,
+          "min": 37.737,
+          "max": 39.869
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 39.869,
+          "decode_tps": 4.2,
+          "prefill_tps": 145.0,
+          "ttft_ms": 24670.2,
+          "peak_gb": 2.374,
+          "prompt_tokens": 3576,
+          "moe_layer_major_prefill": true,
+          "cold_sync_loads": 11277,
+          "reader_calls": 14411,
+          "ssd_read_gib": 18.3896,
+          "trial_hit_rate": 0.3329,
+          "text_preview": "# Analysis of the Mathematical Document\n\n## Overview\n\nThe text (repeated identically throughout, which is itself notable) describes a framework that attempts to connect **Fermat-st"
+        },
+        {
+          "trial": 2,
+          "wall_s": 37.737,
+          "decode_tps": 4.9,
+          "prefill_tps": 144.7,
+          "ttft_ms": 24716.1,
+          "peak_gb": 2.375,
+          "prompt_tokens": 3576,
+          "moe_layer_major_prefill": true,
+          "cold_sync_loads": 11734,
+          "reader_calls": 14874,
+          "ssd_read_gib": 18.8249,
+          "trial_hit_rate": 0.317,
+          "text_preview": "# Analysis of the Mathematical Document\n\n## The Core Hypothesis\n\nThe document's central claim is that **integer exponentiation can be reformulated as a linear-algebraic operation**"
+        },
+        {
+          "trial": 3,
+          "wall_s": 38.973,
+          "decode_tps": 4.6,
+          "prefill_tps": 143.2,
+          "ttft_ms": 24979.5,
+          "peak_gb": 2.375,
+          "prompt_tokens": 3576,
+          "moe_layer_major_prefill": true,
+          "cold_sync_loads": 11626,
+          "reader_calls": 14723,
+          "ssd_read_gib": 18.721,
+          "trial_hit_rate": 0.3208,
+          "text_preview": "## Analysis of the Document\n\n### Core Hypothesis\n\nThe central claim is that **integer exponentiation** \u2014 specifically expressions of the form $x^n + y^n = z^n$ \u2014 can be reformulate"
+        }
+      ]
+    }
+  }
+}

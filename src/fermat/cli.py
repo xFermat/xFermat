@@ -304,12 +304,18 @@ def _build_offline_shared_bench_model(vocab: int = 128, d_model: int = 128, n_la
             self.args = type("_Args", (), {"vocab_size": vocab, "model_type": "qwen2"})()
 
         def __call__(self, inputs: mx.array, cache: Any = None) -> mx.array:
-            from mlx_lm.models.base import create_attention_mask
+            try:
+                from mlx_lm.layers.attention import create_attention_mask
+            except ImportError:
+                try:
+                    from mlx_lm.models.base import create_attention_mask
+                except ImportError:
+                    create_attention_mask = None
 
             h = self.embed_tokens(inputs)
             if cache is None:
                 cache = [None] * len(self.layers)
-            mask = create_attention_mask(h, cache[0])
+            mask = create_attention_mask(h, cache[0]) if create_attention_mask is not None else ("causal" if h.shape[1] > 1 else None)
             for lyr, c in zip(self.layers, cache):
                 h = lyr(h, mask=mask, cache=c)
             return self.lm_head(h)
@@ -1024,7 +1030,7 @@ def _cmd_moe_bench(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v2.0.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v2.1.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="Show version, device, bundled tensor status, and pillars.")

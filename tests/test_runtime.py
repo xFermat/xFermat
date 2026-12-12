@@ -1,4 +1,4 @@
-"""Verification suite for the xFermat v2.0.0 Open Runtime package (excludes private compiler IP)."""
+"""Verification suite for the xFermat v2.1.0 Open Runtime package (excludes private compiler IP)."""
 
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def test_hadamard_persistence_roundtrip(tmp_path: Path) -> None:
 
 
 def test_structured_ssd_conv_and_cli() -> None:
-    assert __version__ == "2.0.0"
+    assert __version__ == "2.1.0"
     assert kronecker_hadamard_factor(1536) == (12, 128)
     gate = mx.random.normal((2, 256)).astype(mx.float16)
     up = mx.random.normal((2, 256)).astype(mx.float16)

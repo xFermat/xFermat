@@ -75,7 +75,7 @@ _DTYPE_NAMES: dict[mx.Dtype, str] = {
 }
 _NAME_TO_DTYPE: dict[str, mx.Dtype] = {v: k for k, v in _DTYPE_NAMES.items()}
 
-_FERMAT_VERSION = "2.0.0"
+_FERMAT_VERSION = "2.1.0"
 _SHARD_MAX_BYTES = 4 * 1024**3
 
 

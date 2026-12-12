@@ -39,6 +39,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
+import weakref
 import zlib
 
 import numpy as np
@@ -46,8 +47,10 @@ import numpy as np
 _FERMAT_MOE_MAGIC = b"FMTE"
 _FERMAT_MOE_VERSION = 1
 _HEADER_STRUCT = struct.Struct("<4sIIIIQQI")  # magic, ver, align, n_layers, n_experts, toc_off, toc_len, hdr_crc
+_PACKED_BIN_MAGIC = b"\xfeFM1"
+_PACKED_BIN_STRUCT = struct.Struct("<4sIIIIIIIIII")
 _PAGE_ALIGN = 4096
-_SUPPORTED_BITS = (2.5, 3.0, 4.0)
+_SUPPORTED_BITS = (2.0, 2.5, 3.0, 4.0)
 _PROJ_ORDER = ("gate_proj", "up_proj", "down_proj")
 _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
 
@@ -67,12 +70,22 @@ _SAFETENSORS_DTYPE_INFO: dict[str, tuple[Optional[np.dtype], int]] = {
     "F64": (np.dtype("<f8"), 8),
 }
 
-_METAL_SIGN_CACHE: dict[tuple[int, int], Any] = {}
-_METAL_SHAPE3_CACHE: dict[tuple[int, int, int], Any] = {}
+_METAL_SIGN_CACHE: OrderedDict[tuple[int, int], Any] = OrderedDict()
+_METAL_SHAPE3_CACHE: OrderedDict[tuple[int, int, int], Any] = OrderedDict()
+_METAL_SIGN_LOCK = threading.Lock()
+_METAL_SIGN_CACHE_MAX = 2048
 _METAL_GEMV_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
+_METAL_GATE_UP_KERNEL_CACHE: dict[tuple[int, int, int], Any] = {}
 _METAL_DEQUANT_KERNEL_CACHE: dict[tuple[int, int], Any] = {}
 _METAL_ZERO_U8_CACHE: Optional[Any] = None
 _METAL_ZERO_U32_CACHE: Optional[Any] = None
+_STRUCTURED_FAST_FNS: Optional[tuple[Any, Any]] = None
+_HC_LOOKAHEAD_HOOKS: dict[int, tuple[weakref.ref[Any], Any, Any, Any, int]] = {}
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint32)
+
+
+class MoEStreamingCancelled(RuntimeError):
+    """Raised when an active `.fermat-moe` prefill or decode step is aborted via `cancel_event`."""
 
 
 @dataclass(frozen=True)
@@ -319,7 +332,7 @@ def _choose_block_dim(cols: int) -> int:
 
 def _rademacher_signs(dim: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
-    return rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=(int(dim),))
+    return ((rng.integers(0, 2, size=(int(dim),), dtype=np.int64) << 1) - 1).astype(np.float32)
 
 
 def _fwht_blocks(x: np.ndarray, block_dim: int) -> np.ndarray:
@@ -423,6 +436,28 @@ def _unpack_group_bitmask(bitmask: bytes, n_groups: int) -> np.ndarray:
     return np.unpackbits(raw, bitorder="little")[:n_groups].astype(bool)
 
 
+def _build_hi_mask_and_prefix(hi_bitmask: bytes, n_groups_total: int) -> tuple[np.ndarray, np.ndarray]:
+    n_grp = int(n_groups_total)
+    n_words = (n_grp + 31) // 32
+    if n_words <= 0:
+        z = np.zeros(0, dtype=np.uint32)
+        return z, z
+    padded_bytes = np.zeros(n_words * 4, dtype=np.uint8)
+    if hi_bitmask:
+        src_bytes = np.frombuffer(hi_bitmask, dtype=np.uint8)
+        copy_len = min(len(src_bytes), (n_grp + 7) // 8, len(padded_bytes))
+        padded_bytes[:copy_len] = src_bytes[:copy_len]
+    words_view = padded_bytes.view("<u4").reshape(-1)
+    rem = n_grp & 31
+    if rem:
+        words_view[-1] &= np.uint32((1 << rem) - 1)
+    counts = _POPCOUNT_LUT[padded_bytes].reshape(n_words, 4).sum(axis=1, dtype=np.uint32)
+    prefix = np.zeros(n_words, dtype=np.uint32)
+    if n_words > 1:
+        prefix[1:] = np.cumsum(counts[:-1], dtype=np.uint32)
+    return np.ascontiguousarray(words_view, dtype=np.uint32).copy(), prefix
+
+
 @dataclass(frozen=True)
 class PackedHadamardMatrix:
     """Packed 2.5/3/4-bit Hadamard weight matrix payload using compact 1-bit group bitmask."""
@@ -438,6 +473,8 @@ class PackedHadamardMatrix:
     mins: np.ndarray  # float16 shape (n_groups_total,)
     hi_packed: bytes
     lo_packed: bytes
+    hi_mask_u32: Optional[np.ndarray] = None
+    prefix_hi: Optional[np.ndarray] = None
 
     @property
     def hi_indices(self) -> np.ndarray:
@@ -610,7 +647,31 @@ def dequantize_weight_hadamard(packed: PackedHadamardMatrix, *, dtype: np.dtype 
     return w_inv.astype(dtype, copy=False)
 
 
-def _serialize_packed_matrix(p: PackedHadamardMatrix) -> bytes:
+def _serialize_packed_matrix(p: PackedHadamardMatrix, *, binary_header: bool = True) -> bytes:
+    if binary_header:
+        hdr = _PACKED_BIN_STRUCT.pack(
+            _PACKED_BIN_MAGIC,
+            int(p.shape[0]),
+            int(p.shape[1]),
+            int(round(float(p.bits) * 10.0)),
+            int(p.group_size),
+            int(p.block_dim),
+            int(p.seed) & 0xFFFFFFFF,
+            int(p.n_groups_total),
+            len(p.hi_bitmask),
+            len(p.hi_packed),
+            len(p.lo_packed),
+        )
+        chunks = [
+            hdr,
+            p.hi_bitmask,
+            p.scales.astype("<f2", copy=False).tobytes(),
+            p.mins.astype("<f2", copy=False).tobytes(),
+            p.hi_packed,
+            p.lo_packed,
+        ]
+        return b"".join(chunks)
+
     meta = {
         "shape": [int(p.shape[0]), int(p.shape[1])],
         "bits": float(p.bits),
@@ -637,6 +698,52 @@ def _serialize_packed_matrix(p: PackedHadamardMatrix) -> bytes:
 
 def _deserialize_packed_matrix(buf: bytes | memoryview) -> PackedHadamardMatrix:
     mv = memoryview(buf)
+    if len(mv) >= _PACKED_BIN_STRUCT.size and bytes(mv[:4]) == _PACKED_BIN_MAGIC:
+        (
+            _magic,
+            out_dim,
+            in_dim,
+            bits_x10,
+            group_size,
+            block_dim,
+            seed_u32,
+            n_grp,
+            bm_len,
+            hi_len,
+            lo_len,
+        ) = _PACKED_BIN_STRUCT.unpack_from(mv, 0)
+        expected_len = _PACKED_BIN_STRUCT.size + bm_len + (4 * n_grp) + hi_len + lo_len
+        if len(mv) == expected_len:
+            pos = _PACKED_BIN_STRUCT.size
+            hi_bitmask = bytes(mv[pos : pos + bm_len]) if bm_len > 0 else b""
+            pos += bm_len
+            scales = np.frombuffer(mv[pos : pos + 2 * n_grp], dtype="<f2").copy()
+            pos += 2 * n_grp
+            mins = np.frombuffer(mv[pos : pos + 2 * n_grp], dtype="<f2").copy()
+            pos += 2 * n_grp
+            hi_packed = bytes(mv[pos : pos + hi_len]) if hi_len > 0 else b""
+            pos += hi_len
+            lo_packed = bytes(mv[pos : pos + lo_len]) if lo_len > 0 else b""
+            bits_val = float(bits_x10) / 10.0
+            hi_mask_u32, prefix_hi = (
+                _build_hi_mask_and_prefix(hi_bitmask, n_grp) if bits_val == 2.5 else (None, None)
+            )
+            return PackedHadamardMatrix(
+                shape=(int(out_dim), int(in_dim)),
+                bits=bits_val,
+                group_size=int(group_size),
+                block_dim=int(block_dim),
+                seed=int(seed_u32),
+                n_groups_total=int(n_grp),
+                hi_bitmask=hi_bitmask,
+                scales=scales,
+                mins=mins,
+                hi_packed=hi_packed,
+                lo_packed=lo_packed,
+                hi_mask_u32=hi_mask_u32,
+                prefix_hi=prefix_hi,
+            )
+
     pos = 0
     (meta_len,) = struct.unpack_from("<I", mv, pos)
     pos += 4
@@ -649,7 +756,7 @@ def _deserialize_packed_matrix(buf: bytes | memoryview) -> PackedHadamardMatrix:
 
     if "bm_len" in meta:
         bm_len = int(meta["bm_len"])
-        hi_bitmask = bytes(mv[pos : pos + bm_len])
+        hi_bitmask = bytes(mv[pos : pos + bm_len]) if bm_len > 0 else b""
         pos += bm_len
     else:
         n_hi = int(meta.get("n_hi", 0))
@@ -668,13 +775,15 @@ def _deserialize_packed_matrix(buf: bytes | memoryview) -> PackedHadamardMatrix:
     pos += 2 * n_grp
     mins = np.frombuffer(mv[pos : pos + 2 * n_grp], dtype="<f2").copy()
     pos += 2 * n_grp
-    hi_packed = bytes(mv[pos : pos + hi_len])
+    hi_packed = bytes(mv[pos : pos + hi_len]) if hi_len > 0 else b""
     pos += hi_len
-    lo_packed = bytes(mv[pos : pos + lo_len])
+    lo_packed = bytes(mv[pos : pos + lo_len]) if lo_len > 0 else b""
 
+    bits_val = float(meta["bits"])
+    hi_mask_u32, prefix_hi = _build_hi_mask_and_prefix(hi_bitmask, n_grp) if bits_val == 2.5 else (None, None)
     return PackedHadamardMatrix(
         shape=(int(meta["shape"][0]), int(meta["shape"][1])),
-        bits=float(meta["bits"]),
+        bits=bits_val,
         group_size=int(meta["group_size"]),
         block_dim=int(meta["block_dim"]),
         seed=int(meta["seed"]),
@@ -684,6 +793,8 @@ def _deserialize_packed_matrix(buf: bytes | memoryview) -> PackedHadamardMatrix:
         mins=mins,
         hi_packed=hi_packed,
         lo_packed=lo_packed,
+        hi_mask_u32=hi_mask_u32,
+        prefix_hi=prefix_hi,
     )
 
 
@@ -702,107 +813,160 @@ def _get_rht_signs_mlx(dim: int, seed: int) -> Any:
     import mlx.core as mx
 
     key = (int(dim), int(seed) & 0xFFFFFFFF)
-    arr = _METAL_SIGN_CACHE.get(key)
-    if arr is None:
-        arr = mx.array(_rademacher_signs(key[0], key[1]))
-        mx.eval(arr)
-        if len(_METAL_SIGN_CACHE) >= 256:
-            _METAL_SIGN_CACHE.clear()
-        _METAL_SIGN_CACHE[key] = arr
-    return arr
+    with _METAL_SIGN_LOCK:
+        arr = _METAL_SIGN_CACHE.get(key)
+        if arr is not None:
+            _METAL_SIGN_CACHE.move_to_end(key, last=True)
+            return arr
+    arr_np = _rademacher_signs(key[0], key[1])
+    arr_new = mx.array(arr_np)
+    with _METAL_SIGN_LOCK:
+        existing = _METAL_SIGN_CACHE.get(key)
+        if existing is not None:
+            _METAL_SIGN_CACHE.move_to_end(key, last=True)
+            return existing
+        _METAL_SIGN_CACHE[key] = arr_new
+        _METAL_SIGN_CACHE.move_to_end(key, last=True)
+        while len(_METAL_SIGN_CACHE) > _METAL_SIGN_CACHE_MAX:
+            _METAL_SIGN_CACHE.popitem(last=False)
+    return arr_new
 
 
 def _get_metal_shape3(m_rows: int, out_dim: int, in_dim: int) -> Any:
     import mlx.core as mx
 
     key = (int(m_rows), int(out_dim), int(in_dim))
-    arr = _METAL_SHAPE3_CACHE.get(key)
-    if arr is None:
-        arr = mx.array([key[0], key[1], key[2]], dtype=mx.uint32)
-        mx.eval(arr)
-        if len(_METAL_SHAPE3_CACHE) >= 256:
-            _METAL_SHAPE3_CACHE.clear()
-        _METAL_SHAPE3_CACHE[key] = arr
-    return arr
+    with _METAL_SIGN_LOCK:
+        arr = _METAL_SHAPE3_CACHE.get(key)
+        if arr is not None:
+            _METAL_SHAPE3_CACHE.move_to_end(key, last=True)
+            return arr
+        arr_new = mx.array([key[0], key[1], key[2]], dtype=mx.uint32)
+        _METAL_SHAPE3_CACHE[key] = arr_new
+        _METAL_SHAPE3_CACHE.move_to_end(key, last=True)
+        while len(_METAL_SHAPE3_CACHE) > 256:
+            _METAL_SHAPE3_CACHE.popitem(last=False)
+        return arr_new
 
 
 def _get_zero_buffers() -> tuple[Any, Any]:
     import mlx.core as mx
 
     global _METAL_ZERO_U8_CACHE, _METAL_ZERO_U32_CACHE
-    if _METAL_ZERO_U8_CACHE is None:
-        _METAL_ZERO_U8_CACHE = mx.zeros((1,), dtype=mx.uint8)
-        mx.eval(_METAL_ZERO_U8_CACHE)
-    if _METAL_ZERO_U32_CACHE is None:
-        _METAL_ZERO_U32_CACHE = mx.zeros((1,), dtype=mx.uint32)
-        mx.eval(_METAL_ZERO_U32_CACHE)
-    return _METAL_ZERO_U8_CACHE, _METAL_ZERO_U32_CACHE
+    with _METAL_SIGN_LOCK:
+        if _METAL_ZERO_U8_CACHE is None:
+            _METAL_ZERO_U8_CACHE = mx.zeros((1,), dtype=mx.uint8)
+            mx.eval(_METAL_ZERO_U8_CACHE)
+        if _METAL_ZERO_U32_CACHE is None:
+            _METAL_ZERO_U32_CACHE = mx.zeros((1,), dtype=mx.uint32)
+            mx.eval(_METAL_ZERO_U32_CACHE)
+        return _METAL_ZERO_U8_CACHE, _METAL_ZERO_U32_CACHE
 
 
-def _metal_unpack_8_snippet(bits_mode: int, group_size: int) -> str:
+def _get_structured_fast_fns() -> tuple[Any, Any]:
+    global _STRUCTURED_FAST_FNS
+    fn_pair = _STRUCTURED_FAST_FNS
+    if fn_pair is None:
+        from fermat.structured import _fused_swiglu_rht_raw, _signed_fwht_metal_raw
+
+        fn_pair = (_signed_fwht_metal_raw, _fused_swiglu_rht_raw)
+        _STRUCTURED_FAST_FNS = fn_pair
+    return fn_pair
+
+
+def _metal_unpack_8_snippet(
+    bits_mode: int,
+    group_size: int,
+    *,
+    hi_var: str = "hi_packed",
+    lo_var: str = "lo_packed",
+    mask_var: str = "hi_mask_u32",
+    pref_var: str = "prefix_hi",
+    sc_var: str = "sc",
+    mn_var: str = "mn",
+    out_prefix: str = "w",
+    suffix: str = "",
+) -> str:
+    s = suffix
+    p = out_prefix
     if bits_mode == 40:
         return f"""
-            uint off = g * ({group_size}u >> 1) + (chunk_in_g << 2);
-            uint b0 = (uint)hi_packed[off];
-            uint b1 = (uint)hi_packed[off + 1u];
-            uint b2 = (uint)hi_packed[off + 2u];
-            uint b3 = (uint)hi_packed[off + 3u];
-            float w0 = fma((float)(b0 & 0xFu), sc, mn);
-            float w1 = fma((float)(b0 >> 4), sc, mn);
-            float w2 = fma((float)(b1 & 0xFu), sc, mn);
-            float w3 = fma((float)(b1 >> 4), sc, mn);
-            float w4 = fma((float)(b2 & 0xFu), sc, mn);
-            float w5 = fma((float)(b2 >> 4), sc, mn);
-            float w6 = fma((float)(b3 & 0xFu), sc, mn);
-            float w7 = fma((float)(b3 >> 4), sc, mn);
+            uint off{s} = g * ({group_size}u >> 1) + (chunk_in_g << 2);
+            uint b0{s} = (uint){hi_var}[off{s}];
+            uint b1{s} = (uint){hi_var}[off{s} + 1u];
+            uint b2{s} = (uint){hi_var}[off{s} + 2u];
+            uint b3{s} = (uint){hi_var}[off{s} + 3u];
+            float {p}0 = fma((float)(b0{s} & 0xFu), {sc_var}, {mn_var});
+            float {p}1 = fma((float)(b0{s} >> 4), {sc_var}, {mn_var});
+            float {p}2 = fma((float)(b1{s} & 0xFu), {sc_var}, {mn_var});
+            float {p}3 = fma((float)(b1{s} >> 4), {sc_var}, {mn_var});
+            float {p}4 = fma((float)(b2{s} & 0xFu), {sc_var}, {mn_var});
+            float {p}5 = fma((float)(b2{s} >> 4), {sc_var}, {mn_var});
+            float {p}6 = fma((float)(b3{s} & 0xFu), {sc_var}, {mn_var});
+            float {p}7 = fma((float)(b3{s} >> 4), {sc_var}, {mn_var});
         """
     if bits_mode == 30:
         stride_3b = (3 * int(group_size)) // 8
         return f"""
-            uint off = g * {stride_3b}u + chunk_in_g * 3u;
-            uint word = (uint)hi_packed[off] | ((uint)hi_packed[off + 1u] << 8) | ((uint)hi_packed[off + 2u] << 16);
-            float w0 = fma((float)(word & 0x7u), sc, mn);
-            float w1 = fma((float)((word >> 3) & 0x7u), sc, mn);
-            float w2 = fma((float)((word >> 6) & 0x7u), sc, mn);
-            float w3 = fma((float)((word >> 9) & 0x7u), sc, mn);
-            float w4 = fma((float)((word >> 12) & 0x7u), sc, mn);
-            float w5 = fma((float)((word >> 15) & 0x7u), sc, mn);
-            float w6 = fma((float)((word >> 18) & 0x7u), sc, mn);
-            float w7 = fma((float)((word >> 21) & 0x7u), sc, mn);
+            uint off{s} = g * {stride_3b}u + chunk_in_g * 3u;
+            uint word{s} = (uint){hi_var}[off{s}] | ((uint){hi_var}[off{s} + 1u] << 8) | ((uint){hi_var}[off{s} + 2u] << 16);
+            float {p}0 = fma((float)(word{s} & 0x7u), {sc_var}, {mn_var});
+            float {p}1 = fma((float)((word{s} >> 3) & 0x7u), {sc_var}, {mn_var});
+            float {p}2 = fma((float)((word{s} >> 6) & 0x7u), {sc_var}, {mn_var});
+            float {p}3 = fma((float)((word{s} >> 9) & 0x7u), {sc_var}, {mn_var});
+            float {p}4 = fma((float)((word{s} >> 12) & 0x7u), {sc_var}, {mn_var});
+            float {p}5 = fma((float)((word{s} >> 15) & 0x7u), {sc_var}, {mn_var});
+            float {p}6 = fma((float)((word{s} >> 18) & 0x7u), {sc_var}, {mn_var});
+            float {p}7 = fma((float)((word{s} >> 21) & 0x7u), {sc_var}, {mn_var});
+        """
+    if bits_mode == 20:
+        stride_2b = int(group_size) // 4
+        return f"""
+            uint off{s} = g * {stride_2b}u + (chunk_in_g << 1);
+            uint b0{s} = (uint){hi_var}[off{s}];
+            uint b1{s} = (uint){hi_var}[off{s} + 1u];
+            float {p}0 = fma((float)(b0{s} & 3u), {sc_var}, {mn_var});
+            float {p}1 = fma((float)((b0{s} >> 2) & 3u), {sc_var}, {mn_var});
+            float {p}2 = fma((float)((b0{s} >> 4) & 3u), {sc_var}, {mn_var});
+            float {p}3 = fma((float)((b0{s} >> 6) & 3u), {sc_var}, {mn_var});
+            float {p}4 = fma((float)(b1{s} & 3u), {sc_var}, {mn_var});
+            float {p}5 = fma((float)((b1{s} >> 2) & 3u), {sc_var}, {mn_var});
+            float {p}6 = fma((float)((b1{s} >> 4) & 3u), {sc_var}, {mn_var});
+            float {p}7 = fma((float)((b1{s} >> 6) & 3u), {sc_var}, {mn_var});
         """
     stride_3b = (3 * int(group_size)) // 8
     stride_2b = int(group_size) // 4
     return f"""
-        uint widx = g >> 5;
-        uint bidx = g & 31u;
-        uint mw = hi_mask_u32[widx];
-        uint lo_mask = (bidx == 0u) ? 0u : (0xFFFFFFFFu >> (32u - bidx));
-        uint r_hi = prefix_hi[widx] + metal::popcount(mw & lo_mask);
-        float w0, w1, w2, w3, w4, w5, w6, w7;
-        if (((mw >> bidx) & 1u) != 0u) {{
-            uint off = r_hi * {stride_3b}u + chunk_in_g * 3u;
-            uint word = (uint)hi_packed[off] | ((uint)hi_packed[off + 1u] << 8) | ((uint)hi_packed[off + 2u] << 16);
-            w0 = fma((float)(word & 0x7u), sc, mn);
-            w1 = fma((float)((word >> 3) & 0x7u), sc, mn);
-            w2 = fma((float)((word >> 6) & 0x7u), sc, mn);
-            w3 = fma((float)((word >> 9) & 0x7u), sc, mn);
-            w4 = fma((float)((word >> 12) & 0x7u), sc, mn);
-            w5 = fma((float)((word >> 15) & 0x7u), sc, mn);
-            w6 = fma((float)((word >> 18) & 0x7u), sc, mn);
-            w7 = fma((float)((word >> 21) & 0x7u), sc, mn);
+        uint widx{s} = g >> 5;
+        uint bidx{s} = g & 31u;
+        uint mw{s} = {mask_var}[widx{s}];
+        uint lo_mask{s} = (bidx{s} == 0u) ? 0u : (0xFFFFFFFFu >> (32u - bidx{s}));
+        uint r_hi{s} = {pref_var}[widx{s}] + metal::popcount(mw{s} & lo_mask{s});
+        float {p}0, {p}1, {p}2, {p}3, {p}4, {p}5, {p}6, {p}7;
+        if (((mw{s} >> bidx{s}) & 1u) != 0u) {{
+            uint off{s} = r_hi{s} * {stride_3b}u + chunk_in_g * 3u;
+            uint word{s} = (uint){hi_var}[off{s}] | ((uint){hi_var}[off{s} + 1u] << 8) | ((uint){hi_var}[off{s} + 2u] << 16);
+            {p}0 = fma((float)(word{s} & 0x7u), {sc_var}, {mn_var});
+            {p}1 = fma((float)((word{s} >> 3) & 0x7u), {sc_var}, {mn_var});
+            {p}2 = fma((float)((word{s} >> 6) & 0x7u), {sc_var}, {mn_var});
+            {p}3 = fma((float)((word{s} >> 9) & 0x7u), {sc_var}, {mn_var});
+            {p}4 = fma((float)((word{s} >> 12) & 0x7u), {sc_var}, {mn_var});
+            {p}5 = fma((float)((word{s} >> 15) & 0x7u), {sc_var}, {mn_var});
+            {p}6 = fma((float)((word{s} >> 18) & 0x7u), {sc_var}, {mn_var});
+            {p}7 = fma((float)((word{s} >> 21) & 0x7u), {sc_var}, {mn_var});
         }} else {{
-            uint r_lo = g - r_hi;
-            uint off = r_lo * {stride_2b}u + (chunk_in_g << 1);
-            uint b0 = (uint)lo_packed[off];
-            uint b1 = (uint)lo_packed[off + 1u];
-            w0 = fma((float)(b0 & 3u), sc, mn);
-            w1 = fma((float)((b0 >> 2) & 3u), sc, mn);
-            w2 = fma((float)((b0 >> 4) & 3u), sc, mn);
-            w3 = fma((float)((b0 >> 6) & 3u), sc, mn);
-            w4 = fma((float)(b1 & 3u), sc, mn);
-            w5 = fma((float)((b1 >> 2) & 3u), sc, mn);
-            w6 = fma((float)((b1 >> 4) & 3u), sc, mn);
-            w7 = fma((float)((b1 >> 6) & 3u), sc, mn);
+            uint r_lo{s} = g - r_hi{s};
+            uint off{s} = r_lo{s} * {stride_2b}u + (chunk_in_g << 1);
+            uint b0{s} = (uint){lo_var}[off{s}];
+            uint b1{s} = (uint){lo_var}[off{s} + 1u];
+            {p}0 = fma((float)(b0{s} & 3u), {sc_var}, {mn_var});
+            {p}1 = fma((float)((b0{s} >> 2) & 3u), {sc_var}, {mn_var});
+            {p}2 = fma((float)((b0{s} >> 4) & 3u), {sc_var}, {mn_var});
+            {p}3 = fma((float)((b0{s} >> 6) & 3u), {sc_var}, {mn_var});
+            {p}4 = fma((float)(b1{s} & 3u), {sc_var}, {mn_var});
+            {p}5 = fma((float)((b1{s} >> 2) & 3u), {sc_var}, {mn_var});
+            {p}6 = fma((float)((b1{s} >> 4) & 3u), {sc_var}, {mn_var});
+            {p}7 = fma((float)((b1{s} >> 6) & 3u), {sc_var}, {mn_var});
         }}
     """
 
@@ -885,6 +1049,123 @@ def _get_moe_packed_gemv_kernel(bits_mode: int, group_size: int, m_rows: int) ->
     return kernel
 
 
+def _get_moe_packed_gate_up_gemv_kernel(bits_mode: int, group_size: int, m_rows: int) -> Any:
+    import mlx.core as mx
+
+    key = (int(bits_mode), int(group_size), int(m_rows))
+    cached = _METAL_GATE_UP_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    unpack_g = _metal_unpack_8_snippet(
+        bits_mode,
+        group_size,
+        hi_var="hi_g",
+        lo_var="lo_g",
+        mask_var="mask_g",
+        pref_var="pref_g",
+        sc_var="sc_g",
+        mn_var="mn_g",
+        out_prefix="wg",
+        suffix="_g",
+    )
+    unpack_u = _metal_unpack_8_snippet(
+        bits_mode,
+        group_size,
+        hi_var="hi_u",
+        lo_var="lo_u",
+        mask_var="mask_u",
+        pref_var="pref_u",
+        sc_var="sc_u",
+        mn_var="mn_u",
+        out_prefix="wu",
+        suffix="_u",
+    )
+    accum_src = "\n".join(
+        f"""
+        {{
+            uint xbase = {m}u * K + col;
+            float x0 = (float)x_rot[xbase + 0u];
+            float x1 = (float)x_rot[xbase + 1u];
+            float x2 = (float)x_rot[xbase + 2u];
+            float x3 = (float)x_rot[xbase + 3u];
+            float x4 = (float)x_rot[xbase + 4u];
+            float x5 = (float)x_rot[xbase + 5u];
+            float x6 = (float)x_rot[xbase + 6u];
+            float x7 = (float)x_rot[xbase + 7u];
+            float sg = acc_g[{m}];
+            sg = fma(x0, wg0, sg); sg = fma(x1, wg1, sg); sg = fma(x2, wg2, sg); sg = fma(x3, wg3, sg);
+            sg = fma(x4, wg4, sg); sg = fma(x5, wg5, sg); sg = fma(x6, wg6, sg); sg = fma(x7, wg7, sg);
+            acc_g[{m}] = sg;
+            float su = acc_u[{m}];
+            su = fma(x0, wu0, su); su = fma(x1, wu1, su); su = fma(x2, wu2, su); su = fma(x3, wu3, su);
+            su = fma(x4, wu4, su); su = fma(x5, wu5, su); su = fma(x6, wu6, su); su = fma(x7, wu7, su);
+            acc_u[{m}] = su;
+        }}
+        """
+        for m in range(m_rows)
+    )
+    store_src = "\n".join(
+        f"""
+        {{
+            float tg = metal::simd_sum(acc_g[{m}]);
+            float tu = metal::simd_sum(acc_u[{m}]);
+            if (lane == 0u) {{
+                out_g[{m}u * N + row] = (T)tg;
+                out_u[{m}u * N + row] = (T)tu;
+            }}
+        }}
+        """
+        for m in range(m_rows)
+    )
+    source = f"""
+        constexpr uint GS = {int(group_size)}u;
+        constexpr uint M_ROWS = {int(m_rows)}u;
+        uint N = Shape[1];
+        uint K = Shape[2];
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg_id = tid >> 5;
+        uint lane = tid & 31u;
+        uint row = threadgroup_position_in_grid.x * 4u + sg_id;
+        if (row >= N) return;
+
+        float acc_g[M_ROWS];
+        float acc_u[M_ROWS];
+        for (uint m = 0u; m < M_ROWS; ++m) {{ acc_g[m] = 0.0f; acc_u[m] = 0.0f; }}
+        uint groups_per_row = K / GS;
+
+        for (uint col_blk = 0u; col_blk < K; col_blk += 256u) {{
+            uint col = col_blk + (lane << 3);
+            if (col < K) {{
+                uint g = row * groups_per_row + (col / GS);
+                uint chunk_in_g = (col % GS) >> 3;
+                float sc_g = (float)scales_g[g];
+                float mn_g = (float)mins_g[g];
+                {unpack_g}
+                float sc_u = (float)scales_u[g];
+                float mn_u = (float)mins_u[g];
+                {unpack_u}
+                {accum_src}
+            }}
+        }}
+        {store_src}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_moe_gate_up_b{bits_mode}_g{group_size}_m{m_rows}",
+        input_names=[
+            "x_rot",
+            "scales_g", "mins_g", "hi_g", "lo_g", "mask_g", "pref_g",
+            "scales_u", "mins_u", "hi_u", "lo_u", "mask_u", "pref_u",
+            "Shape",
+        ],
+        output_names=["out_g", "out_u"],
+        ensure_row_contiguous=True,
+        source=source,
+    )
+    _METAL_GATE_UP_KERNEL_CACHE[key] = kernel
+    return kernel
+
+
 def _get_moe_dequant_rot_kernel(bits_mode: int, group_size: int) -> Any:
     import mlx.core as mx
 
@@ -959,7 +1240,7 @@ class MetalPackedMatrix:
         return total
 
     @classmethod
-    def from_packed(cls, p: PackedHadamardMatrix) -> MetalPackedMatrix:
+    def from_packed(cls, p: PackedHadamardMatrix, *, sync: bool = True) -> MetalPackedMatrix:
         import mlx.core as mx
 
         z_u8, z_u32 = _get_zero_buffers()
@@ -971,24 +1252,24 @@ class MetalPackedMatrix:
         if p.bits == 2.5:
             lo_np = np.frombuffer(p.lo_packed, dtype=np.uint8)
             lo_mx = mx.array(lo_np) if lo_np.size > 0 else z_u8
-            is_hi = _unpack_group_bitmask(p.hi_bitmask, p.n_groups_total)
-            n_words = (p.n_groups_total + 31) // 32
-            padded = np.zeros(n_words * 32, dtype=np.uint8)
-            padded[: p.n_groups_total] = is_hi.astype(np.uint8)
-            words = np.packbits(padded.reshape(n_words, 32), axis=1, bitorder="little").view("<u4").reshape(-1)
-            counts = padded.reshape(n_words, 32).sum(axis=1, dtype=np.uint32)
-            prefix = np.zeros(n_words, dtype=np.uint32)
-            if n_words > 1:
-                prefix[1:] = np.cumsum(counts[:-1], dtype=np.uint32)
-            mask_mx = mx.array(words.astype(np.uint32, copy=False))
-            pref_mx = mx.array(prefix)
+            if p.hi_mask_u32 is not None and p.prefix_hi is not None:
+                words, prefix = p.hi_mask_u32, p.prefix_hi
+            else:
+                words, prefix = _build_hi_mask_and_prefix(p.hi_bitmask, p.n_groups_total)
+            if words.size > 0:
+                mask_mx = mx.array(words.astype(np.uint32, copy=False))
+                pref_mx = mx.array(prefix.astype(np.uint32, copy=False))
+            else:
+                mask_mx = z_u32
+                pref_mx = z_u32
         else:
             lo_mx = z_u8
             mask_mx = z_u32
             pref_mx = z_u32
 
         signs_mx = _get_rht_signs_mlx(p.shape[1], p.seed)
-        mx.eval(scales_mx, mins_mx, hi_mx, lo_mx, mask_mx, pref_mx)
+        if sync:
+            mx.eval(scales_mx, mins_mx, hi_mx, lo_mx, mask_mx, pref_mx)
         return cls(
             shape=p.shape,
             bits=p.bits,
@@ -1022,6 +1303,10 @@ class MetalExpertPayload:
 def _apply_rht_mlx(x: Any, signs: Any, block_dim: int) -> Any:
     """Rotate activations via ``R = H_block diag(signs)`` using Metal shuffle FWHT or MLX fallback."""
     if _use_metal_kernels():
+        cols = int(x.shape[-1])
+        if 2 <= int(block_dim) <= 2048 and cols % int(block_dim) == 0 and int(signs.shape[0]) == cols:
+            fwht_raw, _ = _get_structured_fast_fns()
+            return fwht_raw(x, signs, int(block_dim), normalize=True, inverse=False)
         from fermat.structured import apply_randomized_hadamard
 
         return apply_randomized_hadamard(x, signs, block_dim=block_dim)
@@ -1046,6 +1331,8 @@ def _apply_rht_mlx(x: Any, signs: Any, block_dim: int) -> Any:
 
 
 def _bits_mode_int(bits: float) -> int:
+    if float(bits) == 2.0:
+        return 20
     if float(bits) == 2.5:
         return 25
     if float(bits) == 3.0:
@@ -1186,8 +1473,13 @@ def forward_hadamard_linear_mlx(
     return y.astype(x.dtype) if y.dtype != x.dtype else y
 
 
-def forward_swiglu_mlx(x: Any, payload: ExpertPayload | MetalExpertPayload) -> Any:
-    """Execute ``down(silu(gate(x)) * up(x))`` directly on Metal GPU from compact 2.5-3-bit buffers."""
+def forward_swiglu_mlx(
+    x: Any,
+    payload: ExpertPayload | MetalExpertPayload,
+    *,
+    x_rot_shared: Any = None,
+) -> Any:
+    """Execute ``down(silu(gate(x)) * up(x))`` directly on Metal GPU from compact 2-4-bit buffers."""
     import mlx.core as mx
     import mlx.nn as nn
 
@@ -1204,20 +1496,79 @@ def forward_swiglu_mlx(x: Any, payload: ExpertPayload | MetalExpertPayload) -> A
     xw = x if x.dtype == work_dtype else x.astype(work_dtype)
     lead_shape = xw.shape[:-1]
     x_flat = xw.reshape(-1, int(xw.shape[-1]))
+    m_rows = int(x_flat.shape[0])
 
     if gate_m.seed == up_m.seed and gate_m.block_dim == up_m.block_dim:
-        x_rot = _apply_rht_mlx(x_flat, gate_m.signs, gate_m.block_dim)
-        gate_out = forward_hadamard_linear_mlx(x_rot, gate_m, x_is_rotated=True)
-        up_out = forward_hadamard_linear_mlx(x_rot, up_m, x_is_rotated=True)
+        x_rot = x_rot_shared if x_rot_shared is not None else _apply_rht_mlx(x_flat, gate_m.signs, gate_m.block_dim)
+        if x_rot.dtype != work_dtype:
+            x_rot = x_rot.astype(work_dtype)
+        if (
+            _use_metal_kernels()
+            and 1 <= m_rows <= 8
+            and gate_m.bits == up_m.bits
+            and gate_m.group_size == up_m.group_size
+            and gate_m.shape == up_m.shape
+        ):
+            out_dim_gu, in_dim_gu = gate_m.shape
+            sh_gu = _get_metal_shape3(m_rows, out_dim_gu, in_dim_gu)
+            n_tg = (out_dim_gu + 3) // 4
+            kernel_gu = _get_moe_packed_gate_up_gemv_kernel(
+                _bits_mode_int(gate_m.bits),
+                gate_m.group_size,
+                m_rows,
+            )
+            gate_out, up_out = kernel_gu(
+                inputs=[
+                    x_rot,
+                    gate_m.scales, gate_m.mins, gate_m.hi_packed, gate_m.lo_packed, gate_m.hi_mask_u32, gate_m.prefix_hi,
+                    up_m.scales, up_m.mins, up_m.hi_packed, up_m.lo_packed, up_m.hi_mask_u32, up_m.prefix_hi,
+                    sh_gu,
+                ],
+                template=[("T", work_dtype)],
+                grid=(n_tg * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(m_rows, out_dim_gu), (m_rows, out_dim_gu)],
+                output_dtypes=[work_dtype, work_dtype],
+            )
+        else:
+            gate_out = forward_hadamard_linear_mlx(x_rot, gate_m, x_is_rotated=True)
+            up_out = forward_hadamard_linear_mlx(x_rot, up_m, x_is_rotated=True)
     else:
         gate_out = forward_hadamard_linear_mlx(x_flat, gate_m, x_is_rotated=False)
         up_out = forward_hadamard_linear_mlx(x_flat, up_m, x_is_rotated=False)
 
-    if _use_metal_kernels() and down_m.block_dim in (32, 64, 128, 256, 512) and int(gate_out.shape[-1]) % down_m.block_dim == 0:
-        from fermat.structured import fused_swiglu_rht
-
-        act_rot = fused_swiglu_rht(gate_out, up_out, seed=down_m.signs, block_size=down_m.block_dim)
-        out_flat = forward_hadamard_linear_mlx(act_rot, down_m, x_is_rotated=True)
+    if (
+        _use_metal_kernels()
+        and down_m.block_dim in (32, 64, 128, 256, 512)
+        and int(gate_out.shape[-1]) % down_m.block_dim == 0
+        and int(down_m.signs.shape[0]) in (down_m.block_dim, int(gate_out.shape[-1]))
+    ):
+        _, swiglu_rht_raw = _get_structured_fast_fns()
+        act_rot = swiglu_rht_raw(gate_out, up_out, down_m.signs, down_m.block_dim)
+        if m_rows == 1:
+            out_dim_dn, in_dim_dn = down_m.shape
+            sh_dn = _get_metal_shape3(1, out_dim_dn, in_dim_dn)
+            k_dn = _get_moe_packed_gemv_kernel(_bits_mode_int(down_m.bits), down_m.group_size, 1)
+            n_tg_dn = (out_dim_dn + 3) // 4
+            out_flat = k_dn(
+                inputs=[
+                    act_rot,
+                    down_m.scales,
+                    down_m.mins,
+                    down_m.hi_packed,
+                    down_m.lo_packed,
+                    down_m.hi_mask_u32,
+                    down_m.prefix_hi,
+                    sh_dn,
+                ],
+                template=[("T", work_dtype)],
+                grid=(n_tg_dn * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, out_dim_dn)],
+                output_dtypes=[work_dtype],
+            )[0]
+        else:
+            out_flat = forward_hadamard_linear_mlx(act_rot, down_m, x_is_rotated=True)
     else:
         act = nn.silu(gate_out) * up_out
         out_flat = forward_hadamard_linear_mlx(act, down_m, x_is_rotated=False)
@@ -1259,14 +1610,14 @@ class ExpertPayload:
         act = (gate * sig) * up
         return act @ w["down_proj"].T
 
-    def to_metal_packed(self) -> MetalExpertPayload:
+    def to_metal_packed(self, *, sync: bool = True) -> MetalExpertPayload:
         """Materialize compact 2.5-3-bit Metal GPU buffers (without FP16 weight expansion)."""
         if self.metal_packed is not None:
             return self.metal_packed
         return MetalExpertPayload(
             layer_idx=self.layer_idx,
             expert_idx=self.expert_idx,
-            projections={name: MetalPackedMatrix.from_packed(mat) for name, mat in self.projections.items()},
+            projections={name: MetalPackedMatrix.from_packed(mat, sync=sync) for name, mat in self.projections.items()},
         )
 
     def to_mlx_arrays(self) -> dict[str, Any]:
@@ -1328,7 +1679,8 @@ def pack_expert_weights(
     for proj_idx, name in enumerate(_PROJ_ORDER):
         if name not in weights:
             continue
-        proj_seed = base_seed ^ (int(layer_idx) * 10007) ^ (int(expert_idx) * 313) ^ (proj_idx * 17)
+        # Share (layer, input) seed across gate_proj/up_proj so single-RHT fast path activates & LRU sign keys shrink ~384x.
+        proj_seed = (base_seed ^ (int(layer_idx) * 1009)) if name in ("gate_proj", "up_proj") else (base_seed ^ (int(layer_idx) * 1009) ^ 17)
         projs[name] = quantize_weight_hadamard(
             weights[name],
             bits=bits,
@@ -1359,10 +1711,16 @@ class FermatMoEWriter:
         self._cursor = self.align
         self._closed = False
 
-    def write_expert(self, payload: ExpertPayload) -> dict[str, int]:
+    def write_expert_bytes(
+        self,
+        layer_idx: int,
+        expert_idx: int,
+        blob: bytes,
+        *,
+        packed_bytes: Optional[int] = None,
+    ) -> dict[str, int]:
         if self._closed:
             raise RuntimeError("FermatMoEWriter is already closed")
-        blob = serialize_expert_payload(payload)
         pad_rem = (-self._cursor) % self.align
         if pad_rem:
             self._fp.write(b"\x00" * pad_rem)
@@ -1377,17 +1735,27 @@ class FermatMoEWriter:
             self._fp.write(b"\x00" * end_pad)
             self._cursor += end_pad
 
-        key = f"{payload.layer_idx}:{payload.expert_idx}"
+        lyr_i, eid_i = int(layer_idx), int(expert_idx)
+        key = f"{lyr_i}:{eid_i}"
         rec = {
-            "layer": int(payload.layer_idx),
-            "expert": int(payload.expert_idx),
+            "layer": lyr_i,
+            "expert": eid_i,
             "offset": int(offset),
             "length": int(length),
             "crc32": int(crc),
-            "packed_bytes": int(sum(p.nbytes for p in payload.projections.values())),
+            "packed_bytes": int(packed_bytes if packed_bytes is not None else length),
         }
         self._records[key] = rec
         return rec
+
+    def write_expert(self, payload: ExpertPayload) -> dict[str, int]:
+        blob = serialize_expert_payload(payload)
+        return self.write_expert_bytes(
+            payload.layer_idx,
+            payload.expert_idx,
+            blob,
+            packed_bytes=sum(p.nbytes for p in payload.projections.values()),
+        )
 
     def finalize(self, *, metadata: Optional[dict[str, Any]] = None) -> Path:
         if self._closed:
@@ -1450,6 +1818,7 @@ class FermatMoEReader:
         io_mode: str = "pread",
         verify_crc: bool = True,
         nocache: bool = True,
+        decode_page_cache: bool = False,
     ) -> None:
         if io_mode not in ("pread", "mmap"):
             raise ValueError(f"Unsupported io_mode={io_mode!r}; expected 'pread' or 'mmap'")
@@ -1457,6 +1826,7 @@ class FermatMoEReader:
         self.io_mode = io_mode
         self.verify_crc = bool(verify_crc)
         self._fd = os.open(str(self.path), os.O_RDONLY)
+        self._fd_cached = -1
         self._nocache_enabled = False
         self._mm: Optional[mmap.mmap] = None
         self._file_size = 0
@@ -1468,6 +1838,14 @@ class FermatMoEReader:
                     self._nocache_enabled = True
                 except OSError:
                     self._nocache_enabled = False
+            if io_mode == "pread" and bool(decode_page_cache):
+                if self._nocache_enabled:
+                    try:
+                        self._fd_cached = os.open(str(self.path), os.O_RDONLY)
+                    except OSError:
+                        self._fd_cached = -1
+                else:
+                    self._fd_cached = self._fd
 
             hdr = os.pread(self._fd, _HEADER_STRUCT.size, 0)
             if len(hdr) != _HEADER_STRUCT.size:
@@ -1498,6 +1876,12 @@ class FermatMoEReader:
             if self._mm is not None:
                 self._mm.close()
                 self._mm = None
+            if self._fd_cached >= 0 and self._fd_cached != self._fd:
+                try:
+                    os.close(self._fd_cached)
+                except OSError:
+                    pass
+                self._fd_cached = -1
             os.close(self._fd)
             self._fd = -1
             raise
@@ -1516,7 +1900,13 @@ class FermatMoEReader:
     def list_experts(self) -> list[tuple[int, int]]:
         return sorted(self._records)
 
-    def read_expert(self, layer_idx: int, expert_idx: int, *, unpack: bool = False) -> ExpertPayload:
+    def read_expert_bytes(
+        self,
+        layer_idx: int,
+        expert_idx: int,
+        *,
+        use_page_cache: bool = False,
+    ) -> bytes:
         key = (int(layer_idx), int(expert_idx))
         rec = self._records.get(key)
         if rec is None:
@@ -1538,7 +1928,8 @@ class FermatMoEReader:
                 except OSError:
                     pass
         else:
-            raw = os.pread(self._fd, length, offset)
+            fd_use = self._fd_cached if (use_page_cache and self._fd_cached >= 0) else self._fd
+            raw = os.pread(fd_use, length, offset)
             if len(raw) != length:
                 raise IOError(f"Short pread for expert {key}: expected {length}, got {len(raw)}")
 
@@ -1550,12 +1941,341 @@ class FermatMoEReader:
         with self._lock:
             self.bytes_read += length
             self.read_calls += 1
-        return deserialize_expert_payload(key[0], key[1], raw, unpack=unpack)
+        return raw
+
+    def read_expert(
+        self,
+        layer_idx: int,
+        expert_idx: int,
+        *,
+        unpack: bool = False,
+        use_page_cache: bool = False,
+    ) -> ExpertPayload:
+        lyr_i, eid_i = int(layer_idx), int(expert_idx)
+        raw = self.read_expert_bytes(lyr_i, eid_i, use_page_cache=use_page_cache)
+        return deserialize_expert_payload(lyr_i, eid_i, raw, unpack=unpack)
+
+    def plan_contiguous_spans(
+        self,
+        layer_idx: int,
+        expert_ids: Sequence[int],
+        *,
+        max_span_bytes: int = 24 * 1024 * 1024,
+        max_gap_bytes: int = 65536,
+    ) -> list[tuple[int, int, list[tuple[int, int, int, int]]]]:
+        """Group requested experts for ``layer_idx`` into sorted coalesced disk spans."""
+        lyr = int(layer_idx)
+        recs: list[tuple[int, int, int, int]] = []
+        seen: set[int] = set()
+        for raw_eid in expert_ids:
+            eid = int(raw_eid)
+            if eid in seen:
+                continue
+            seen.add(eid)
+            key = (lyr, eid)
+            rec = self._records.get(key)
+            if rec is None:
+                raise KeyError(f"Expert {key} not present in {self.path}")
+            offset = int(rec["offset"])
+            length = int(rec["length"])
+            if offset < 0 or length <= 0 or offset + length > self._file_size:
+                raise ValueError(f"Out-of-bounds record for expert {key} in {self.path}")
+            recs.append((offset, length, int(rec["crc32"]), eid))
+        if not recs:
+            return []
+        recs.sort(key=lambda item: item[0])
+        spans: list[list[Any]] = []
+        for offset, length, crc32, eid in recs:
+            end = offset + length
+            if (
+                not spans
+                or (offset - spans[-1][1]) > max_gap_bytes
+                or (end - spans[-1][0]) > max_span_bytes
+            ):
+                spans.append([offset, end, [(offset, length, crc32, eid)]])
+            else:
+                spans[-1][1] = max(spans[-1][1], end)
+                spans[-1][2].append((offset, length, crc32, eid))
+        return [(s[0], s[1], s[2]) for s in spans]
+
+    def _read_span_unlocked(
+        self,
+        lyr: int,
+        span_start: int,
+        span_end: int,
+        items: Sequence[tuple[int, int, int, int]],
+        *,
+        unpack: bool = False,
+        use_page_cache: bool = False,
+    ) -> tuple[list[ExpertPayload], int]:
+        span_len = span_end - span_start
+        payloads: list[ExpertPayload] = []
+        if self._mm is not None:
+            mv = memoryview(self._mm)[span_start:span_end]
+            try:
+                for offset, length, crc32, eid in items:
+                    rel = offset - span_start
+                    rec_bytes = bytes(mv[rel : rel + length])
+                    if self.verify_crc and (zlib.crc32(rec_bytes) & 0xFFFFFFFF) != crc32:
+                        raise ValueError(f"CRC mismatch for expert {(lyr, eid)} in {self.path}")
+                    payloads.append(deserialize_expert_payload(lyr, eid, rec_bytes, unpack=unpack))
+            finally:
+                mv.release()
+            if hasattr(mmap, "MADV_DONTNEED"):
+                try:
+                    page_off = (span_start // mmap.PAGESIZE) * mmap.PAGESIZE
+                    page_len = min(self._file_size - page_off, span_end - page_off)
+                    self._mm.madvise(mmap.MADV_DONTNEED, page_off, page_len)
+                except OSError:
+                    pass
+        else:
+            fd_use = self._fd_cached if (use_page_cache and self._fd_cached >= 0) else self._fd
+            raw_span = os.pread(fd_use, span_len, span_start)
+            if len(raw_span) != span_len:
+                raise IOError(f"Short contiguous pread for layer {lyr}: expected {span_len}, got {len(raw_span)}")
+            mv = memoryview(raw_span)
+            try:
+                for offset, length, crc32, eid in items:
+                    rel = offset - span_start
+                    rec_mv = mv[rel : rel + length]
+                    if self.verify_crc and (zlib.crc32(rec_mv) & 0xFFFFFFFF) != crc32:
+                        raise ValueError(f"CRC mismatch for expert {(lyr, eid)} in {self.path}")
+                    payloads.append(deserialize_expert_payload(lyr, eid, rec_mv, unpack=unpack))
+            finally:
+                mv.release()
+        return payloads, span_len
+
+    def read_planned_span(
+        self,
+        layer_idx: int,
+        span_start: int,
+        span_end: int,
+        items: Sequence[tuple[int, int, int, int]],
+        *,
+        unpack: bool = False,
+        use_page_cache: bool = False,
+    ) -> list[ExpertPayload]:
+        """Read and deserialize one planned span safely from worker threads."""
+        payloads, span_len = self._read_span_unlocked(
+            int(layer_idx),
+            int(span_start),
+            int(span_end),
+            items,
+            unpack=unpack,
+            use_page_cache=use_page_cache,
+        )
+        with self._lock:
+            self.bytes_read += span_len
+            self.read_calls += 1
+        return payloads
+
+    def read_planned_span_metal(
+        self,
+        layer_idx: int,
+        span_start: int,
+        span_end: int,
+        items: Sequence[tuple[int, int, int, int]],
+        *,
+        unpack: bool = False,
+        use_page_cache: bool = False,
+    ) -> list[ExpertPayload]:
+        """Read one planned span and construct compact ``MetalPackedMatrix`` buffers directly on worker threads."""
+        if unpack or self._mm is not None:
+            return self.read_planned_span(
+                layer_idx,
+                span_start,
+                span_end,
+                items,
+                unpack=unpack,
+                use_page_cache=use_page_cache,
+            )
+        import mlx.core as mx
+
+        lyr = int(layer_idx)
+        s0 = int(span_start)
+        s1 = int(span_end)
+        span_len = s1 - s0
+        fd_use = self._fd_cached if (use_page_cache and self._fd_cached >= 0) else self._fd
+        raw_span = os.pread(fd_use, span_len, s0)
+        if len(raw_span) != span_len:
+            raise IOError(f"Short contiguous pread for layer {lyr}: expected {span_len}, got {len(raw_span)}")
+        z_u8, z_u32 = _get_zero_buffers()
+        mv = memoryview(raw_span)
+        payloads: list[ExpertPayload] = []
+        try:
+            for offset, length, crc32, eid in items:
+                rel = int(offset) - s0
+                rmv = mv[rel : rel + int(length)]
+                if self.verify_crc and (zlib.crc32(rmv) & 0xFFFFFFFF) != crc32:
+                    raise ValueError(f"CRC mismatch for expert {(lyr, eid)} in {self.path}")
+                (n_proj,) = struct.unpack_from("<H", rmv, 0)
+                pos = 2
+                projs: dict[str, MetalPackedMatrix] = {}
+                legacy_fallback = False
+                for _ in range(n_proj):
+                    nlen, plen = struct.unpack_from("<HI", rmv, pos)
+                    pos += 6
+                    name = bytes(rmv[pos : pos + nlen]).decode("utf-8")
+                    pos += nlen
+                    pmv = rmv[pos : pos + plen]
+                    pos += plen
+                    if len(pmv) < _PACKED_BIN_STRUCT.size or bytes(pmv[:4]) != _PACKED_BIN_MAGIC:
+                        legacy_fallback = True
+                        break
+                    (
+                        _magic,
+                        out_d,
+                        in_d,
+                        bx10,
+                        gs,
+                        bdim,
+                        seed_u32,
+                        n_grp,
+                        bm_len,
+                        hi_len,
+                        lo_len,
+                    ) = _PACKED_BIN_STRUCT.unpack_from(pmv, 0)
+                    expected_len = _PACKED_BIN_STRUCT.size + bm_len + (4 * n_grp) + hi_len + lo_len
+                    if len(pmv) != expected_len:
+                        legacy_fallback = True
+                        break
+                    ppos = _PACKED_BIN_STRUCT.size
+                    hi_bitmask = bytes(pmv[ppos : ppos + bm_len]) if bm_len > 0 else b""
+                    ppos += bm_len
+                    scales_mx = mx.array(np.frombuffer(pmv[ppos : ppos + 2 * n_grp], dtype="<f2"))
+                    ppos += 2 * n_grp
+                    mins_mx = mx.array(np.frombuffer(pmv[ppos : ppos + 2 * n_grp], dtype="<f2"))
+                    ppos += 2 * n_grp
+                    hi_mx = (
+                        mx.array(np.frombuffer(pmv[ppos : ppos + hi_len], dtype=np.uint8))
+                        if hi_len > 0
+                        else z_u8
+                    )
+                    ppos += hi_len
+                    bits_val = float(bx10) / 10.0
+                    if bits_val == 2.5:
+                        lo_mx = (
+                            mx.array(np.frombuffer(pmv[ppos : ppos + lo_len], dtype=np.uint8))
+                            if lo_len > 0
+                            else z_u8
+                        )
+                        words, prefix = _build_hi_mask_and_prefix(hi_bitmask, n_grp)
+                        if words.size > 0:
+                            mask_mx = mx.array(words.astype(np.uint32, copy=False))
+                            pref_mx = mx.array(prefix.astype(np.uint32, copy=False))
+                        else:
+                            mask_mx = z_u32
+                            pref_mx = z_u32
+                    else:
+                        lo_mx = z_u8
+                        mask_mx = z_u32
+                        pref_mx = z_u32
+                    signs_mx = _get_rht_signs_mlx(in_d, seed_u32)
+                    projs[name] = MetalPackedMatrix(
+                        shape=(int(out_d), int(in_d)),
+                        bits=bits_val,
+                        group_size=int(gs),
+                        block_dim=int(bdim),
+                        seed=int(seed_u32),
+                        n_groups_total=int(n_grp),
+                        scales=scales_mx,
+                        mins=mins_mx,
+                        hi_packed=hi_mx,
+                        lo_packed=lo_mx,
+                        hi_mask_u32=mask_mx,
+                        prefix_hi=pref_mx,
+                        signs=signs_mx,
+                    )
+                if legacy_fallback:
+                    payloads.append(deserialize_expert_payload(lyr, int(eid), rmv, unpack=False))
+                else:
+                    m_exp = MetalExpertPayload(layer_idx=lyr, expert_idx=int(eid), projections=projs)
+                    payloads.append(
+                        ExpertPayload(
+                            layer_idx=lyr,
+                            expert_idx=int(eid),
+                            projections={},
+                            unpacked=None,
+                            metal_packed=m_exp,
+                        )
+                    )
+        finally:
+            mv.release()
+        with self._lock:
+            self.bytes_read += span_len
+            self.read_calls += 1
+        return payloads
+
+    def read_experts_contiguous(
+        self,
+        layer_idx: int,
+        expert_ids: Sequence[int],
+        *,
+        unpack: bool = False,
+        max_span_bytes: int = 24 * 1024 * 1024,
+        max_gap_bytes: int = 65536,
+        use_page_cache: bool = False,
+        io_pool: Optional[ThreadPoolExecutor] = None,
+    ) -> list[ExpertPayload]:
+        """Coalesce nearby experts for ``layer_idx`` into contiguous ``os.pread`` spans (optionally parallel)."""
+        lyr = int(layer_idx)
+        spans = self.plan_contiguous_spans(
+            lyr,
+            expert_ids,
+            max_span_bytes=max_span_bytes,
+            max_gap_bytes=max_gap_bytes,
+        )
+        if not spans:
+            return []
+
+        payloads: list[ExpertPayload] = []
+        total_bytes = 0
+        total_calls = len(spans)
+        if self._mm is None and io_pool is not None and len(spans) > 1:
+            futs = [
+                io_pool.submit(
+                    self._read_span_unlocked,
+                    lyr,
+                    s0,
+                    s1,
+                    items,
+                    unpack=unpack,
+                    use_page_cache=use_page_cache,
+                )
+                for s0, s1, items in spans
+            ]
+            for fut in futs:
+                p_list, span_len = fut.result()
+                payloads.extend(p_list)
+                total_bytes += span_len
+        else:
+            for s0, s1, items in spans:
+                p_list, span_len = self._read_span_unlocked(
+                    lyr,
+                    s0,
+                    s1,
+                    items,
+                    unpack=unpack,
+                    use_page_cache=use_page_cache,
+                )
+                payloads.extend(p_list)
+                total_bytes += span_len
+
+        with self._lock:
+            self.bytes_read += total_bytes
+            self.read_calls += total_calls
+        return payloads
 
     def close(self) -> None:
         if self._mm is not None:
             self._mm.close()
             self._mm = None
+        if self._fd_cached >= 0 and self._fd_cached != self._fd:
+            try:
+                os.close(self._fd_cached)
+            except OSError:
+                pass
+        self._fd_cached = -1
         if self._fd >= 0:
             os.close(self._fd)
             self._fd = -1
@@ -1567,6 +2287,94 @@ class FermatMoEReader:
         self.close()
 
 
+def _fiedler_expert_order(n_experts: int, coact: Any) -> list[int]:
+    """Return spectral Fiedler ordering minimizing contiguous NVMe span splits across co-activated experts."""
+    n_e = int(n_experts)
+    if n_e <= 2:
+        return list(range(n_e))
+    w = np.zeros((n_e, n_e), dtype=np.float64)
+    if isinstance(coact, Mapping):
+        for pair_k, val in coact.items():
+            if not isinstance(pair_k, tuple) or len(pair_k) != 2:
+                continue
+            i, j = int(pair_k[0]), int(pair_k[1])
+            if 0 <= i < n_e and 0 <= j < n_e and i != j and float(val) > 0.0:
+                w[i, j] += float(val)
+                w[j, i] += float(val)
+    else:
+        arr = np.asarray(coact, dtype=np.float64)
+        if arr.shape == (n_e, n_e):
+            w = np.maximum(0.0, 0.5 * (arr + arr.T))
+            np.fill_diagonal(w, 0.0)
+    if float(w.sum()) <= 0.0:
+        return list(range(n_e))
+    deg = w.sum(axis=1)
+    inv_sqrt = np.where(deg > 0.0, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0)
+    norm_laplacian = np.eye(n_e, dtype=np.float64) - (inv_sqrt[:, None] * w) * inv_sqrt[None, :]
+    _, vecs = np.linalg.eigh(norm_laplacian)
+    return [int(i) for i in np.argsort(inv_sqrt * vecs[:, 1], kind="mergesort").tolist()]
+
+
+def reorder_archive_by_coactivation(
+    src_archive: str | Path,
+    dst_archive: str | Path,
+    coactivation_by_layer: Mapping[int, Any],
+    *,
+    verify_crc: bool = False,
+) -> dict[str, Any]:
+    """Rewrite a `.fermat-moe` archive in per-layer spectral Fiedler order, copying bit-identical expert payloads."""
+    src_p = Path(src_archive)
+    dst_p = Path(dst_archive)
+    in_place = src_p.resolve() == dst_p.resolve()
+    permutations: dict[int, list[int]] = {}
+    written = 0
+
+    with FermatMoEReader(src_p, verify_crc=verify_crc) as reader:
+        n_layers = int(reader.n_layers)
+        n_experts = int(reader.n_experts)
+        align = int(reader.align)
+        meta = dict(reader.metadata)
+        present_by_layer: dict[int, list[int]] = {}
+        for lyr_i, eid_i in reader.list_experts():
+            present_by_layer.setdefault(lyr_i, []).append(eid_i)
+
+        target_p = dst_p if not in_place else dst_p.with_suffix(".reordered.tmp")
+        with FermatMoEWriter(target_p, n_layers=n_layers, n_experts=n_experts, align=align) as writer:
+            for lyr_i in range(n_layers):
+                avail = set(present_by_layer.get(lyr_i, []))
+                if not avail:
+                    permutations[lyr_i] = []
+                    continue
+                coact_l = coactivation_by_layer.get(lyr_i, coactivation_by_layer.get(str(lyr_i)))  # type: ignore[arg-type]
+                if coact_l is not None:
+                    raw_order = _fiedler_expert_order(n_experts, coact_l)
+                    order = [e for e in raw_order if e in avail] + sorted(avail - set(raw_order))
+                else:
+                    order = sorted(avail)
+                permutations[lyr_i] = order
+                for eid_i in order:
+                    raw_blob = reader.read_expert_bytes(lyr_i, eid_i)
+                    rec = reader._records.get((lyr_i, eid_i), {})
+                    writer.write_expert_bytes(
+                        lyr_i,
+                        eid_i,
+                        raw_blob,
+                        packed_bytes=int(rec.get("packed_bytes", len(raw_blob))),
+                    )
+                    written += 1
+            meta["layout_reordered"] = "spectral_fiedler_coactivation"
+            writer.finalize(metadata=meta)
+    if in_place:
+        os.replace(target_p, dst_p)
+    return {
+        "src_path": str(src_p),
+        "dst_path": str(dst_p),
+        "experts_written": written,
+        "n_layers": n_layers,
+        "permutations": permutations,
+    }
+
+
 @dataclass
 class _HotEntry:
     payload: ExpertPayload
@@ -1576,7 +2384,7 @@ class _HotEntry:
 
 
 class HotExpertLRUCache:
-    """Thread-safe byte-bounded LRU expert residency pool (CPU packed or compact Metal GPU pool)."""
+    """Thread-safe byte-bounded L1 Metal/CPU LRU + optional bounded CPU-packed L2 pool."""
 
     def __init__(
         self,
@@ -1584,50 +2392,113 @@ class HotExpertLRUCache:
         max_expert_cache_mb: float = 640.0,
         hot_pin_threshold: int = 0,
         resident_mode: Literal["packed", "metal"] = "packed",
+        l2_cpu_cache_mb: float = 0.0,
+        admission_policy: Literal["lru", "freq"] = "lru",
         on_evict: Optional[Callable[[tuple[int, int], ExpertPayload], None]] = None,
     ) -> None:
         if float(max_expert_cache_mb) <= 0.0:
             raise ValueError(f"max_expert_cache_mb must be > 0, got {max_expert_cache_mb}")
         if resident_mode not in ("packed", "metal"):
             raise ValueError(f"Unsupported resident_mode={resident_mode!r}; expected 'packed' or 'metal'")
+        if admission_policy not in ("lru", "freq"):
+            raise ValueError(f"Unsupported admission_policy={admission_policy!r}; expected 'lru' or 'freq'")
         self.max_bytes = int(round(float(max_expert_cache_mb) * (1024**2)))
         self.hot_pin_threshold = int(hot_pin_threshold)
         self.resident_mode = resident_mode
+        self.admission_policy = admission_policy
         self._on_evict = on_evict
         self._lock = threading.RLock()
         self._entries: OrderedDict[tuple[int, int], _HotEntry] = OrderedDict()
         self._router_freq: dict[tuple[int, int], int] = {}
+        self._freq_lookups = 0
         self._resident_bytes = 0
         self._peak_resident_bytes = 0
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        self._bypass_skips = 0
+        self._l2_max_bytes = max(0, int(round(float(l2_cpu_cache_mb) * (1024**2))))
+        self._l2_entries: OrderedDict[tuple[int, int], tuple[ExpertPayload, int]] = OrderedDict()
+        self._l2_bytes = 0
+        self._l2_hits = 0
 
     def _prepare_payload(self, payload: ExpertPayload) -> ExpertPayload:
         if self.resident_mode == "metal" and payload.metal_packed is None:
             return ExpertPayload(
                 layer_idx=payload.layer_idx,
                 expert_idx=payload.expert_idx,
-                projections=payload.projections,
+                projections=payload.projections if self._l2_max_bytes > 0 else {},
                 unpacked=None,
-                metal_packed=payload.to_metal_packed(),
+                metal_packed=payload.to_metal_packed(sync=False),
             )
         return payload
+
+    def peek(self, layer_idx: int, expert_idx: int) -> Optional[ExpertPayload]:
+        """Non-mutating L1 cache lookup used during hot-only speculative drafting."""
+        key = (int(layer_idx), int(expert_idx))
+        with self._lock:
+            entry = self._entries.get(key)
+            return entry.payload if entry is not None else None
+
+    def _demote_to_l2_locked(self, key: tuple[int, int], payload: ExpertPayload) -> None:
+        if self._l2_max_bytes <= 0:
+            return
+        cpu_pl = ExpertPayload(
+            layer_idx=payload.layer_idx,
+            expert_idx=payload.expert_idx,
+            projections=payload.projections,
+            unpacked=None,
+            metal_packed=None,
+        )
+        nbytes = max(1, int(cpu_pl.nbytes))
+        if nbytes > self._l2_max_bytes:
+            return
+        old = self._l2_entries.pop(key, None)
+        if old is not None:
+            self._l2_bytes -= old[1]
+        while self._l2_bytes + nbytes > self._l2_max_bytes and self._l2_entries:
+            _, (_, victim_b) = self._l2_entries.popitem(last=False)
+            self._l2_bytes -= victim_b
+        self._l2_entries[key] = (cpu_pl, nbytes)
+        self._l2_entries.move_to_end(key, last=True)
+        self._l2_bytes += nbytes
 
     def get(self, layer_idx: int, expert_idx: int) -> Optional[ExpertPayload]:
         key = (int(layer_idx), int(expert_idx))
         with self._lock:
             self._router_freq[key] = self._router_freq.get(key, 0) + 1
+            self._freq_lookups += 1
+            if self.admission_policy == "freq" and (self._freq_lookups & 4095) == 0:
+                for fk in list(self._router_freq):
+                    fv = self._router_freq[fk]
+                    if fv > 1:
+                        self._router_freq[fk] = max(1, fv >> 1)
             entry = self._entries.get(key)
-            if entry is None:
-                self._misses += 1
-                return None
-            entry.hits += 1
-            if self.hot_pin_threshold > 0 and self._router_freq[key] >= self.hot_pin_threshold:
-                entry.pinned = True
-            self._entries.move_to_end(key, last=True)
-            self._hits += 1
-            return entry.payload
+            if entry is not None:
+                entry.hits += 1
+                if self.hot_pin_threshold > 0 and self._router_freq[key] >= self.hot_pin_threshold:
+                    entry.pinned = True
+                self._entries.move_to_end(key, last=True)
+                self._hits += 1
+                return entry.payload
+            l2_hit = self._l2_entries.pop(key, None) if self._l2_max_bytes > 0 else None
+            if l2_hit is not None:
+                cpu_pl, l2_b = l2_hit
+                self._l2_bytes -= l2_b
+                self._l2_hits += 1
+                prepared = self._prepare_payload(cpu_pl)
+                nbytes = max(1, int(prepared.nbytes))
+                if nbytes <= self.max_bytes:
+                    auto_pin = bool(self.hot_pin_threshold > 0 and self._router_freq.get(key, 0) >= self.hot_pin_threshold)
+                    self._evict_until_fit(needed=nbytes)
+                    self._entries[key] = _HotEntry(payload=prepared, nbytes=nbytes, pinned=auto_pin)
+                    self._resident_bytes += nbytes
+                    if self._resident_bytes > self._peak_resident_bytes:
+                        self._peak_resident_bytes = self._resident_bytes
+                self._hits += 1
+                return prepared
+            self._misses += 1
+            return None
 
     def record_miss(self, layer_idx: int, expert_idx: int) -> None:
         key = (int(layer_idx), int(expert_idx))
@@ -1652,6 +2523,10 @@ class HotExpertLRUCache:
                 old = self._entries.pop(key)
                 self._resident_bytes -= old.nbytes
                 pinned = pinned or old.pinned
+            if self._l2_max_bytes > 0:
+                l2_dup = self._l2_entries.pop(key, None)
+                if l2_dup is not None:
+                    self._l2_bytes -= l2_dup[1]
             if nbytes > self.max_bytes:
                 raise ValueError(f"Single expert ({nbytes} B) exceeds max_expert_cache_bytes ({self.max_bytes} B)")
 
@@ -1671,6 +2546,95 @@ class HotExpertLRUCache:
             if existing is not None:
                 return existing.payload
         return self.put(payload, pinned=pinned)
+
+    def seed_hot_priors(
+        self,
+        hot_experts_by_layer: Mapping[Any, Sequence[int]],
+        *,
+        prior_weight: int = 16,
+    ) -> int:
+        """Seed router frequency counters from profiled offline co-activation / routing priors."""
+        seeded = 0
+        w_min = max(1, int(prior_weight))
+        with self._lock:
+            for lyr_raw, eids in hot_experts_by_layer.items():
+                lyr_i = int(lyr_raw)
+                for eid_raw in eids:
+                    key = (lyr_i, int(eid_raw))
+                    if self._router_freq.get(key, 0) < w_min:
+                        self._router_freq[key] = w_min
+                        seeded += 1
+        return seeded
+
+    def admit_or_prepare(self, payload: ExpertPayload, *, pinned: bool = False) -> ExpertPayload:
+        """Admit payload under L1 policy (`lru` always inserts; `freq` bypasses one-hit cold scans)."""
+        if self.admission_policy != "freq":
+            return self.put_if_absent(payload, pinned=pinned)
+        key = (int(payload.layer_idx), int(payload.expert_idx))
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                return existing.payload
+        prepared = self._prepare_payload(payload)
+        nbytes = max(1, int(prepared.nbytes))
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                return existing.payload
+            if nbytes > self.max_bytes:
+                self._bypass_skips += 1
+                return prepared
+            auto_pin = bool(self.hot_pin_threshold > 0 and self._router_freq.get(key, 0) >= self.hot_pin_threshold)
+            if self._resident_bytes + nbytes <= self.max_bytes:
+                if self._l2_max_bytes > 0:
+                    l2_dup = self._l2_entries.pop(key, None)
+                    if l2_dup is not None:
+                        self._l2_bytes -= l2_dup[1]
+                self._entries[key] = _HotEntry(payload=prepared, nbytes=nbytes, pinned=bool(pinned or auto_pin))
+                self._resident_bytes += nbytes
+                if self._resident_bytes > self._peak_resident_bytes:
+                    self._peak_resident_bytes = self._resident_bytes
+                return prepared
+
+            new_freq = int(self._router_freq.get(key, 1))
+            cands: list[tuple[int, tuple[int, int]]] = []
+            for ck, cent in self._entries.items():
+                if not cent.pinned:
+                    cands.append((int(self._router_freq.get(ck, 1)), ck))
+                    if len(cands) >= 16:
+                        break
+            if not cands:
+                self._bypass_skips += 1
+                return prepared
+            cands.sort(key=lambda item: item[0])
+            if new_freq < cands[0][0]:
+                self._bypass_skips += 1
+                return prepared
+            for _, vkey in cands:
+                if self._resident_bytes + nbytes <= self.max_bytes:
+                    break
+                victim = self._entries.pop(vkey, None)
+                if victim is None:
+                    continue
+                self._resident_bytes -= victim.nbytes
+                self._evictions += 1
+                self._demote_to_l2_locked(vkey, victim.payload)
+                if self._on_evict is not None:
+                    self._on_evict(vkey, victim.payload)
+            if self._resident_bytes + nbytes > self.max_bytes:
+                self._evict_until_fit(needed=nbytes)
+            if self._resident_bytes + nbytes <= self.max_bytes:
+                if self._l2_max_bytes > 0:
+                    l2_dup = self._l2_entries.pop(key, None)
+                    if l2_dup is not None:
+                        self._l2_bytes -= l2_dup[1]
+                self._entries[key] = _HotEntry(payload=prepared, nbytes=nbytes, pinned=bool(pinned or auto_pin))
+                self._resident_bytes += nbytes
+                if self._resident_bytes > self._peak_resident_bytes:
+                    self._peak_resident_bytes = self._resident_bytes
+                return prepared
+            self._bypass_skips += 1
+            return prepared
 
     def pin(self, layer_idx: int, expert_idx: int, pinned: bool = True) -> bool:
         key = (int(layer_idx), int(expert_idx))
@@ -1692,6 +2656,7 @@ class HotExpertLRUCache:
                 self._entries.pop(victim_key)
                 self._resident_bytes -= victim.nbytes
                 self._evictions += 1
+                self._demote_to_l2_locked(victim_key, victim.payload)
                 if self._on_evict is not None:
                     self._on_evict(victim_key, victim.payload)
                 if self._resident_bytes + needed <= self.max_bytes:
@@ -1701,6 +2666,8 @@ class HotExpertLRUCache:
         with self._lock:
             self._entries.clear()
             self._resident_bytes = 0
+            self._l2_entries.clear()
+            self._l2_bytes = 0
         if self.resident_mode == "metal":
             import mlx.core as mx
 
@@ -1724,6 +2691,11 @@ class HotExpertLRUCache:
                 "misses": self._misses,
                 "hit_rate": round(float(self._hits) / max(tot, 1), 4),
                 "evictions": self._evictions,
+                "bypass_skips": self._bypass_skips,
+                "admission_policy": self.admission_policy,
+                "l2_experts": len(self._l2_entries),
+                "l2_resident_mb": round(self._l2_bytes / (1024**2), 3),
+                "l2_hits": self._l2_hits,
             }
 
 
@@ -1737,29 +2709,50 @@ class ExpertPrefetcher:
         max_expert_cache_mb: float = 640.0,
         hot_pin_threshold: int = 0,
         resident_mode: Literal["packed", "metal"] = "packed",
-        prefetch_workers: int = 2,
+        prefetch_workers: int = 6,
         unpack_on_read: bool = False,
+        l2_cpu_cache_mb: float = 0.0,
+        admission_policy: Literal["lru", "freq"] = "lru",
     ) -> None:
         self.reader = reader
         self.cache = HotExpertLRUCache(
             max_expert_cache_mb=max_expert_cache_mb,
             hot_pin_threshold=hot_pin_threshold,
             resident_mode=resident_mode,
+            l2_cpu_cache_mb=l2_cpu_cache_mb,
+            admission_policy=admission_policy,
         )
         self.unpack_on_read = bool(unpack_on_read)
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(prefetch_workers)), thread_name_prefix="fermat-moe-io")
         self._lock = threading.Lock()
         self._inflight: dict[tuple[int, int], Future[ExpertPayload]] = {}
+        self._lookahead_layer: int = -1
+        self._lookahead_by_eid: dict[int, Future[list[ExpertPayload]]] = {}
+        self._lookahead_futs: list[Future[list[ExpertPayload]]] = []
         self._prefetch_submitted = 0
         self._prefetch_hits = 0
         self._prefetch_wasted = 0
         self._sync_loads = 0
         self._load_s_total = 0.0
         self._closed = False
+        self.cancel_event: Optional[threading.Event] = None
+        self.on_prefill_layer: Optional[Callable[[int, int, int], None]] = None
+        self.last_token_logits_only: bool = False
+        self.hot_only_mode: bool = False
+        self.adaptive_topk_min: int = 0
+        self.adaptive_topk_prob_threshold: float = 0.0
 
-    def _load_one(self, layer_idx: int, expert_idx: int) -> ExpertPayload:
+    def _load_one(self, layer_idx: int, expert_idx: int, *, use_page_cache: bool = False) -> ExpertPayload:
         t0 = time.perf_counter()
-        payload = self.reader.read_expert(layer_idx, expert_idx, unpack=self.unpack_on_read)
+        if hasattr(self.reader, "_fd_cached"):
+            payload = self.reader.read_expert(
+                layer_idx,
+                expert_idx,
+                unpack=self.unpack_on_read,
+                use_page_cache=use_page_cache,
+            )
+        else:
+            payload = self.reader.read_expert(layer_idx, expert_idx, unpack=self.unpack_on_read)
         dt = time.perf_counter() - t0
         with self._lock:
             self._load_s_total += dt
@@ -1767,15 +2760,203 @@ class ExpertPrefetcher:
 
     def flush_stale_prefetches(self, current_layer_idx: int) -> int:
         """Discard unused speculative futures from earlier layers so ``_inflight`` stays bounded."""
+        lyr = int(current_layer_idx)
         discarded = 0
+        stale_la: list[Future[list[ExpertPayload]]] = []
         with self._lock:
-            stale = [k for k in self._inflight if k[0] < int(current_layer_idx)]
+            stale = [k for k in self._inflight if k[0] < lyr]
             for k in stale:
                 fut = self._inflight.pop(k)
                 fut.cancel()
                 self._prefetch_wasted += 1
                 discarded += 1
+            if self._lookahead_layer >= 0 and (self._lookahead_layer < lyr or lyr == 0):
+                stale_la = self._lookahead_futs
+                self._lookahead_futs = []
+                self._lookahead_by_eid = {}
+                self._lookahead_layer = -1
+        for lf in stale_la:
+            if not lf.done():
+                lf.cancel()
         return discarded
+
+    def cancel_lookahead(self) -> None:
+        """Cancel any pending lookahead span futures and clear lookahead state."""
+        with self._lock:
+            futs = self._lookahead_futs
+            self._lookahead_futs = []
+            self._lookahead_by_eid = {}
+            self._lookahead_layer = -1
+        for lf in futs:
+            if not lf.done():
+                lf.cancel()
+
+    def _span_read_fn(self) -> Any:
+        if (
+            self.cache.resident_mode == "metal"
+            and self.cache._l2_max_bytes == 0
+            and not self.unpack_on_read
+            and getattr(self.reader, "_mm", None) is None
+            and hasattr(self.reader, "read_planned_span_metal")
+        ):
+            return self.reader.read_planned_span_metal
+        return self.reader.read_planned_span
+
+    def submit_lookahead_spans(
+        self,
+        layer_idx: int,
+        expert_ids: Sequence[int],
+        *,
+        use_page_cache: bool = False,
+    ) -> int:
+        """Schedule coalesced background reads for next-layer lookahead cold candidates."""
+        if self._closed or not hasattr(self.reader, "plan_contiguous_spans") or getattr(self.reader, "_mm", None) is not None:
+            return 0
+        lyr = int(layer_idx)
+        self.cancel_lookahead()
+        cold = [
+            int(e)
+            for e in dict.fromkeys(int(x) for x in expert_ids)
+            if self.cache.peek(lyr, int(e)) is None and self.reader.has_expert(lyr, int(e))
+        ]
+        if not cold:
+            return 0
+        spans = self.reader.plan_contiguous_spans(lyr, cold)
+        if not spans:
+            return 0
+        read_fn = self._span_read_fn()
+        by_eid: dict[int, Future[list[ExpertPayload]]] = {}
+        futs: list[Future[list[ExpertPayload]]] = []
+        with self._lock:
+            if self._closed:
+                return 0
+            for s0, s1, items in spans:
+                fut = self._pool.submit(
+                    read_fn,
+                    lyr,
+                    s0,
+                    s1,
+                    items,
+                    unpack=self.unpack_on_read,
+                    use_page_cache=use_page_cache,
+                )
+                futs.append(fut)
+                for _, _, _, eid_i in items:
+                    by_eid[int(eid_i)] = fut
+            stale_futs = self._lookahead_futs
+            self._lookahead_layer = lyr
+            self._lookahead_by_eid = by_eid
+            self._lookahead_futs = futs
+            self._prefetch_submitted += len(cold)
+        for sf in stale_futs:
+            if not sf.done():
+                sf.cancel()
+        return len(cold)
+
+    def take_lookahead_for_layer(
+        self,
+        layer_idx: int,
+    ) -> tuple[dict[int, Future[list[ExpertPayload]]], list[Future[list[ExpertPayload]]]]:
+        """Atomically take any active lookahead futures matching ``layer_idx`` (canceling stale ones)."""
+        lyr = int(layer_idx)
+        stale_futs: list[Future[list[ExpertPayload]]] = []
+        with self._lock:
+            if self._lookahead_layer == lyr:
+                by_eid = self._lookahead_by_eid
+                futs = self._lookahead_futs
+                self._lookahead_by_eid = {}
+                self._lookahead_futs = []
+                self._lookahead_layer = -1
+                return by_eid, futs
+            if self._lookahead_futs:
+                stale_futs = self._lookahead_futs
+                self._lookahead_futs = []
+                self._lookahead_by_eid = {}
+            self._lookahead_layer = -1
+        for sf in stale_futs:
+            if not sf.done():
+                sf.cancel()
+        return {}, []
+
+    def submit_cold_eids(
+        self,
+        layer_idx: int,
+        missing_eids: Sequence[int],
+        *,
+        use_page_cache: bool = True,
+    ) -> tuple[dict[int, Future[ExpertPayload]], list[Future[list[ExpertPayload]]], list[tuple[int, int]]]:
+        """Dispatch already-verified cold misses onto the worker pool without re-probing L1 counters."""
+        lyr = int(layer_idx)
+        pending_single: dict[int, Future[ExpertPayload]] = {}
+        claimed_keys: list[tuple[int, int]] = []
+        span_futs: list[Future[list[ExpertPayload]]] = []
+        clean_eids = list(dict.fromkeys(int(e) for e in missing_eids))
+        if not clean_eids:
+            return pending_single, span_futs, claimed_keys
+
+        read_fn = self._span_read_fn()
+        min_span_eids = 1 if getattr(read_fn, "__name__", "") == "read_planned_span_metal" else 2
+        if len(clean_eids) >= min_span_eids and hasattr(self.reader, "plan_contiguous_spans") and getattr(self.reader, "_mm", None) is None:
+            with self._lock:
+                self._sync_loads += len(clean_eids)
+            for s0, s1, items in self.reader.plan_contiguous_spans(lyr, clean_eids):
+                span_futs.append(
+                    self._pool.submit(
+                        read_fn,
+                        lyr,
+                        s0,
+                        s1,
+                        items,
+                        unpack=self.unpack_on_read,
+                        use_page_cache=use_page_cache,
+                    )
+                )
+        elif len(clean_eids) >= 2 and hasattr(self.reader, "read_experts_contiguous"):
+            with self._lock:
+                self._sync_loads += len(clean_eids)
+            span_futs.append(
+                self._pool.submit(
+                    self.reader.read_experts_contiguous,
+                    lyr,
+                    clean_eids,
+                    unpack=self.unpack_on_read,
+                    use_page_cache=use_page_cache,
+                )
+            )
+        else:
+            for eid in clean_eids:
+                key = (lyr, eid)
+                with self._lock:
+                    fut = self._inflight.get(key)
+                    if fut is not None:
+                        self._prefetch_hits += 1
+                    else:
+                        fut = self._pool.submit(self._load_one, lyr, eid, use_page_cache=use_page_cache)
+                        self._inflight[key] = fut
+                        self._sync_loads += 1
+                pending_single[eid] = fut
+                claimed_keys.append(key)
+        return pending_single, span_futs, claimed_keys
+
+    def _collect_cold_raw(
+        self,
+        pending_single: Mapping[int, Future[ExpertPayload]],
+        span_futs: Sequence[Future[list[ExpertPayload]]],
+        claimed_keys: Sequence[tuple[int, int]],
+    ) -> dict[int, ExpertPayload]:
+        raw_map: dict[int, ExpertPayload] = {}
+        try:
+            for eid, fut in pending_single.items():
+                raw_map[int(eid)] = fut.result()
+            for sfut in span_futs:
+                for payload in sfut.result():
+                    raw_map[int(payload.expert_idx)] = payload
+        finally:
+            if claimed_keys:
+                with self._lock:
+                    for key in claimed_keys:
+                        self._inflight.pop(key, None)
+        return raw_map
 
     def prefetch_layer(self, layer_idx: int, expert_ids: Sequence[int]) -> list[tuple[int, int]]:
         """Schedule non-blocking background reads for ``(layer_idx, eid)`` not currently hot in cache."""
@@ -1794,40 +2975,82 @@ class ExpertPrefetcher:
                 scheduled.append(key)
         return scheduled
 
-    def get_or_load_experts(self, layer_idx: int, expert_ids: Sequence[int]) -> dict[int, ExpertPayload]:
-        """Return all requested experts for ``layer_idx``, consuming prefetch futures & filling cache."""
-        out: dict[int, ExpertPayload] = {}
-        pending_futs: dict[int, Future[ExpertPayload]] = {}
+    def split_hot_and_submit_cold(
+        self,
+        layer_idx: int,
+        expert_ids: Sequence[int],
+        *,
+        use_page_cache: bool = True,
+    ) -> tuple[
+        dict[int, ExpertPayload],
+        dict[int, Future[ExpertPayload]],
+        list[Future[list[ExpertPayload]]],
+        list[tuple[int, int]],
+    ]:
+        """Resolve L1/L2 cached experts immediately and dispatch parallel cold spans onto ``_pool``."""
+        lyr = int(layer_idx)
+        hot_map: dict[int, ExpertPayload] = {}
+        pending_single: dict[int, Future[ExpertPayload]] = {}
         claimed_keys: list[tuple[int, int]] = []
+        missing_eids: list[int] = []
+        seen: set[int] = set()
 
         for raw_eid in expert_ids:
             eid = int(raw_eid)
-            if eid in out or eid in pending_futs:
+            if eid in seen:
                 continue
-            cached = self.cache.get(layer_idx, eid)
+            seen.add(eid)
+            cached = self.cache.get(lyr, eid)
             if cached is not None:
-                out[eid] = cached
+                hot_map[eid] = cached
                 continue
-
-            key = (int(layer_idx), eid)
+            key = (lyr, eid)
             with self._lock:
                 fut = self._inflight.get(key)
                 if fut is not None:
                     self._prefetch_hits += 1
+                    pending_single[eid] = fut
+                    claimed_keys.append(key)
                 else:
-                    fut = self._pool.submit(self._load_one, key[0], key[1])
-                    self._inflight[key] = fut
-                    self._sync_loads += 1
-            pending_futs[eid] = fut
-            claimed_keys.append(key)
+                    missing_eids.append(eid)
 
-        for eid, fut in pending_futs.items():
-            payload = fut.result()
-            out[eid] = self.cache.put_if_absent(payload)
-        with self._lock:
-            for key in claimed_keys:
-                self._inflight.pop(key, None)
-        return out
+        cold_single, span_futs, cold_claimed = self.submit_cold_eids(
+            lyr,
+            missing_eids,
+            use_page_cache=use_page_cache,
+        )
+        pending_single.update(cold_single)
+        claimed_keys.extend(cold_claimed)
+        return hot_map, pending_single, span_futs, claimed_keys
+
+    def finish_cold_loads(
+        self,
+        pending_single: Mapping[int, Future[ExpertPayload]],
+        span_futs: Sequence[Future[list[ExpertPayload]]],
+        claimed_keys: Sequence[tuple[int, int]],
+    ) -> dict[int, ExpertPayload]:
+        """Collect in-flight single/span reads, promote into L1 cache, and release inflight locks."""
+        raw_map = self._collect_cold_raw(pending_single, span_futs, claimed_keys)
+        return {eid: self.cache.admit_or_prepare(payload) for eid, payload in raw_map.items()}
+
+    def get_or_load_experts(
+        self,
+        layer_idx: int,
+        expert_ids: Sequence[int],
+        *,
+        use_page_cache: bool = False,
+    ) -> dict[int, ExpertPayload]:
+        """Return all requested experts for ``layer_idx``, coalescing multi-expert misses into parallel spans."""
+        hot_map, pending_single, span_futs, claimed_keys = self.split_hot_and_submit_cold(
+            layer_idx,
+            expert_ids,
+            use_page_cache=use_page_cache,
+        )
+        if not pending_single and not span_futs:
+            return hot_map
+        cold_map = self.finish_cold_loads(pending_single, span_futs, claimed_keys)
+        hot_map.update(cold_map)
+        return hot_map
 
     def stats(self) -> dict[str, Any]:
         c_stats = self.cache.stats()
@@ -1848,6 +3071,7 @@ class ExpertPrefetcher:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            self.cancel_lookahead()
             with self._lock:
                 for fut in self._inflight.values():
                     fut.cancel()
@@ -1878,6 +3102,7 @@ class StreamingSwitchGLU:
         prefetch_ahead: bool = True,
         next_gate: Optional[Callable[[Any], Any]] = None,
         router_lookahead: bool = True,
+        gate_module: Optional[Callable[[Any], Any]] = None,
     ) -> None:
         self.layer_idx = int(layer_idx)
         self.prefetcher = prefetcher
@@ -1890,6 +3115,61 @@ class StreamingSwitchGLU:
         self.prefetch_ahead = bool(prefetch_ahead)
         self.next_gate = next_gate
         self.router_lookahead = bool(router_lookahead)
+        self.gate_module = gate_module
+        self.lookahead_k = min(8, int(self.num_experts))
+        self._hc_lookahead_active: bool = False
+        self._pending_next_idx: Optional[Any] = None
+
+    def _select_adaptive_slots(
+        self,
+        flat_x: Any,
+        eids_1d: Sequence[int],
+        scores: Optional[Any],
+    ) -> tuple[list[int], float, Optional[Any]]:
+        """Keep top `min_k` slots, any L1-resident slot (zero I/O), and cold slots with prob >= threshold."""
+        import mlx.core as mx
+
+        thr = float(getattr(self.prefetcher, "adaptive_topk_prob_threshold", 0.0))
+        min_k = int(getattr(self.prefetcher, "adaptive_topk_min", 0))
+        if thr <= 0.0 or min_k <= 0 or min_k >= self.top_k:
+            return list(range(self.top_k)), 1.0, scores
+        if scores is not None:
+            raw_w = scores.reshape(-1, self.top_k).astype(mx.float32)[0]
+        elif self.gate_module is not None:
+            try:
+                g_out = self.gate_module(flat_x)
+                if isinstance(g_out, tuple) and len(g_out) == 2:
+                    raw_w = g_out[1].reshape(-1, self.top_k).astype(mx.float32)[0]
+                else:
+                    idx_mx = mx.array([list(eids_1d)], dtype=mx.int32)
+                    raw_w = mx.softmax(
+                        mx.take_along_axis(g_out.reshape(1, -1).astype(mx.float32), idx_mx, axis=-1),
+                        axis=-1,
+                    )[0]
+            except Exception:
+                return list(range(self.top_k)), 1.0, scores
+        else:
+            return list(range(self.top_k)), 1.0, scores
+
+        w_np = np.asarray(raw_w, dtype=np.float32).reshape(-1)[: self.top_k]
+        w_sum = float(w_np.sum())
+        p_vec = (w_np / w_sum) if (self.norm_topk_prob and w_sum > 1e-9) else w_np
+        ranked = sorted(range(self.top_k), key=lambda s: float(p_vec[s]), reverse=True)
+        kept_set: set[int] = set()
+        for rank, slot in enumerate(ranked):
+            eid = int(eids_1d[slot])
+            if rank < min_k or float(p_vec[slot]) >= thr or self.prefetcher.cache.peek(self.layer_idx, eid) is not None:
+                kept_set.add(slot)
+        if len(kept_set) >= self.top_k:
+            return list(range(self.top_k)), 1.0, scores
+        kept_slots = [s for s in range(self.top_k) if s in kept_set]
+        if scores is not None:
+            keep_mask = mx.array([1.0 if s in kept_set else 0.0 for s in range(self.top_k)], dtype=mx.float32)
+            masked_scores = scores.reshape(-1, self.top_k).astype(mx.float32) * keep_mask
+            return kept_slots, 1.0, masked_scores
+        p_kept = float(sum(float(p_vec[s]) for s in kept_slots))
+        renorm = (1.0 / max(p_kept, 1e-6)) if (self.norm_topk_prob and 0.0 < p_kept < 1.0) else 1.0
+        return kept_slots, renorm, None
 
     def _next_layer_candidates(self, flat_x: Any, next_lyr: int, override: Optional[Sequence[int]]) -> list[int]:
         if override is not None:
@@ -1919,6 +3199,11 @@ class StreamingSwitchGLU:
                     break
         return merged
 
+    def _check_cancel(self) -> None:
+        ev = getattr(self.prefetcher, "cancel_event", None)
+        if ev is not None and ev.is_set():
+            raise MoEStreamingCancelled("Generation cancelled during MoE streaming")
+
     def __call__(
         self,
         x: Any,
@@ -1930,28 +3215,200 @@ class StreamingSwitchGLU:
         """Compute Metal-streamed top-k MoE SwiGLU output (weighted if `scores` given, else `(..., k, D)`)."""
         import mlx.core as mx
 
+        self._check_cancel()
         orig_shape = x.shape
         hidden = int(orig_shape[-1])
         flat_x = x.reshape(-1, hidden)
-        flat_idx = np.asarray(indices, dtype=np.int64).reshape(-1, self.top_k)
         n_tok = int(flat_x.shape[0])
+        is_hot_only = bool(getattr(self.prefetcher, "hot_only_mode", False))
+        lookahead_eids_next: list[int] = []
+        if n_tok == 1 and self._pending_next_idx is not None and not is_hot_only:
+            pending_n = self._pending_next_idx
+            self._pending_next_idx = None
+            both_np = np.asarray(
+                mx.concatenate([indices.reshape(-1), pending_n.reshape(-1)], axis=0),
+                dtype=np.int64,
+            )
+            flat_idx = both_np[: self.top_k].reshape(1, self.top_k)
+            lookahead_eids_next = [int(e) for e in both_np[self.top_k :]]
+        else:
+            self._pending_next_idx = None
+            if n_tok != 1 or is_hot_only:
+                self.prefetcher.cancel_lookahead()
+            flat_idx = np.asarray(indices, dtype=np.int64).reshape(-1, self.top_k)
+        rot_cache: dict[tuple[int, int, int], Any] = {}
+        metal_ok = _use_metal_kernels()
+        work_dt = flat_x.dtype if flat_x.dtype in (mx.float16, mx.float32) else mx.float16
+
+        def _shared_xrot(payload: Any, row_idx: Any = None) -> Any:
+            if not metal_ok or n_tok > 16:
+                return None
+            m_p = getattr(payload, "metal_packed", None)
+            projs = getattr(m_p, "projections", None) if m_p is not None else getattr(payload, "projections", None)
+            if not projs or "gate_proj" not in projs or "up_proj" not in projs:
+                return None
+            gm = projs["gate_proj"]
+            um = projs["up_proj"]
+            if int(gm.seed) != int(um.seed) or int(gm.block_dim) != int(um.block_dim):
+                return None
+            rkey = (int(gm.shape[1]), int(gm.seed) & 0xFFFFFFFF, int(gm.block_dim))
+            xr = rot_cache.get(rkey)
+            if xr is None:
+                signs = getattr(gm, "signs", None)
+                if signs is None:
+                    signs = _get_rht_signs_mlx(rkey[0], rkey[1])
+                fx = flat_x if flat_x.dtype == work_dt else flat_x.astype(work_dt)
+                xr = _apply_rht_mlx(fx, signs, rkey[2])
+                rot_cache[rkey] = xr
+            return xr[row_idx] if row_idx is not None else xr
+
+        if n_tok == 1 and getattr(self.prefetcher, "hot_only_mode", False):
+            eids_1d = [int(e) for e in flat_idx[0]]
+            res_pls = [self.prefetcher.cache.peek(self.layer_idx, eid) for eid in eids_1d]
+            slot_outs: dict[int, Any] = {
+                slot: forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0]
+                for slot, pl in enumerate(res_pls)
+                if pl is not None
+            }
+            n_res = len(slot_outs)
+            if scores is None:
+                if n_res == 0:
+                    y_hot = mx.zeros((*orig_shape[:-1], self.top_k, hidden), dtype=x.dtype)
+                else:
+                    scale_miss = min(2.5, float(self.top_k) / float(n_res)) if n_res < self.top_k else 1.0
+                    zero_row = mx.zeros((hidden,), dtype=x.dtype)
+                    rows_out = [
+                        (
+                            (slot_outs[s] * scale_miss).astype(x.dtype)
+                            if (s in slot_outs and scale_miss != 1.0)
+                            else slot_outs[s].astype(x.dtype)
+                            if s in slot_outs
+                            else zero_row
+                        )
+                        for s in range(self.top_k)
+                    ]
+                    y_hot = mx.stack(rows_out, axis=0).reshape(*orig_shape[:-1], self.top_k, hidden)
+                return y_hot
+            if n_res == 0:
+                acc = mx.zeros((1, hidden), dtype=mx.float32)
+            else:
+                flat_scores = scores.reshape(-1, self.top_k).astype(mx.float32)
+                keep_mask = mx.array([1.0 if s in slot_outs else 0.0 for s in range(self.top_k)], dtype=mx.float32)
+                w_masked = flat_scores[0] * keep_mask
+                if self.norm_topk_prob:
+                    w_sum = mx.sum(w_masked, axis=-1, keepdims=True)
+                    w_masked = w_masked / mx.maximum(w_sum, mx.array(1e-9, dtype=mx.float32))
+                zero_f32 = mx.zeros((hidden,), dtype=mx.float32)
+                ys_f32 = mx.stack(
+                    [slot_outs[s].astype(mx.float32) if s in slot_outs else zero_f32 for s in range(self.top_k)],
+                    axis=0,
+                )
+                acc = mx.sum(ys_f32 * w_masked[:, None], axis=0, keepdims=True)
+            if self.shared_expert is not None:
+                acc = acc + self.shared_expert(flat_x).astype(mx.float32)
+            out = acc.reshape(orig_shape)
+            return out.astype(x.dtype) if out.dtype != x.dtype else out
 
         self.prefetcher.flush_stale_prefetches(self.layer_idx)
         next_lyr = self.layer_idx + 1
-        if self.prefetch_ahead and next_lyr < self.n_layers_total:
+        use_hc_la = bool(n_tok == 1 and self.prefetch_ahead and self._hc_lookahead_active)
+        if n_tok == 1 and self.prefetch_ahead and not self._hc_lookahead_active and next_lyr < self.n_layers_total:
             cands = self._next_layer_candidates(flat_x, next_lyr, next_layer_candidates)
             if cands:
                 self.prefetcher.prefetch_layer(next_lyr, cands)
 
-        unique_eids = sorted({int(e) for e in flat_idx.reshape(-1)})
-        expert_map = self.prefetcher.get_or_load_experts(self.layer_idx, unique_eids)
-
         if n_tok == 1:
             eids_1d = [int(e) for e in flat_idx[0]]
-            ys_1d = mx.stack([forward_swiglu_mlx(flat_x, expert_map[eid])[0] for eid in eids_1d], axis=0)
-            if scores is None:
+            kept_slots, renorm_scale, eff_scores = self._select_adaptive_slots(flat_x, eids_1d, scores)
+            unique_eids = sorted({eids_1d[s] for s in kept_slots})
+            if use_hc_la:
+                la_by_eid, la_futs = self.prefetcher.take_lookahead_for_layer(self.layer_idx)
+                hot_map: dict[int, ExpertPayload] = {}
+                la_needed_eids: set[int] = set()
+                demand_eids: list[int] = []
+                la_hits_n = 0
+                for eid in unique_eids:
+                    cached = self.prefetcher.cache.get(self.layer_idx, eid)
+                    if cached is not None:
+                        hot_map[eid] = cached
+                    elif eid in la_by_eid:
+                        la_needed_eids.add(eid)
+                        la_hits_n += 1
+                    else:
+                        demand_eids.append(eid)
+                if la_hits_n > 0:
+                    with self.prefetcher._lock:
+                        self.prefetcher._prefetch_hits += la_hits_n
+                pending_single, span_futs, claimed = (
+                    self.prefetcher.submit_cold_eids(self.layer_idx, demand_eids, use_page_cache=True)
+                    if demand_eids
+                    else ({}, [], [])
+                )
+                hot_outputs = {eid: forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0] for eid, pl in hot_map.items()}
+                if hot_outputs and demand_eids and hasattr(mx, "async_eval"):
+                    mx.async_eval(*hot_outputs.values())
+                collected_raw: dict[int, ExpertPayload] = {}
+                if la_needed_eids:
+                    waited_ids: set[int] = set()
+                    for eid in la_needed_eids:
+                        fut = la_by_eid[eid]
+                        fid = id(fut)
+                        if fid in waited_ids:
+                            continue
+                        waited_ids.add(fid)
+                        for pl in fut.result():
+                            pe = int(pl.expert_idx)
+                            if pe in la_needed_eids:
+                                collected_raw[pe] = pl
+                for lf in la_futs:
+                    if not lf.done():
+                        lf.cancel()
+                la_by_eid.clear()
+                la_futs.clear()
+                if pending_single or span_futs:
+                    collected_raw.update(self.prefetcher._collect_cold_raw(pending_single, span_futs, claimed))
+                if lookahead_eids_next and next_lyr < self.n_layers_total:
+                    self.prefetcher.submit_lookahead_spans(next_lyr, lookahead_eids_next, use_page_cache=False)
+                for eid in sorted(la_needed_eids.union(demand_eids)):
+                    pl = self.prefetcher.cache.admit_or_prepare(collected_raw[eid])
+                    hot_outputs[eid] = forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0]
+                collected_raw.clear()
+            else:
+                hot_map, pending_single, span_futs, claimed = self.prefetcher.split_hot_and_submit_cold(
+                    self.layer_idx,
+                    unique_eids,
+                    use_page_cache=True,
+                )
+                hot_outputs = {eid: forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0] for eid, pl in hot_map.items()}
+                if hot_outputs and (pending_single or span_futs) and hasattr(mx, "async_eval"):
+                    mx.async_eval(*hot_outputs.values())
+                cold_map = (
+                    self.prefetcher.finish_cold_loads(pending_single, span_futs, claimed)
+                    if (pending_single or span_futs)
+                    else {}
+                )
+                for eid, pl in cold_map.items():
+                    hot_outputs[eid] = forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0]
+            if len(kept_slots) == self.top_k:
+                ys_1d = mx.stack([hot_outputs[eid] for eid in eids_1d], axis=0)
+            else:
+                kept_set = set(kept_slots)
+                sample_row = next(iter(hot_outputs.values()))
+                zero_row = mx.zeros((hidden,), dtype=sample_row.dtype)
+                ys_1d = mx.stack(
+                    [
+                        (hot_outputs[eid] * renorm_scale)
+                        if (s in kept_set and eff_scores is None and renorm_scale != 1.0)
+                        else hot_outputs[eid]
+                        if s in kept_set
+                        else zero_row
+                        for s, eid in enumerate(eids_1d)
+                    ],
+                    axis=0,
+                )
+            if eff_scores is None:
                 return ys_1d.astype(x.dtype).reshape(*orig_shape[:-1], self.top_k, hidden)
-            flat_scores = scores.reshape(-1, self.top_k).astype(mx.float32)
+            flat_scores = eff_scores.reshape(-1, self.top_k).astype(mx.float32)
             if self.norm_topk_prob:
                 flat_scores = flat_scores / mx.maximum(
                     mx.sum(flat_scores, axis=-1, keepdims=True), mx.array(1e-9, dtype=mx.float32)
@@ -1968,34 +3425,160 @@ class StreamingSwitchGLU:
             for slot in range(self.top_k):
                 eid = int(flat_idx[t, slot])
                 eid_to_rows.setdefault(eid, []).append((t, slot))
+        unique_eids = sorted(eid_to_rows)
 
+        if n_tok >= 8 and getattr(self.prefetcher, "on_prefill_layer", None) is not None:
+            self.prefetcher.on_prefill_layer(self.layer_idx + 1, self.n_layers_total, n_tok)
+
+        flat_scores = None
         if scores is not None:
             flat_scores = scores.reshape(-1, self.top_k).astype(mx.float32)
             if self.norm_topk_prob:
                 flat_scores = flat_scores / mx.maximum(
                     mx.sum(flat_scores, axis=-1, keepdims=True), mx.array(1e-9, dtype=mx.float32)
                 )
-            acc = mx.zeros((n_tok, hidden), dtype=mx.float32)
-            for eid, pairs in eid_to_rows.items():
-                payload = expert_map[eid]
+            acc: Any = mx.zeros((n_tok, hidden), dtype=mx.float32)
+            out_k: Any = None
+        else:
+            acc = None
+            out_k = mx.zeros((n_tok, self.top_k, hidden), dtype=x.dtype)
+
+        def _apply_expert_batch(
+            batch_items: list[tuple[int, Any]],
+            *,
+            do_eval: bool = True,
+        ) -> None:
+            nonlocal acc, out_k
+            if not batch_items:
+                return
+            self._check_cancel()
+            tok_chunks: list[Any] = []
+            slot_chunks: list[Any] = []
+            y_chunks: list[Any] = []
+            for eid, payload in batch_items:
+                pairs = eid_to_rows.get(eid)
+                if not pairs:
+                    continue
                 tok_arr = mx.array([p[0] for p in pairs], dtype=mx.int32)
                 slot_arr = mx.array([p[1] for p in pairs], dtype=mx.int32)
-                y_sub = forward_swiglu_mlx(flat_x[tok_arr], payload).astype(mx.float32)
-                w_sub = flat_scores[tok_arr, slot_arr][:, None]
-                acc = acc.at[tok_arr].add(y_sub * w_sub)
+                y_sub = forward_swiglu_mlx(flat_x[tok_arr], payload, x_rot_shared=_shared_xrot(payload, tok_arr))
+                tok_chunks.append(tok_arr)
+                if flat_scores is not None:
+                    w_sub = flat_scores[tok_arr, slot_arr][:, None]
+                    y_chunks.append(y_sub.astype(mx.float32) * w_sub)
+                else:
+                    slot_chunks.append(slot_arr)
+                    y_chunks.append(y_sub.astype(x.dtype))
+            if not tok_chunks:
+                return
+            all_tok = tok_chunks[0] if len(tok_chunks) == 1 else mx.concatenate(tok_chunks, axis=0)
+            all_y = y_chunks[0] if len(y_chunks) == 1 else mx.concatenate(y_chunks, axis=0)
+            if flat_scores is not None:
+                acc = acc.at[all_tok].add(all_y)
+                if do_eval:
+                    mx.eval(acc)
+            else:
+                all_slot = slot_chunks[0] if len(slot_chunks) == 1 else mx.concatenate(slot_chunks, axis=0)
+                out_k = out_k.at[all_tok, all_slot].add(all_y)
+                if do_eval:
+                    mx.eval(out_k)
+
+        batch_size = 4 if n_tok > 1024 else (8 if n_tok > 512 else 16)
+        if n_tok <= 16:
+            # Small-batch speculative verify: parallel QD=6 page-cached reads overlapped with hot Metal experts
+            hot_map, pending_single, span_futs, claimed = self.prefetcher.split_hot_and_submit_cold(
+                self.layer_idx,
+                unique_eids,
+                use_page_cache=True,
+            )
+            if hot_map:
+                _apply_expert_batch(list(hot_map.items()), do_eval=False)
+                if (pending_single or span_futs) and hasattr(mx, "async_eval"):
+                    mx.async_eval(acc if flat_scores is not None else out_k)
+            if pending_single or span_futs:
+                cold_map = self.prefetcher.finish_cold_loads(pending_single, span_futs, claimed)
+                _apply_expert_batch(list(cold_map.items()), do_eval=True)
+            else:
+                mx.eval(acc if flat_scores is not None else out_k)
+        elif len(unique_eids) > batch_size:
+            k_seed = min(12, max(1, int(self.prefetcher.cache.max_bytes // max(1, self.n_layers_total * 1_150_000))))
+            seed_eids = {
+                eid for eid, _ in sorted(eid_to_rows.items(), key=lambda kv: len(kv[1]), reverse=True)[:k_seed]
+            }
+            hot_items: list[tuple[int, Any]] = []
+            cold_eids: list[int] = []
+            for eid in unique_eids:
+                cached = self.prefetcher.cache.get(self.layer_idx, eid)
+                if cached is not None:
+                    hot_items.append((eid, cached))
+                else:
+                    cold_eids.append(eid)
+
+            for i in range(0, len(hot_items), batch_size):
+                _apply_expert_batch(hot_items[i : i + batch_size], do_eval=True)
+
+            recs = getattr(self.prefetcher.reader, "_records", {})
+            cold_eids.sort(key=lambda eid: int(recs.get((self.layer_idx, eid), {}).get("offset", eid)))
+            cold_chunks = [cold_eids[i : i + batch_size] for i in range(0, len(cold_eids), batch_size)]
+
+            def _read_chunk(chunk_ids: list[int]) -> list[ExpertPayload]:
+                if hasattr(self.prefetcher.reader, "read_experts_contiguous"):
+                    return self.prefetcher.reader.read_experts_contiguous(self.layer_idx, chunk_ids)
+                return [self.prefetcher.reader.read_expert(self.layer_idx, ceid) for ceid in chunk_ids]
+
+            next_fut: Optional[Future[list[ExpertPayload]]] = (
+                self.prefetcher._pool.submit(_read_chunk, cold_chunks[0]) if cold_chunks else None
+            )
+            try:
+                for c_idx in range(len(cold_chunks)):
+                    self._check_cancel()
+                    assert next_fut is not None
+                    chunk_payloads = next_fut.result()
+                    if c_idx + 1 < len(cold_chunks):
+                        next_fut = self.prefetcher._pool.submit(_read_chunk, cold_chunks[c_idx + 1])
+                    else:
+                        next_fut = None
+                    self._check_cancel()
+                    batch_items: list[tuple[int, Any]] = []
+                    for pl in chunk_payloads:
+                        m_exp = pl.to_metal_packed(sync=False)
+                        if pl.expert_idx in seed_eids:
+                            seed_pl = (
+                                ExpertPayload(
+                                    layer_idx=pl.layer_idx,
+                                    expert_idx=pl.expert_idx,
+                                    projections=pl.projections if self.prefetcher.cache._l2_max_bytes > 0 else {},
+                                    metal_packed=m_exp,
+                                )
+                                if self.prefetcher.cache.resident_mode == "metal"
+                                else pl
+                            )
+                            self.prefetcher.cache.put_if_absent(seed_pl)
+                        batch_items.append((pl.expert_idx, m_exp))
+                    _apply_expert_batch(batch_items, do_eval=True)
+                    del chunk_payloads, batch_items
+                    if hasattr(mx, "clear_cache") and (c_idx % 2 == 1):
+                        mx.clear_cache()
+            finally:
+                if next_fut is not None:
+                    next_fut.cancel()
+        else:
+            expert_map = self.prefetcher.get_or_load_experts(self.layer_idx, unique_eids)
+            _apply_expert_batch([(eid, expert_map[eid]) for eid in unique_eids], do_eval=True)
+
+        if flat_scores is not None:
             if self.shared_expert is not None:
                 acc = acc + self.shared_expert(flat_x).astype(mx.float32)
             out = acc.reshape(orig_shape)
-            return out.astype(x.dtype) if out.dtype != x.dtype else out
+            out_final = out.astype(x.dtype) if out.dtype != x.dtype else out
+        else:
+            out_final = out_k.reshape(*orig_shape[:-1], self.top_k, hidden)
 
-        out_k = mx.zeros((n_tok, self.top_k, hidden), dtype=x.dtype)
-        for eid, pairs in eid_to_rows.items():
-            payload = expert_map[eid]
-            tok_arr = mx.array([p[0] for p in pairs], dtype=mx.int32)
-            slot_arr = mx.array([p[1] for p in pairs], dtype=mx.int32)
-            y_sub = forward_swiglu_mlx(flat_x[tok_arr], payload).astype(x.dtype)
-            out_k = out_k.at[tok_arr, slot_arr].add(y_sub)
-        return out_k.reshape(*orig_shape[:-1], self.top_k, hidden)
+        if len(unique_eids) > batch_size:
+            mx.eval(out_final)
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+        return out_final
 
 
 # --------------------------------------------------------------------------------------------------
@@ -2311,6 +3894,12 @@ def convert_safetensors_moe_to_fermat_moe(
     max_experts: Optional[int] = None,
     base_seed: int = 2026,
     pack_workers: int = 1,
+    hot_experts_by_layer: Optional[Mapping[Any, Sequence[int]]] = None,
+    hot_bits: float = 3.0,
+    cold_bits: float = 2.0,
+    expert_order_by_layer: Optional[Mapping[Any, Sequence[int]]] = None,
+    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """Stream routed MoE experts shard-by-shard from ``.safetensors`` into an aligned ``.fermat-moe`` archive."""
     root = Path(model_dir)
@@ -2325,6 +3914,41 @@ def convert_safetensors_moe_to_fermat_moe(
     n_layers = min(spec.n_layers, int(max_layers)) if max_layers is not None else spec.n_layers
     n_experts = min(spec.n_routed_experts, int(max_experts)) if max_experts is not None else spec.n_routed_experts
     eff_workers = max(1, min(int(pack_workers), 8))
+
+    norm_hot_map: Optional[dict[str, list[int]]] = None
+    if hot_experts_by_layer is not None:
+        if float(hot_bits) not in _SUPPORTED_BITS or float(cold_bits) not in _SUPPORTED_BITS:
+            raise ValueError(f"Unsupported hot_bits={hot_bits}/cold_bits={cold_bits}; expected {_SUPPORTED_BITS}")
+        norm_hot_map = {
+            str(int(k)): [int(e) for e in v if 0 <= int(e) < n_experts]
+            for k, v in hot_experts_by_layer.items()
+        }
+
+    def _layer_hot_set(lyr_idx: int) -> set[int]:
+        if norm_hot_map is None:
+            return set()
+        return set(norm_hot_map.get(str(lyr_idx), ()))
+
+    def _layer_expert_order(lyr_idx: int) -> list[int]:
+        if expert_order_by_layer is None:
+            return list(range(n_experts))
+        raw_ord = expert_order_by_layer.get(lyr_idx)
+        if raw_ord is None:
+            raw_ord = expert_order_by_layer.get(str(lyr_idx))
+        if not raw_ord:
+            return list(range(n_experts))
+        seen_e: set[int] = set()
+        ordered: list[int] = []
+        for raw_e in raw_ord:
+            ei = int(raw_e)
+            if 0 <= ei < n_experts and ei not in seen_e:
+                seen_e.add(ei)
+                ordered.append(ei)
+        if len(ordered) < n_experts:
+            for ei in range(n_experts):
+                if ei not in seen_e:
+                    ordered.append(ei)
+        return ordered
 
     def _read_slice(key: str, row_idx: Optional[int] = None) -> np.ndarray:
         shard = weight_map[key]
@@ -2347,7 +3971,7 @@ def convert_safetensors_moe_to_fermat_moe(
     total_packed_bytes = 0
     pool = ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix="fermat-moe-pack") if eff_workers > 1 else None
     batch_limit = eff_workers * 2 if eff_workers > 1 else 1
-    pending_batch: list[tuple[int, int, dict[str, np.ndarray]]] = []
+    pending_batch: list[tuple[int, int, dict[str, np.ndarray], float]] = []
 
     def _flush_pending(writer: FermatMoEWriter, *, force: bool = False) -> None:
         nonlocal written, total_packed_bytes
@@ -2357,8 +3981,8 @@ def convert_safetensors_moe_to_fermat_moe(
         pending_batch.clear()
         if pool is None or len(items) == 1:
             packed_list = [
-                pack_expert_weights(lyr_i, eid_i, ew_i, bits=bits, group_size=group_size, base_seed=base_seed)
-                for lyr_i, eid_i, ew_i in items
+                pack_expert_weights(lyr_i, eid_i, ew_i, bits=b_i, group_size=group_size, base_seed=base_seed)
+                for lyr_i, eid_i, ew_i, b_i in items
             ]
         else:
             futs = [
@@ -2367,11 +3991,11 @@ def convert_safetensors_moe_to_fermat_moe(
                     lyr_i,
                     eid_i,
                     ew_i,
-                    bits=bits,
+                    bits=b_i,
                     group_size=group_size,
                     base_seed=base_seed,
                 )
-                for lyr_i, eid_i, ew_i in items
+                for lyr_i, eid_i, ew_i, b_i in items
             ]
             packed_list = [f.result() for f in futs]
         for packed in packed_list:
@@ -2382,15 +4006,21 @@ def convert_safetensors_moe_to_fermat_moe(
     try:
         with FermatMoEWriter(out_path, n_layers=n_layers, n_experts=n_experts, align=_PAGE_ALIGN) as writer:
             for lyr in range(n_layers):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("MoE packing cancelled")
                 prefix = _find_layer_prefix(weight_map, lyr)
                 if prefix is None:
                     continue
                 sw_gate_w = f"{prefix}.switch_mlp.gate_proj.weight"
                 hf_gu_w = f"{prefix}.experts.gate_up_proj"
+                hot_set = _layer_hot_set(lyr)
+                eid_order = _layer_expert_order(lyr)
 
                 if sw_gate_w in weight_map:
                     is_quant = f"{prefix}.switch_mlp.gate_proj.scales" in weight_map
-                    for eid in range(n_experts):
+                    for eid in eid_order:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("MoE packing cancelled")
                         e_weights: dict[str, np.ndarray] = {}
                         for proj in _PROJ_ORDER:
                             wk = f"{prefix}.switch_mlp.{proj}.weight"
@@ -2401,19 +4031,25 @@ def convert_safetensors_moe_to_fermat_moe(
                                 bi_sl = _read_slice(bk, eid)[0] if bk in weight_map else None
                                 w_sl = dequantize_mlx_affine_packed(w_sl, sc_sl, bi_sl, group_size=src_gs, bits=src_bits)
                             e_weights[proj] = w_sl
-                        pending_batch.append((lyr, eid, e_weights))
+                        eff_b = float(hot_bits) if eid in hot_set else (float(cold_bits) if norm_hot_map is not None else float(bits))
+                        pending_batch.append((lyr, eid, e_weights, eff_b))
                         _flush_pending(writer)
                 elif hf_gu_w in weight_map:
                     dn_k = f"{prefix}.experts.down_proj"
-                    for eid in range(n_experts):
+                    for eid in eid_order:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("MoE packing cancelled")
                         gu = _read_slice(hf_gu_w, eid)[0]
                         mid = gu.shape[-2] // 2
                         dn = _read_slice(dn_k, eid)[0]
-                        pending_batch.append((lyr, eid, {"gate_proj": gu[:mid, :], "up_proj": gu[mid:, :], "down_proj": dn}))
+                        eff_b = float(hot_bits) if eid in hot_set else (float(cold_bits) if norm_hot_map is not None else float(bits))
+                        pending_batch.append((lyr, eid, {"gate_proj": gu[:mid, :], "up_proj": gu[mid:, :], "down_proj": dn}, eff_b))
                         _flush_pending(writer)
                 else:
                     alias_map = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
-                    for eid in range(n_experts):
+                    for eid in eid_order:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("MoE packing cancelled")
                         e_weights = {}
                         for proj in _PROJ_ORDER:
                             alt = alias_map[proj]
@@ -2432,18 +4068,44 @@ def convert_safetensors_moe_to_fermat_moe(
                                     )
                                 e_weights[proj] = w_arr
                         if len(e_weights) == 3:
-                            pending_batch.append((lyr, eid, e_weights))
+                            eff_b = float(hot_bits) if eid in hot_set else (float(cold_bits) if norm_hot_map is not None else float(bits))
+                            pending_batch.append((lyr, eid, e_weights, eff_b))
                             _flush_pending(writer)
 
+                _flush_pending(writer, force=True)
+                if progress_callback is not None:
+                    progress_callback(
+                        {
+                            "layer": lyr + 1,
+                            "total_layers": n_layers,
+                            "written": written,
+                            "total_experts": n_layers * n_experts,
+                            "packed_bytes": total_packed_bytes,
+                        }
+                    )
+
             _flush_pending(writer, force=True)
-            writer.finalize(
-                metadata={
-                    "model_name": spec.name,
-                    "bits": float(bits),
-                    "group_size": int(group_size),
-                    "conv1d_normalized": conv1d_normalized,
+            eff_avg_bits = float(bits)
+            toc_meta: dict[str, Any] = {
+                "model_name": spec.name,
+                "bits": eff_avg_bits,
+                "group_size": int(group_size),
+                "conv1d_normalized": conv1d_normalized,
+            }
+            if norm_hot_map is not None:
+                toc_meta["hot_experts_by_layer"] = norm_hot_map
+                toc_meta["rrd_config"] = {
+                    "hot_bits": float(hot_bits),
+                    "cold_bits": float(cold_bits),
+                    "fiedler_ordered": bool(expert_order_by_layer is not None),
                 }
-            )
+            writer.finalize(metadata=toc_meta)
+    except InterruptedError:
+        try:
+            Path(out_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
@@ -2518,6 +4180,7 @@ class StreamingMoEHandle:
     conversion_stats: dict[str, Any] = field(default_factory=dict)
     _owns_archive: bool = False
     _tmp_dir: Optional[str] = None
+    _extra_closers: list[Any] = field(default_factory=list, repr=False)
 
     def stats(self) -> dict[str, Any]:
         p_stats = self.prefetcher.stats()
@@ -2530,12 +4193,111 @@ class StreamingMoEHandle:
             "conv1d_normalized_count": len(self.conv1d_normalized),
         }
 
+    def set_runtime_hooks(
+        self,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        on_prefill_layer: Optional[Callable[[int, int, int], None]] = None,
+        last_token_logits_only: bool = False,
+        hot_only_mode: bool = False,
+        adaptive_topk_min: Optional[int] = None,
+        adaptive_topk_prob_threshold: Optional[float] = None,
+    ) -> None:
+        self.prefetcher.cancel_event = cancel_event
+        self.prefetcher.on_prefill_layer = on_prefill_layer
+        self.prefetcher.last_token_logits_only = bool(last_token_logits_only)
+        self.prefetcher.hot_only_mode = bool(hot_only_mode)
+        if adaptive_topk_min is not None:
+            self.prefetcher.adaptive_topk_min = int(adaptive_topk_min)
+        if adaptive_topk_prob_threshold is not None:
+            self.prefetcher.adaptive_topk_prob_threshold = float(adaptive_topk_prob_threshold)
+
     def clear_hot_cache(self) -> None:
         self.prefetcher.cache.clear()
+
+    def prewarm_hot_experts(
+        self,
+        hot_experts_by_layer: Optional[Mapping[Any, Sequence[int]]] = None,
+        *,
+        fill_fraction: float = 0.80,
+        prior_weight: int = 16,
+    ) -> int:
+        """Seed hot priors and pre-warm top experts round-robin up to ``fill_fraction * max_bytes``."""
+        raw_map = hot_experts_by_layer
+        if raw_map is None and isinstance(getattr(self.reader, "metadata", None), Mapping):
+            raw_map = self.reader.metadata.get("hot_experts_by_layer")
+        if not isinstance(raw_map, Mapping) or not raw_map:
+            return 0
+
+        self.prefetcher.cache.seed_hot_priors(raw_map, prior_weight=prior_weight)
+        layer_lists: list[tuple[int, list[int]]] = sorted(
+            (int(k), [int(e) for e in v])
+            for k, v in raw_map.items()
+            if v
+        )
+        if not layer_lists:
+            return 0
+
+        max_rank = max(len(lst) for _, lst in layer_lists)
+        budget_bytes = int(self.prefetcher.cache.max_bytes * min(0.95, max(0.05, float(fill_fraction))))
+        loaded = 0
+        pending_eval: list[Any] = []
+        stop_warm = False
+        for rank in range(max_rank):
+            for lyr_i, lst in layer_lists:
+                if rank >= len(lst):
+                    continue
+                if int(self.prefetcher.cache._resident_bytes) >= budget_bytes:
+                    stop_warm = True
+                    break
+                eid_i = lst[rank]
+                if not self.reader.has_expert(lyr_i, eid_i):
+                    continue
+                if self.prefetcher.cache.peek(lyr_i, eid_i) is not None:
+                    continue
+                pl = self.reader.read_expert(lyr_i, eid_i, unpack=self.prefetcher.unpack_on_read)
+                with self.prefetcher.cache._lock:
+                    cur_b = int(self.prefetcher.cache._resident_bytes)
+                est_b = max(1, int(pl.nbytes))
+                if cur_b + est_b > budget_bytes:
+                    stop_warm = True
+                    break
+                stored = self.prefetcher.cache.put_if_absent(pl)
+                loaded += 1
+                mp = getattr(stored, "metal_packed", None)
+                if mp is not None:
+                    for mat in mp.projections.values():
+                        pending_eval.extend((mat.scales, mat.mins, mat.hi_packed, mat.lo_packed))
+            if len(pending_eval) >= 128:
+                import mlx.core as mx
+
+                mx.eval(*pending_eval)
+                pending_eval.clear()
+            if stop_warm:
+                break
+
+        if pending_eval:
+            import mlx.core as mx
+
+            mx.eval(*pending_eval)
+            pending_eval.clear()
+        if loaded > 0:
+            import mlx.core as mx
+
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+        return loaded
 
     def close(self) -> None:
         self.prefetcher.close()
         self.reader.close()
+        for closer in list(self._extra_closers):
+            try:
+                if hasattr(closer, "close"):
+                    closer.close()
+            except Exception:
+                pass
+        self._extra_closers.clear()
         if self._owns_archive and self._tmp_dir:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
             self._tmp_dir = None
@@ -2547,8 +4309,485 @@ class StreamingMoEHandle:
         self.close()
 
 
+_UNUSED_NON_TEXT_PREFIXES = (
+    "vision_tower.",
+    "visual.",
+    "model.visual.",
+    "multi_modal_projector.",
+    "mtp.",
+)
+
+
 def _is_routed_expert_key(key: str) -> bool:
     return any(marker in key for marker in _ROUTED_EXPERT_MARKERS)
+
+
+def _is_unused_non_text_key(key: str) -> bool:
+    return key.startswith(_UNUSED_NON_TEXT_PREFIXES) or ".mtp." in key
+
+
+def _is_streamed_ngram_key(key: str) -> bool:
+    return ".ngram_embedding." in key
+
+
+def _resolve_mlx_lm_classes(cfg: Mapping[str, Any]) -> tuple[Any, Any]:
+    from mlx_lm.utils import _get_classes
+
+    try:
+        return _get_classes(dict(cfg))
+    except Exception as orig_exc:
+        mtype = str(cfg.get("model_type") or "").lower()
+        if not mtype and isinstance(cfg.get("text_config"), Mapping):
+            mtype = str(cfg["text_config"].get("model_type") or "").lower()
+        if mtype in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp"):
+            from mlx_lm.models import qwen4_exp
+
+            return qwen4_exp.Model, qwen4_exp.ModelArgs
+        raise orig_exc
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    buf = bytearray(size)
+    mv = memoryview(buf)
+    done = 0
+    while done < size:
+        chunk = os.pread(fd, size - done, offset + done)
+        if not chunk:
+            raise EOFError(f"Unexpected EOF during os.pread at offset={offset + done}, remaining={size - done}")
+        n = len(chunk)
+        mv[done : done + n] = chunk
+        done += n
+    return bytes(buf)
+
+
+def _pread_sorted_rows(
+    fd: int,
+    base_off: int,
+    row_bytes: int,
+    sorted_row_ids: Sequence[int],
+    *,
+    max_gap_bytes: int = 4096,
+    max_span_bytes: int = 256 * 1024,
+) -> bytes:
+    """Coalesce sorted row reads within ``max_gap_bytes`` into bounded ``os.pread`` spans."""
+    n = len(sorted_row_ids)
+    if n == 0 or row_bytes <= 0:
+        return b""
+    out = bytearray(n * row_bytes)
+    mv_out = memoryview(out)
+    i = 0
+    while i < n:
+        r_start = int(sorted_row_ids[i])
+        r_end = r_start
+        j = i + 1
+        while j < n:
+            r_next = int(sorted_row_ids[j])
+            gap_bytes = max(0, r_next - r_end - 1) * row_bytes
+            span_bytes = (r_next - r_start + 1) * row_bytes
+            if gap_bytes > max_gap_bytes or span_bytes > max_span_bytes:
+                break
+            r_end = r_next
+            j += 1
+        span_len = (r_end - r_start + 1) * row_bytes
+        raw_span = _pread_exact(fd, span_len, base_off + r_start * row_bytes)
+        mv_span = memoryview(raw_span)
+        for k in range(i, j):
+            rel = (int(sorted_row_ids[k]) - r_start) * row_bytes
+            dst = k * row_bytes
+            mv_out[dst : dst + row_bytes] = mv_span[rel : rel + row_bytes]
+        i = j
+    return bytes(out)
+
+
+_STREAMING_NGRAM_TABLE_CLS: Optional[Any] = None
+
+
+def StreamingNGramTable(
+    shard_specs: Mapping[str, Mapping[str, Any]],
+    *,
+    max_cache_rows: int = 4096,
+    bits: int = 4,
+    group_size: int = 64,
+    mode: str = "affine",
+    head_dim: Optional[int] = None,
+    nocache: bool = True,
+) -> Any:
+    """On-demand ``os.pread`` safetensors lookup table for massive Qwen4 PLE N-gram tables.
+
+    Stores zero pinned Metal arrays in ``parameters()`` and caches decoded rows in a bounded
+    CPU numpy ``OrderedDict`` LRU (``uint16`` for BF16/F16) with coalesced range reads.
+    """
+    global _STREAMING_NGRAM_TABLE_CLS
+    if _STREAMING_NGRAM_TABLE_CLS is None:
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        class _Impl(nn.Module):
+            def __init__(
+                self,
+                specs: Mapping[str, Mapping[str, Any]],
+                *,
+                max_rows: int,
+                q_bits: int,
+                q_group_size: int,
+                q_mode: str,
+                emb_dim: Optional[int],
+                no_cache: bool,
+            ) -> None:
+                super().__init__()
+                w_spec = specs["weight"]
+                w_shape = [int(v) for v in w_spec["shape"]]
+                if len(w_shape) != 2:
+                    raise ValueError(f"Expected 2D weight tensor for StreamingNGramTable, got {w_shape}")
+                self._num_rows = int(w_shape[0])
+                self._w_cols = int(w_shape[1])
+                self._w_dtype_str = str(w_spec["dtype"])
+                _, w_item = _SAFETENSORS_DTYPE_INFO[self._w_dtype_str]
+                self._w_row_bytes = self._w_cols * int(w_item)
+                self._w_base = int(w_spec["data_start"]) + int(w_spec["data_offsets"][0])
+                self._w_path = str(w_spec["path"])
+
+                self._has_scales = "scales" in specs
+                self._has_biases = "biases" in specs
+                self._mode = str(q_mode)
+                self._max_cache_rows = max(0, int(max_rows))
+                self._nocache = bool(no_cache)
+                self._lock = threading.Lock()
+                self._lru: OrderedDict[int, np.ndarray] = OrderedDict()
+                self._fds: dict[str, int] = {}
+                self.cache_hits = 0
+                self.cache_misses = 0
+
+                if self._has_scales:
+                    s_spec = specs["scales"]
+                    s_shape = [int(v) for v in s_spec["shape"]]
+                    self._s_cols = int(s_shape[1])
+                    self._s_dtype_str = str(s_spec["dtype"])
+                    _, s_item = _SAFETENSORS_DTYPE_INFO[self._s_dtype_str]
+                    self._s_row_bytes = self._s_cols * int(s_item)
+                    self._s_base = int(s_spec["data_start"]) + int(s_spec["data_offsets"][0])
+                    self._s_path = str(s_spec["path"])
+                    eff_bits = int(q_bits)
+                    if emb_dim and self._w_cols > 0:
+                        inferred_b = (self._w_cols * 32) // max(1, int(emb_dim))
+                        if inferred_b in (2, 3, 4, 5, 6, 8) and (inferred_b * int(emb_dim)) == (self._w_cols * 32):
+                            eff_bits = inferred_b
+                    self._bits = eff_bits
+                    self._out_dim = int(emb_dim) if emb_dim else ((self._w_cols * 32) // max(1, eff_bits))
+                    eff_gs = int(q_group_size)
+                    if self._s_cols > 0 and self._out_dim % self._s_cols == 0:
+                        inferred_gs = self._out_dim // self._s_cols
+                        if inferred_gs in (32, 64, 128):
+                            eff_gs = inferred_gs
+                    self._group_size = eff_gs
+                    self._target_dtype_str = self._s_dtype_str
+
+                    if self._has_biases:
+                        b_spec = specs["biases"]
+                        b_shape = [int(v) for v in b_spec["shape"]]
+                        self._b_cols = int(b_shape[1])
+                        self._b_dtype_str = str(b_spec["dtype"])
+                        _, b_item = _SAFETENSORS_DTYPE_INFO[self._b_dtype_str]
+                        self._b_row_bytes = self._b_cols * int(b_item)
+                        self._b_base = int(b_spec["data_start"]) + int(b_spec["data_offsets"][0])
+                        self._b_path = str(b_spec["path"])
+                else:
+                    self._bits = 0
+                    self._group_size = 0
+                    self._out_dim = int(emb_dim) if emb_dim else self._w_cols
+                    self._target_dtype_str = self._w_dtype_str
+
+                if self._target_dtype_str == "BF16":
+                    self._target_mx_dtype = mx.bfloat16
+                    self._cache_np_dtype = np.dtype("<u2")
+                elif self._target_dtype_str == "F16":
+                    self._target_mx_dtype = mx.float16
+                    self._cache_np_dtype = np.dtype("<u2")
+                else:
+                    self._target_mx_dtype = mx.float32
+                    self._cache_np_dtype = np.dtype("<f4")
+
+            def _get_fd(self, path_str: str) -> int:
+                fd = self._fds.get(path_str)
+                if fd is None:
+                    fd = os.open(path_str, os.O_RDONLY)
+                    if self._nocache and hasattr(fcntl, "F_NOCACHE"):
+                        try:
+                            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+                        except OSError:
+                            pass
+                    self._fds[path_str] = fd
+                return fd
+
+            @staticmethod
+            def _raw_to_mx(raw_bytes: bytes, rows: int, cols: int, dtype_str: str) -> Any:
+                if dtype_str == "BF16":
+                    arr = np.frombuffer(raw_bytes, dtype=np.dtype("<u2")).reshape(rows, cols).copy()
+                    return mx.array(arr).view(mx.bfloat16)
+                if dtype_str == "F16":
+                    arr = np.frombuffer(raw_bytes, dtype=np.dtype("<f2")).reshape(rows, cols).copy()
+                    return mx.array(arr).astype(mx.float16)
+                arr = np.frombuffer(raw_bytes, dtype=np.dtype("<f4")).reshape(rows, cols).copy()
+                return mx.array(arr).astype(mx.float32)
+
+            def __call__(self, indices: Any) -> Any:
+                orig_shape = tuple(int(d) for d in getattr(indices, "shape", ()))
+                flat = np.asarray(indices, dtype=np.int64).reshape(-1)
+                if flat.size == 0:
+                    return mx.zeros((*orig_shape, self._out_dim), dtype=self._target_mx_dtype)
+                if self._num_rows > 0:
+                    flat = flat % self._num_rows
+                uniq_ids, inv = np.unique(flat, return_inverse=True)
+                rows_out = np.empty((len(uniq_ids), self._out_dim), dtype=self._cache_np_dtype)
+                missing_pos: list[int] = []
+                missing_rids: list[int] = []
+
+                with self._lock:
+                    for pos, rid_v in enumerate(uniq_ids):
+                        rid = int(rid_v)
+                        hit = self._lru.get(rid)
+                        if hit is not None:
+                            self._lru.move_to_end(rid)
+                            rows_out[pos] = hit
+                            self.cache_hits += 1
+                        else:
+                            missing_pos.append(pos)
+                            missing_rids.append(rid)
+                            self.cache_misses += 1
+
+                if missing_rids:
+                    m = len(missing_rids)
+                    with self._lock:
+                        fd_w = self._get_fd(self._w_path)
+                        fd_s = self._get_fd(self._s_path) if self._has_scales else -1
+                        fd_b = self._get_fd(self._b_path) if (self._has_scales and self._has_biases) else -1
+                    w_raw = _pread_sorted_rows(fd_w, self._w_base, self._w_row_bytes, missing_rids)
+                    if self._has_scales:
+                        s_raw = _pread_sorted_rows(fd_s, self._s_base, self._s_row_bytes, missing_rids)
+                        wq_np = np.frombuffer(w_raw, dtype=np.dtype("<u4")).reshape(m, self._w_cols).copy()
+                        wq = mx.array(wq_np)
+                        sc = self._raw_to_mx(s_raw, m, self._s_cols, self._s_dtype_str)
+                        bi = None
+                        if self._has_biases:
+                            b_raw = _pread_sorted_rows(fd_b, self._b_base, self._b_row_bytes, missing_rids)
+                            bi = self._raw_to_mx(b_raw, m, self._b_cols, self._b_dtype_str)
+                        dq = mx.dequantize(
+                            wq,
+                            sc,
+                            biases=bi,
+                            group_size=self._group_size,
+                            bits=self._bits,
+                            mode=self._mode,
+                            dtype=self._target_mx_dtype,
+                        )
+                        if self._target_dtype_str == "BF16":
+                            dq_np = np.asarray(dq.view(mx.uint16))
+                        elif self._target_dtype_str == "F16":
+                            dq_np = np.asarray(dq.astype(mx.float16).view(mx.uint16))
+                        else:
+                            dq_np = np.asarray(dq.astype(mx.float32))
+                    else:
+                        dq_np = np.frombuffer(w_raw, dtype=self._cache_np_dtype).reshape(m, self._out_dim).copy()
+
+                    rows_out[missing_pos] = dq_np
+                    if self._max_cache_rows > 0:
+                        with self._lock:
+                            for idx_m, rid in enumerate(missing_rids):
+                                self._lru[rid] = dq_np[idx_m].copy()
+                                self._lru.move_to_end(rid)
+                                while len(self._lru) > self._max_cache_rows:
+                                    self._lru.popitem(last=False)
+
+                gathered = rows_out[inv].reshape(*orig_shape, self._out_dim)
+                if self._target_dtype_str == "BF16":
+                    return mx.array(gathered).view(mx.bfloat16)
+                if self._target_dtype_str == "F16":
+                    return mx.array(gathered.view(np.dtype("<f2"))).astype(mx.float16)
+                return mx.array(gathered).astype(mx.float32)
+
+            def close(self) -> None:
+                with self._lock:
+                    for fd in self._fds.values():
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    self._fds.clear()
+                    self._lru.clear()
+
+        _STREAMING_NGRAM_TABLE_CLS = _Impl
+
+    return _STREAMING_NGRAM_TABLE_CLS(
+        shard_specs,
+        max_rows=max_cache_rows,
+        q_bits=bits,
+        q_group_size=group_size,
+        q_mode=mode,
+        emb_dim=head_dim,
+        no_cache=nocache,
+    )
+
+
+def _wire_streaming_ngram_tables(
+    model: Any,
+    root: Path,
+    weight_map: Mapping[str, str],
+    headers: Mapping[str, tuple[int, dict[str, dict[str, Any]]]],
+    *,
+    cfg: Mapping[str, Any],
+    max_cache_rows: int = 4096,
+    nocache: bool = True,
+) -> list[Any]:
+    from fermat.mlx_plugin import find_decoder_layers
+
+    qcfg = cfg.get("quantization") if isinstance(cfg.get("quantization"), Mapping) else {}
+    def_bits = int(qcfg.get("bits", 4)) if qcfg else 4
+    def_gs = int(qcfg.get("group_size", 64)) if qcfg else 64
+    def_mode = str(qcfg.get("mode", "affine")) if qcfg else "affine"
+
+    layers = find_decoder_layers(model)
+    attached: list[Any] = []
+    for lyr_idx, layer in enumerate(layers):
+        ple = getattr(layer, "ple", None)
+        ple_emb = getattr(ple, "ple_embedding", None) if ple is not None else None
+        tables = getattr(ple_emb, "ngram_embedding", None) if ple_emb is not None else None
+        if not isinstance(tables, list) or not tables:
+            continue
+        for h_idx, old_tbl in enumerate(tables):
+            base_candidates = (
+                f"model.layers.{lyr_idx}.ple.ple_embedding.ngram_embedding.{h_idx}",
+                f"model.language_model.layers.{lyr_idx}.ple.ple_embedding.ngram_embedding.{h_idx}",
+                f"language_model.layers.{lyr_idx}.ple.ple_embedding.ngram_embedding.{h_idx}",
+                f"layers.{lyr_idx}.ple.ple_embedding.ngram_embedding.{h_idx}",
+            )
+            matched_base: Optional[str] = None
+            for cand in base_candidates:
+                if f"{cand}.weight" in weight_map:
+                    matched_base = cand
+                    break
+            if matched_base is None:
+                continue
+            shard_specs: dict[str, dict[str, Any]] = {}
+            for part in ("weight", "scales", "biases"):
+                k = f"{matched_base}.{part}"
+                shard = weight_map.get(k)
+                if shard is None:
+                    continue
+                data_start, hdr = headers[shard]
+                meta = hdr[k]
+                shard_specs[part] = {
+                    "path": root / shard,
+                    "data_start": int(data_start),
+                    "shape": list(meta["shape"]),
+                    "dtype": str(meta["dtype"]),
+                    "data_offsets": list(meta["data_offsets"]),
+                }
+            if "weight" not in shard_specs:
+                continue
+            old_w = getattr(old_tbl, "weight", None)
+            emb_dim = int(old_w.shape[-1]) if old_w is not None and len(getattr(old_w, "shape", ())) >= 2 else None
+            path_ov = None
+            if isinstance(qcfg, Mapping):
+                for ov_k in (
+                    matched_base,
+                    f"model.layers.{lyr_idx}.ple.ple_embedding.ngram_embedding.{h_idx}",
+                    f"layers.{lyr_idx}.ple.ple_embedding.ngram_embedding.{h_idx}",
+                ):
+                    if isinstance(qcfg.get(ov_k), Mapping):
+                        path_ov = qcfg[ov_k]
+                        break
+            t_bits = int(path_ov.get("bits", def_bits)) if path_ov else def_bits
+            t_gs = int(path_ov.get("group_size", def_gs)) if path_ov else def_gs
+            t_mode = str(path_ov.get("mode", def_mode)) if path_ov else def_mode
+            new_tbl = StreamingNGramTable(
+                shard_specs,
+                max_cache_rows=max_cache_rows,
+                bits=t_bits,
+                group_size=t_gs,
+                mode=t_mode,
+                head_dim=emb_dim,
+                nocache=nocache,
+            )
+            tables[h_idx] = new_tbl
+            attached.append(new_tbl)
+            del old_tbl
+    return attached
+
+
+def _extract_cache_states(c: Any) -> list[Any]:
+    out: list[Any] = []
+    if c is None:
+        return out
+    caches = getattr(c, "caches", None)
+    if caches is not None:
+        for sub in caches:
+            out.extend(_extract_cache_states(sub))
+        return out
+    st = getattr(c, "state", None)
+    if st is None:
+        return out
+    if isinstance(st, (list, tuple)):
+        for item in st:
+            if item is not None:
+                out.append(item)
+    else:
+        out.append(st)
+    return out
+
+
+def _attach_layer_cache_eval_hook(layers: Sequence[Any], prefetcher: ExpertPrefetcher) -> None:
+    import mlx.core as mx
+
+    seen_classes: set[type] = set()
+    for lyr in layers:
+        cls = type(lyr)
+        if cls in seen_classes:
+            continue
+        seen_classes.add(cls)
+        orig_call = cls.__call__
+        if getattr(orig_call, "_fermat_layer_cache_eval_wrapped", False):
+            continue
+
+        def _wrapped_call(self_lyr: Any, x: Any, *args: Any, _orig: Any = orig_call, **kwargs: Any) -> Any:
+            blk = _find_moe_block_on_layer(self_lyr)
+            sw = getattr(blk, "switch_mlp", None) if blk is not None else None
+            is_streaming = isinstance(sw, StreamingSwitchGLU)
+            if is_streaming:
+                sw._check_cancel()
+            y = _orig(self_lyr, x, *args, **kwargs)
+            if is_streaming and getattr(x, "ndim", 0) >= 2:
+                seq_q = int(x.shape[1])
+                if seq_q == 1:
+                    if sw.prefetch_ahead and sw._hc_lookahead_active and not sw.prefetcher.hot_only_mode:
+                        if hasattr(mx, "async_eval") and hasattr(y, "shape"):
+                            mx.async_eval(y)
+                        if sw.layer_idx + 1 >= sw.n_layers_total:
+                            sw.prefetcher.cancel_lookahead()
+                elif seq_q > 16:
+                    cache_arg = kwargs.get("cache", None)
+                    if cache_arg is None:
+                        for a in args:
+                            if a is not None and not hasattr(a, "shape") and not isinstance(a, str) and (
+                                hasattr(a, "state") or hasattr(a, "caches")
+                            ):
+                                cache_arg = a
+                                break
+                    to_eval: list[Any] = (
+                        [y]
+                        if hasattr(y, "shape")
+                        else [item for item in y if hasattr(item, "shape")]
+                        if isinstance(y, (tuple, list))
+                        else []
+                    )
+                    to_eval.extend(_extract_cache_states(cache_arg))
+                    if to_eval:
+                        mx.eval(*to_eval)
+                        if hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
+            return y
+
+        _wrapped_call._fermat_layer_cache_eval_wrapped = True  # type: ignore[attr-defined]
+        cls.__call__ = _wrapped_call  # type: ignore[method-assign]
 
 
 def _extract_layer_idx_from_key(key: str) -> Optional[int]:
@@ -2912,7 +5151,7 @@ def _load_pinned_safetensors_weights(
     pinned: dict[str, Any] = {}
     conv1d_norm: list[dict[str, Any]] = []
     for key in sorted(weight_map):
-        if _is_routed_expert_key(key):
+        if _is_routed_expert_key(key) or _is_unused_non_text_key(key) or _is_streamed_ngram_key(key):
             continue
         if max_layers is not None:
             l_idx = _extract_layer_idx_from_key(key)
@@ -2989,6 +5228,55 @@ def _try_quantize_pinned_mlx_model(model: Any, cfg: Mapping[str, Any], pinned: M
     )
 
 
+_LAST_TOKEN_LM_HEAD_CLS: Optional[Any] = None
+
+
+def _LastTokenLMHead(inner: Any, prefetcher: Any) -> Any:
+    """Construct an MLX ``nn.Module`` wrapper slicing ``x[:, -1:, :]`` when ``last_token_logits_only`` is active."""
+    global _LAST_TOKEN_LM_HEAD_CLS
+    if _LAST_TOKEN_LM_HEAD_CLS is None:
+        import mlx.nn as nn
+
+        class _Impl(nn.Module):
+            def __init__(self, inner_mod: Any, pref: Any) -> None:
+                super().__init__()
+                self.inner = inner_mod
+                self._prefetcher = pref
+
+            def __call__(self, x: Any, *args: Any, **kwargs: Any) -> Any:
+                if (
+                    getattr(self._prefetcher, "last_token_logits_only", False)
+                    and getattr(x, "ndim", 0) == 3
+                    and int(x.shape[1]) > 1
+                ):
+                    x = x[:, -1:, :]
+                return self.inner(x, *args, **kwargs)
+
+            def __getattr__(self, key: str) -> Any:
+                try:
+                    return super().__getattr__(key)
+                except AttributeError:
+                    wrapped = dict.get(self, "inner")
+                    if wrapped is None:
+                        raise
+                    return getattr(wrapped, key)
+
+        _LAST_TOKEN_LM_HEAD_CLS = _Impl
+    return _LAST_TOKEN_LM_HEAD_CLS(inner, prefetcher)
+
+
+def _attach_last_token_lm_head(model: Any, prefetcher: ExpertPrefetcher) -> None:
+    lm = getattr(model, "language_model", None)
+    if lm is not None and getattr(lm, "lm_head", None) is not None:
+        head = lm.lm_head
+        if not hasattr(head, "_prefetcher"):
+            lm.lm_head = _LastTokenLMHead(head, prefetcher)
+    elif getattr(model, "lm_head", None) is not None:
+        head = model.lm_head
+        if not hasattr(head, "_prefetcher"):
+            model.lm_head = _LastTokenLMHead(head, prefetcher)
+
+
 def _wire_streaming_layers(
     model: Any,
     prefetcher: ExpertPrefetcher,
@@ -3011,6 +5299,9 @@ def _wire_streaming_layers(
 
     attached: list[StreamingSwitchGLU] = []
     n_total = len(layers)
+    has_hc_layers = any(getattr(layers[idx], "mlp_hyper_connection", None) is not None for idx, _ in moe_entries)
+    lookahead_k = min(8, int(n_experts))
+    seen_hc_classes: set[type] = set()
     for pos, (lyr_idx, block) in enumerate(moe_entries):
         next_gate = getattr(moe_entries[pos + 1][1], "gate", None) if (pos + 1 < len(moe_entries)) else None
         sw_old = getattr(block, "switch_mlp", None)
@@ -3028,11 +5319,52 @@ def _wire_streaming_layers(
             prefetch_ahead=prefetch_ahead,
             next_gate=next_gate,
             router_lookahead=router_lookahead,
+            gate_module=getattr(block, "gate", None),
         )
+        if has_hc_layers:
+            sw_new._hc_lookahead_active = True
+            if pos + 1 < len(moe_entries) and next_gate is not None and lookahead_k > 0:
+                cur_hc = getattr(layers[lyr_idx], "mlp_hyper_connection", None)
+                nxt_hc = getattr(layers[moe_entries[pos + 1][0]], "mlp_hyper_connection", None)
+                if cur_hc is not None and nxt_hc is not None:
+                    hc_cls = type(cur_hc)
+                    if hc_cls not in seen_hc_classes:
+                        seen_hc_classes.add(hc_cls)
+                        orig_hc_call = hc_cls.__call__
+                        if not getattr(orig_hc_call, "_fermat_hc_lookahead_wrapped", False):
+                            def _wrapped_hc_call(self_hc: Any, hyper: Any, _orig: Any = orig_hc_call) -> Any:
+                                res = _orig(self_hc, hyper)
+                                rec = _HC_LOOKAHEAD_HOOKS.get(id(self_hc))
+                                if (
+                                    rec is not None
+                                    and rec[0]() is self_hc
+                                    and getattr(hyper, "ndim", 0) == 3
+                                    and int(hyper.shape[1]) == 1
+                                ):
+                                    _hc_ref, sw_tgt, nhc, ngate, k_la = rec
+                                    if sw_tgt.prefetch_ahead and not sw_tgt.prefetcher.hot_only_mode:
+                                        import mlx.core as mx
+
+                                        xm_n, _ = _orig(nhc, hyper)
+                                        gn = ngate(xm_n.astype(mx.float32))
+                                        sw_tgt._pending_next_idx = mx.argpartition(-gn, kth=k_la - 1, axis=-1)[..., :k_la]
+                                return res
+
+                            _wrapped_hc_call._fermat_hc_lookahead_wrapped = True  # type: ignore[attr-defined]
+                            hc_cls.__call__ = _wrapped_hc_call  # type: ignore[method-assign]
+                    hc_id = id(cur_hc)
+                    _HC_LOOKAHEAD_HOOKS[hc_id] = (
+                        weakref.ref(cur_hc, lambda _ref, _k=hc_id: _HC_LOOKAHEAD_HOOKS.pop(_k, None)),
+                        sw_new,
+                        nxt_hc,
+                        next_gate,
+                        lookahead_k,
+                    )
         block.switch_mlp = sw_new
         attached.append(sw_new)
         if drop_materialized_experts:
             del sw_old
+    _attach_layer_cache_eval_hook(layers, prefetcher)
     return attached
 
 
@@ -3079,18 +5411,23 @@ def convert_and_attach_moe_streaming(
     archive_path: Optional[str | Path] = None,
     bits: float = 2.5,
     group_size: int = 256,
-    max_expert_cache_mb: float = 640.0,
-    hot_pin_threshold: int = 4,
+    max_expert_cache_mb: float = 512.0,
+    hot_pin_threshold: int = 0,
     resident_mode: Literal["packed", "metal"] = "metal",
-    prefetch_workers: int = 2,
+    prefetch_workers: int = 6,
     prefetch_top_k: int = 8,
-    prefetch_ahead: bool = True,
+    prefetch_ahead: bool = False,
     router_lookahead: bool = True,
     kv_preset: Optional[str] = "balanced_3_16b",
     kv_bits: Optional[int] = None,
     sink_tokens: int = 4,
     attach_fused_decode: bool = True,
     nocache: bool = True,
+    decode_page_cache: bool = False,
+    l2_cpu_cache_mb: float = 0.0,
+    admission_policy: Literal["lru", "freq"] = "freq",
+    prewarm_hot: bool = True,
+    verify_crc: bool = False,
     max_layers: Optional[int] = None,
     max_experts: Optional[int] = None,
     force_reconvert: bool = False,
@@ -3122,6 +5459,7 @@ def convert_and_attach_moe_streaming(
     conv_stats: dict[str, Any] = {}
     conv1d_normalized: list[dict[str, Any]] = []
     tokenizer: Any = None
+    extra_closers: list[Any] = []
 
     if isinstance(model_or_dir, (str, Path)):
         root = Path(model_or_dir)
@@ -3152,13 +5490,27 @@ def convert_and_attach_moe_streaming(
         use_mlx_lm = False
         model: Any = None
         try:
-            from mlx_lm.utils import _get_classes
-
-            model_cls, args_cls = _get_classes(eff_cfg)
-            model = model_cls(args_cls.from_dict(eff_cfg))
+            model_cls, args_cls = _resolve_mlx_lm_classes(eff_cfg)
+            args_dict = dict(eff_cfg)
+            if "text_config" not in args_dict and getattr(args_cls, "__module__", "").endswith("qwen4_exp.config"):
+                args_dict = {
+                    "model_type": str(args_dict.get("model_type", "qwen4_moe")),
+                    "text_config": args_dict,
+                }
+            model = model_cls(args_cls.from_dict(args_dict))
             use_mlx_lm = True
         except Exception:
             use_mlx_lm = False
+
+        if use_mlx_lm and model is not None:
+            extra_closers = _wire_streaming_ngram_tables(
+                model,
+                root,
+                weight_map,
+                headers,
+                cfg=eff_cfg,
+                nocache=nocache,
+            )
 
         if not use_mlx_lm:
             inner_cfg = eff_cfg.get("text_config") or eff_cfg
@@ -3207,13 +5559,21 @@ def convert_and_attach_moe_streaming(
                     pinned[k] = v.transpose(0, 2, 1)
 
         # Strip routed experts before loading & wire streaming placeholders so switch_mlp isn't materialized
-        reader = FermatMoEReader(eff_archive, io_mode="pread", nocache=nocache)
+        reader = FermatMoEReader(
+            eff_archive,
+            io_mode="pread",
+            nocache=nocache,
+            verify_crc=verify_crc,
+            decode_page_cache=decode_page_cache,
+        )
         prefetcher = ExpertPrefetcher(
             reader,
             max_expert_cache_mb=max_expert_cache_mb,
             hot_pin_threshold=hot_pin_threshold,
             resident_mode=resident_mode,
             prefetch_workers=prefetch_workers,
+            l2_cpu_cache_mb=l2_cpu_cache_mb,
+            admission_policy=admission_policy,
         )
         streaming_layers = _wire_streaming_layers(
             model,
@@ -3247,6 +5607,7 @@ def convert_and_attach_moe_streaming(
         model = model_or_dir
         layers = find_decoder_layers(model)
         args_obj = getattr(model, "args", None)
+        text_args_obj = getattr(args_obj, "text", None) or args_obj
         moe_layers_found = [(idx, _find_moe_block_on_layer(lyr)) for idx, lyr in enumerate(layers)]
         moe_layers_found = [(idx, blk) for idx, blk in moe_layers_found if blk is not None]
         if not moe_layers_found:
@@ -3255,18 +5616,19 @@ def convert_and_attach_moe_streaming(
             moe_layers_found = [(idx, blk) for idx, blk in moe_layers_found if idx < int(max_layers)]
 
         first_blk = moe_layers_found[0][1]
+        first_sw = getattr(first_blk, "switch_mlp", None)
         n_experts_model = int(
             getattr(first_blk, "num_experts", None)
-            or getattr(getattr(first_blk, "switch_mlp", None), "num_experts", None)
-            or getattr(args_obj, "num_experts", 0)
+            or getattr(first_sw, "num_experts", None)
+            or getattr(text_args_obj, "num_experts", None)
+            or (getattr(getattr(first_blk, "gate", None), "weight").shape[0] if getattr(first_blk, "gate", None) is not None else 0)
         )
         eff_experts = min(n_experts_model, int(max_experts)) if max_experts is not None else n_experts_model
         eff_layers = len(layers) if max_layers is None else min(len(layers), int(max_layers))
-        top_k_val = int(getattr(first_blk, "top_k", getattr(args_obj, "num_experts_per_tok", 2)))
-        hidden_val = int(getattr(args_obj, "hidden_size", 0) or getattr(getattr(first_blk, "gate", None), "weight").shape[-1])
-        first_sw = getattr(first_blk, "switch_mlp", None)
+        top_k_val = int(getattr(first_blk, "top_k", getattr(text_args_obj, "num_experts_per_tok", 2)))
+        hidden_val = int(getattr(text_args_obj, "hidden_size", 0) or getattr(getattr(first_blk, "gate", None), "weight").shape[-1])
         inter_val = int(
-            getattr(args_obj, "moe_intermediate_size", 0)
+            getattr(text_args_obj, "moe_intermediate_size", 0)
             or (first_sw.gate_proj_w.shape[1] if hasattr(first_sw, "gate_proj_w") else 0)
         )
 
@@ -3292,8 +5654,8 @@ def convert_and_attach_moe_streaming(
             hidden_size=hidden_val,
             moe_intermediate_size=max(1, inter_val),
             n_attn_layers=eff_layers,
-            n_kv_heads=int(getattr(args_obj, "num_key_value_heads", 2)),
-            head_dim=int(getattr(args_obj, "head_dim", 128)),
+            n_kv_heads=int(getattr(text_args_obj, "num_key_value_heads", 2)),
+            head_dim=int(getattr(text_args_obj, "head_dim", 128)),
         )
 
         if force_reconvert or not eff_archive.exists():
@@ -3324,13 +5686,21 @@ def convert_and_attach_moe_streaming(
                 "total_packed_bytes": total_packed,
             }
 
-        reader = FermatMoEReader(eff_archive, io_mode="pread", nocache=nocache)
+        reader = FermatMoEReader(
+            eff_archive,
+            io_mode="pread",
+            nocache=nocache,
+            verify_crc=verify_crc,
+            decode_page_cache=decode_page_cache,
+        )
         prefetcher = ExpertPrefetcher(
             reader,
             max_expert_cache_mb=max_expert_cache_mb,
             hot_pin_threshold=hot_pin_threshold,
             resident_mode=resident_mode,
             prefetch_workers=prefetch_workers,
+            l2_cpu_cache_mb=l2_cpu_cache_mb,
+            admission_policy=admission_policy,
         )
         streaming_layers = _wire_streaming_layers(
             model,
@@ -3348,7 +5718,11 @@ def convert_and_attach_moe_streaming(
 
     kv_cache: Optional[list[Any]] = None
     kv_report: Optional[Any] = None
-    if kv_preset is not None or kv_bits is not None:
+    native_cache = model.make_cache() if hasattr(model, "make_cache") else None
+    if bool(native_cache) and any(type(c).__name__ == "CacheList" for c in native_cache):
+        kv_cache = list(native_cache)
+        kv_report = {"mode": "native_cachelist", "layers": len(kv_cache)}
+    elif kv_preset is not None or kv_bits is not None:
         kv_kwargs: dict[str, Any] = {
             "sink_tokens": int(sink_tokens),
             "attach_fused_decode": bool(attach_fused_decode),
@@ -3358,11 +5732,12 @@ def convert_and_attach_moe_streaming(
         else:
             kv_kwargs["bits"] = int(kv_bits)
         kv_cache, kv_report = attach_fermat_kv(model, **kv_kwargs)
-    elif hasattr(model, "make_cache"):
-        kv_cache = model.make_cache()
+    elif native_cache is not None:
+        kv_cache = native_cache
 
+    _attach_last_token_lm_head(model, prefetcher)
     pinned_bytes = _estimate_model_param_bytes(model)
-    return StreamingMoEHandle(
+    handle = StreamingMoEHandle(
         model=model,
         spec=spec,
         reader=reader,
@@ -3377,7 +5752,13 @@ def convert_and_attach_moe_streaming(
         conversion_stats=conv_stats,
         _owns_archive=owns_archive,
         _tmp_dir=tmp_dir,
+        _extra_closers=extra_closers,
     )
+    if prewarm_hot and isinstance(getattr(reader, "metadata", None), Mapping) and reader.metadata.get("hot_experts_by_layer"):
+        handle.prewarm_hot_experts(fill_fraction=0.80)
+    if resident_mode == "metal" and float(max_expert_cache_mb) <= 768.0 and hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(128 * 1024 * 1024)
+    return handle
 
 
 def _resolve_prompt_tokens(prompt: str | Sequence[int] | Any, tokenizer: Any) -> list[int]:
@@ -3414,6 +5795,269 @@ def _sample_next_token(logits_row: Any, *, temperature: float, top_p: float, rng
         probs = np.where(mask, probs, 0.0)
         probs /= np.sum(probs)
     return int(rng.choice(len(probs), p=probs))
+
+
+def prefill_moe_layer_major(
+    model: Any,
+    prompt_ids: Sequence[int],
+    prompt_cache: Any,
+    *,
+    attn_chunk_size: int = 512,
+    macro_chunk_size: int = 4096,
+    prefill_cache_cap_mb: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
+) -> bool:
+    """Layer-major prompt prefill that streams each expert from NVMe at most once per macro block.
+
+    Evaluates each decoder layer's attention/PLE in bounded ``attn_chunk_size`` slices (to keep attention
+    scratch small on 8 GB Macs), then feeds the entire macro-block's hidden states through ``layer.mlp``
+    in one layer pass so cold experts are read from disk once instead of once per attention chunk.
+    """
+    import mlx.core as mx
+
+    n_tok = len(prompt_ids)
+    eff_attn_chunk = max(1, int(attn_chunk_size))
+    if prompt_cache is None or n_tok <= eff_attn_chunk or n_tok == 0:
+        return False
+
+    inner = getattr(model, "model", model)
+    layers = list(getattr(inner, "layers", []) or [])
+    if not layers or len(prompt_cache) != len(layers) or not hasattr(inner, "embed_tokens"):
+        return False
+
+    is_qwen4_hc = (
+        hasattr(inner, "hyper_connection_mixer")
+        and hasattr(inner, "hc")
+        and all(
+            hasattr(lyr, "attn_hyper_connection")
+            and hasattr(lyr, "mlp_hyper_connection")
+            and hasattr(lyr, "mlp")
+            for lyr in layers
+        )
+    )
+    is_standard_prenorm = (not is_qwen4_hc) and all(
+        hasattr(lyr, "input_layernorm")
+        and hasattr(lyr, "self_attn")
+        and hasattr(lyr, "post_attention_layernorm")
+        and hasattr(lyr, "mlp")
+        and getattr(lyr, "ple", None) is None
+        and not hasattr(lyr, "linear_attn")
+        for lyr in layers
+    )
+    if not is_qwen4_hc and not is_standard_prenorm:
+        return False
+
+    try:
+        from mlx_lm.layers.attention import create_attention_mask
+    except ImportError:
+        create_attention_mask = None  # type: ignore[assignment]
+
+    def _check_abort() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise MoEStreamingCancelled("Generation cancelled during layer-major prefill")
+
+    eff_macro = max(eff_attn_chunk, int(macro_chunk_size))
+    ids_seq = list(prompt_ids)
+    n_layers = len(layers)
+    macro_total = max(1, math.ceil(n_tok / eff_macro))
+    total_work = max(1, n_tok * n_layers)
+    t_pf0 = time.perf_counter()
+
+    def _emit_prog(macro_idx: int, m0_cur: int, macro_len: int, lyr_idx: int, sub_frac: float) -> None:
+        if on_progress is None:
+            return
+        done_work = float(m0_cur * n_layers) + (float(lyr_idx) + float(sub_frac)) * float(macro_len)
+        done_work = min(float(total_work), max(0.0, done_work))
+        eff_tok = min(n_tok, max(0, int(round(done_work / max(1, n_layers)))))
+        pct = round(min(100.0, max(0.0, 100.0 * done_work / float(total_work))), 1)
+        elapsed = max(0.05, time.perf_counter() - t_pf0)
+        tps = round(eff_tok / elapsed, 1)
+        eta_s = round(max(0.0, (n_tok - eff_tok) / tps), 1) if tps > 0.1 else None
+        on_progress(
+            {
+                "phase": "prefill",
+                "prefill_layer": int(lyr_idx + 1),
+                "prefill_total_layers": int(n_layers),
+                "prefill_block": int(macro_idx + 1),
+                "prefill_total_blocks": int(macro_total),
+                "prefill_tokens": int(n_tok),
+                "prefill_total_tokens": int(n_tok),
+                "prefill_processed_tokens": int(eff_tok),
+                "prefill_pct": float(pct),
+                "prefill_elapsed_s": round(elapsed, 2),
+                "prefill_tps": float(tps),
+                "prefill_eta_s": eta_s,
+            }
+        )
+
+    pf_attached: Any = None
+    cache_obj: Any = None
+    orig_max_bytes: Optional[int] = None
+    for lyr in layers:
+        mlp_mod = getattr(lyr, "mlp", None)
+        sw_mod = getattr(mlp_mod, "switch_mlp", None) if mlp_mod is not None else None
+        pf = getattr(sw_mod, "prefetcher", None) or getattr(mlp_mod, "prefetcher", None)
+        if pf is not None:
+            pf_attached = pf
+            cand_cache = getattr(pf, "cache", None)
+            if (
+                prefill_cache_cap_mb is not None
+                and cand_cache is not None
+                and hasattr(cand_cache, "max_bytes")
+                and hasattr(cand_cache, "_lock")
+                and hasattr(cand_cache, "_evict_until_fit")
+            ):
+                cache_obj = cand_cache
+            break
+
+    if cache_obj is not None and prefill_cache_cap_mb is not None:
+        cap_bytes = int(float(prefill_cache_cap_mb) * 1024.0 * 1024.0)
+        if cap_bytes > 0:
+            with cache_obj._lock:
+                cur_max = int(cache_obj.max_bytes)
+                if cap_bytes < cur_max:
+                    orig_max_bytes = cur_max
+                    cache_obj.max_bytes = cap_bytes
+                    cache_obj._evict_until_fit(needed=0)
+            if orig_max_bytes is not None and hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+
+    orig_layer_cb: Any = None
+    suppress_layer_cb = bool(on_progress is not None and pf_attached is not None and hasattr(pf_attached, "on_prefill_layer"))
+    if suppress_layer_cb:
+        orig_layer_cb = pf_attached.on_prefill_layer
+        pf_attached.on_prefill_layer = None
+
+    try:
+        if is_qwen4_hc:
+            from mlx_lm.layers.recurrent import create_ssm_mask
+
+            try:
+                from mlx_lm.models.qwen4_exp.layers import _inject as _qwen4_inject
+            except ImportError:
+                def _qwen4_inject(hyper: Any, x: Any, inject: Any) -> Any:
+                    return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
+
+            hc = int(inner.hc)
+            for macro_idx, m0 in enumerate(range(0, n_tok, eff_macro)):
+                m1 = min(n_tok, m0 + eff_macro)
+                ids_macro = mx.array([ids_seq[m0:m1]], dtype=mx.int32)
+                h = mx.tile(inner.embed_tokens(ids_macro), (1, 1, hc))
+                mx.eval(h)
+                macro_len = int(ids_macro.shape[1])
+
+                for lyr_idx, (lyr, c) in enumerate(zip(layers, prompt_cache)):
+                    _check_abort()
+                    h_chunks: list[Any] = []
+                    is_lin = getattr(lyr, "layer_type", "") == "linear_attention"
+                    has_ple = getattr(lyr, "ple", None) is not None
+                    for s0 in range(0, macro_len, eff_attn_chunk):
+                        s1 = min(macro_len, s0 + eff_attn_chunk)
+                        h_s = h[:, s0:s1, :]
+                        ids_s = ids_macro[:, s0:s1]
+                        conv_mask_s = create_ssm_mask(h_s, cache=c) if (is_lin or has_ple) else None
+                        if is_lin:
+                            mask_s = None
+                        elif create_attention_mask is not None:
+                            attn_c = c[0] if c is not None else None
+                            mask_s = create_attention_mask(h_s, cache=attn_c)
+                        else:
+                            mask_s = "causal" if (s1 - s0) > 1 else None
+                        if has_ple:
+                            h_s = h_s + lyr.ple(h_s, ids_s, c, mask=conv_mask_s)
+                        x_a, inj_a = lyr.attn_hyper_connection(h_s)
+                        x_a = lyr.linear_attn(x_a, conv_mask_s, c) if is_lin else lyr.self_attn(x_a, mask_s, c)
+                        h_s = _qwen4_inject(h_s, x_a, inj_a)
+                        mx.eval(h_s)
+                        h_chunks.append(h_s)
+                    h_post = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
+                    del h, h_chunks
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
+                    x_m, inj_m = lyr.mlp_hyper_connection(h_post)
+                    mx.eval(x_m, inj_m)
+                    if (
+                        isinstance(getattr(lyr.mlp, "switch_mlp", None), StreamingSwitchGLU)
+                        and hasattr(lyr.mlp, "gate")
+                        and hasattr(lyr.mlp, "shared_expert")
+                        and hasattr(lyr.mlp, "shared_expert_gate")
+                    ):
+                        r_logits = lyr.mlp.gate(x_m.astype(mx.float32))
+                        r_k = int(lyr.mlp.top_k)
+                        r_idx = mx.stop_gradient(mx.argpartition(-r_logits, r_k - 1, axis=-1)[..., :r_k])
+                        r_w = mx.softmax(mx.take_along_axis(r_logits, r_idx, axis=-1), axis=-1)
+                        mx.eval(r_idx, r_w)
+                        del r_logits
+                        mlp_out = lyr.mlp.switch_mlp(x_m, r_idx, scores=r_w)
+                        mx.eval(mlp_out)
+                        del r_idx, r_w
+                        sh_parts: list[Any] = []
+                        for s0 in range(0, macro_len, eff_attn_chunk):
+                            s1 = min(macro_len, s0 + eff_attn_chunk)
+                            xs = x_m[:, s0:s1, :]
+                            sh_s = mx.sigmoid(lyr.mlp.shared_expert_gate(xs)) * lyr.mlp.shared_expert(xs)
+                            mx.eval(sh_s)
+                            sh_parts.append(sh_s)
+                        sh_out = sh_parts[0] if len(sh_parts) == 1 else mx.concatenate(sh_parts, axis=1)
+                        del sh_parts
+                        mlp_out = mlp_out + sh_out
+                        del sh_out
+                    else:
+                        mlp_out = lyr.mlp(x_m)
+                    h = _qwen4_inject(h_post, mlp_out, inj_m)
+                    mx.eval(h)
+                    del h_post, x_m, inj_m, mlp_out
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    _emit_prog(macro_idx, m0, macro_len, lyr_idx, 1.0)
+
+                del h, ids_macro
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+            return True
+
+        for macro_idx, m0 in enumerate(range(0, n_tok, eff_macro)):
+            m1 = min(n_tok, m0 + eff_macro)
+            ids_macro = mx.array([ids_seq[m0:m1]], dtype=mx.int32)
+            h = inner.embed_tokens(ids_macro)
+            mx.eval(h)
+            macro_len = int(ids_macro.shape[1])
+
+            for lyr_idx, (lyr, c) in enumerate(zip(layers, prompt_cache)):
+                _check_abort()
+                h_chunks = []
+                for s0 in range(0, macro_len, eff_attn_chunk):
+                    s1 = min(macro_len, s0 + eff_attn_chunk)
+                    h_s = h[:, s0:s1, :]
+                    if create_attention_mask is not None:
+                        mask_s = create_attention_mask(h_s, cache=c)
+                    else:
+                        mask_s = "causal" if (s1 - s0) > 1 else None
+                    h_s = h_s + lyr.self_attn(lyr.input_layernorm(h_s), mask_s, c)
+                    mx.eval(h_s)
+                    h_chunks.append(h_s)
+                h_post = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
+                del h_chunks
+                _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
+                h = h_post + lyr.mlp(lyr.post_attention_layernorm(h_post))
+                mx.eval(h)
+                del h_post
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+                _emit_prog(macro_idx, m0, macro_len, lyr_idx, 1.0)
+
+            del h, ids_macro
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+        return True
+    finally:
+        if suppress_layer_cb:
+            pf_attached.on_prefill_layer = orig_layer_cb
+        if cache_obj is not None and orig_max_bytes is not None:
+            with cache_obj._lock:
+                cache_obj.max_bytes = orig_max_bytes
 
 
 def generate_moe_streaming(
@@ -3581,9 +6225,11 @@ __all__ = [
     "MetalPackedMatrix",
     "MoEArchitectureSpec",
     "MoEGenerateResult",
+    "MoEStreamingCancelled",
     "OfflineMoETransformer",
     "PackedHadamardMatrix",
     "StreamingMoEHandle",
+    "StreamingNGramTable",
     "StreamingSwitchGLU",
     "build_offline_moe_transformer",
     "convert_and_attach_moe_streaming",
@@ -3601,8 +6247,10 @@ __all__ = [
     "inspect_moe_safetensors_dir",
     "normalize_ple_conv1d_weight",
     "pack_expert_weights",
+    "prefill_moe_layer_major",
     "quantize_weight_hadamard",
     "read_safetensors_header",
     "read_safetensors_tensor",
+    "reorder_archive_by_coactivation",
     "serialize_expert_payload",
 ]

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xfermat"
-version = "2.0.0"
+version = "2.1.0"
 description = "Apple Silicon Metal GPU inference runtime: fused 2-bit/4-bit KIVI KV-cache, sub-second Safetensors loading, SDPA/FlashDecode, Mamba-2 SSD hybrids, and CRT-Ozaki II FP64"
 readme = "README.md"
 license = { file = "LICENSE" }

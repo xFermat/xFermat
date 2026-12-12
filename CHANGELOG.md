@@ -4,6 +4,30 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.1.0` — 2026-12-12
+
+**SemVer Rationale (`MINOR`):** `v2.1.0` adds major new capabilities on top of the `v2.0` `.fermat-moe` runtime without breaking public APIs or archive compatibility: Router-Weighted Rate-Distortion (`R-RD MoE`) asymmetric `2.125-bit` packing/streaming (`reorder_archive_by_coactivation` + Fiedler spectral placement), Layer-Major MoE prefill (`prefill_moe_layer_major`), Hyper-Connection `L→L+1` lookahead prefetch + zero-copy Worker-Metal DMA (`read_planned_span_metal`), `StreamingNGramTable` SSD N-gram streaming for `Qwen4-35B-A3B`, plus `Studio-S169` (`What do you want to build today?` Chat/Build top-bar switcher, monotonic block/token/ETA prefill progress, agent `write_file`, and hybrid `CacheList`/`ArraysCache` exact-append prefix reuse).
+
+### Highlights (`8 GB` Apple M2 & `A100 80 GB`, Verified `< 2.50 GB` Peak Metal GPU)
+- **End-to-End `Qwen4-35B-A3B` (`40L`, `256` Experts/Layer, `R-RD 2.125-bit` `9.10 GB` Archive) Streaming on `8 GB` M2 (`benchmarks/v21_m4_10tps_results.json`):**
+  - **Default Pipelined Decode (`512 MB` hot cache, Hyper-Connection `L→L+1` Lookahead):** **`6.8 ± 0.05 tok/s`** (`min 6.8, max 6.9`, `2.286 ± 0.003 GB` peak GPU, **`51.66%`** L1 hit rate, **`55.23%`** cold lookahead hit, `-65.9%` cold sync loads `6,108 ± 140` vs `17,928 ± 1,184` unpipelined `6.5 ± 0.55 tok/s`).
+  - **Sustained `480`-Token Decode:** **`6.7 tok/s`** (`2.295 GB` peak GPU, **`58.86%`** L1 hit rate, `55.58%` lookahead cold hit).
+  - **`3,576`-Token Math PDF (`Layer-Major Prefill` + `R-RD` Pipelined):** **`153.4 tok/s` prefill** (`23.31 s` TTFT) + **`6.3 tok/s` decode** inside **`2.356 GB` peak GPU**.
+- **Layer-Major MoE Prefill & Shared `gate`/`up` Hadamard Seed (`benchmarks/v21_m3_layer_major_results.json`, `max_peak_gpu_gb = 2.45 GB`):**
+  - On `3,576`-token `Qwen4-35B-A3B` `2.5b`, `prefill_moe_layer_major` (`macro=4096`, `attn=512`, temporary `32 MB` prefill cap) cuts TTFT **`2.23×`** (`24.72 ± 0.15 s` vs `55.11 s`; **`144.7 ± 0.9`** vs `64.9 tok/s`) and trims SSD reads **`-59.27%`** (`18.72 ± 0.22` vs `45.96 GiB`) at `2.375 GB` peak GPU.
+- **Colab `A100` `40`-Layer `Qwen4-35B-A3B` Validation (`benchmarks/colab/v21_qwen4_spec_colab.json`):**
+  - **`R-RD MoE hot32@3b + cold224@2b` (`2.125 bpw`, `9.10 GB` vs `10.59 GB` `2.5b`):** **`16.8302` WT2 PPL** (`KL 0.5017`) — beats uniform `2.5b` (`17.3947` PPL, `KL 0.5987`) using `15%` fewer weight bits; `hot32@4b + cold224@2b` (`2.25 bpw`) reaches **`15.7788` WT2 PPL** (`KL 0.3973`) vs `13.5850` `4-bit` baseline.
+  - **Hybrid `QSA` + `CacheList` Passkey Recall:** **`3/3` (`100%`)** at `8K` (`267.8 MB` KV) and **`3/3` (`100%`)** at `32K` (`867.8 MB` KV).
+  - **Fiedler Spectral NVMe Placement:** `-4.10%` contiguous span fragmentation (`7.79 -> 7.47` spans/step).
+- **`xFermat Studio-S169` Upgrades (`CPU-ONLY` `51 passed` + `JS_SYNTAX_OK`):**
+  - Monotonic `0% → 100%` prefill telemetry across MoE macro blocks (`prefill_block`/`prefill_total_blocks`, `prefill_processed_tokens`, `prefill_tps`, `prefill_eta_s`) and dense `prompt_progress_callback`; hybrid `CacheList`/`ArraysCache` exact-append KV prefix reuse; and top-bar **Chat / Build** switcher with `What do you want to build today?` (`DE`/`EN`) + `write_file` tool.
+
+### Honest Boundaries
+- **Opt-In External `0.8B` Speculative Verification (`8 GB` M2 vs `A100`):** External `Qwen3.5-0.8B-4bit` drafting passes **`32/32` lossless greedy match** on M2 (`2.4425 GB`) and hits `α=0.6231` (`K=2`) / `0.5319` (`K=4`) on A100, yet lowers `8 GB` SSD-streamed decode to **`3.7 tok/s`** (`2.486 GB`, `3.54%` hit rate, `42,490` cold sync loads, `38.89 GiB` read) due to multi-token cold-expert fan-out; remains opt-in (`FERMAT_ENABLE_MOE_SPEC=1`).
+- **Fixed Top-4 Pruning Boundary:** Fixed `top-4` routing degrades 40-layer WT2 PPL to `20.4372` (vs `13.5850`), while calibrated `thr=0.06` retains `7.846/8` active experts.
+
+---
+
 ## `v2.0.0` — 2026-12-09
 
 **SemVer Rationale (`MAJOR`):** `v2.0.0` introduces xFermat's NVMe-to-Metal MoE streaming runtime (`.fermat-moe` v1 packed expert format with `pread`/`F_NOCACHE` zero page-cache bloat, hot-expert Metal residency pinning + LRU expert cache, PLE `Conv1d` state normalization, `generate_moe_streaming`, `convert_safetensors_moe_to_fermat_moe`, and the `xfermat moe-bench` CLI).
@@ -15,7 +39,7 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
   - **16-Layer End-to-End `OLMoE-1B-7B` Decode (`640 MB` hot cache, `prefetch_ahead=False`):** **`7.877 ± 1.309 tok/s`** (`1,405.9 ms` TTFT, **`0.9300 GiB`** peak GPU, `44.7%` cache hit rate, `255.91 MB` pinned, `639.77 MB` resident, `4.875 MB` TurboQuant KV) — `+69.4%` faster than synchronous lookahead prefetch (`4.651 tok/s`) and `+29.8%` faster than evicting `64 MB` cache (`6.068 tok/s`).
   - **`Qwen4-35B` PLE `Conv1d` + TurboQuant KV:** `4/4` `(8192, 1, 4)` PLE tensors normalized cleanly; `4096`-token KV **`5.22×`** smaller (`3.257 MB` vs `17.0 MB`, `64.64 tok/s`, `0.324 GiB`), `512`-token KV **`6.55×`** smaller (`0.458 MB` vs `3.0 MB`, `111.91 tok/s`).
   - **Colab A100 `40L` `Qwen3.5-35B-A3B` Verification (`benchmarks/colab/v20_35b_moe_colab.json`):** `32K` KV **`162.02 MB`** vs `706.41 MB` FP16 (**`4.36×`** via `ultra_1_85b`, **`3/3`** Passkey across `4K`/`16K`/`32K`); `16K` `DocumentKVStore` reopen **`125.12 ms`**; 40-layer WikiText-2 (`8,176` tok) **`10.1783`** (`3.0b`) and **`11.0102`** (`2.5b`, KL `0.1186`) vs `9.6298` (`4b`) and `12.2865` (`rtn_2bit`); `537,600` real router trace events cut decode NVMe I/O **`-52.83%`** on `8 GB` and **`-96.07%`** on `16 GB`.
-  - **New Public API & CLI (`Option-A` Open Runtime):** `fermat.moe_stream` (`MoEStreamingHandle`, `MoEResidencyPlanner`, `PackedExpertWriter`, `convert_safetensors_moe_to_fermat_moe`, `convert_and_attach_moe_streaming`, `generate_moe_streaming`, `stream_generate_moe_streaming`, `make_moe_decode_step`, `load_fermat_moe_handle`) and `xfermat moe-bench`.
+  - **New Public API & CLI (`Option-A` Open Runtime):** `fermat.moe_stream` (`StreamingMoEHandle`, `FermatMoEWriter`, `FermatMoEReader`, `HotExpertLRUCache`, `ExpertPrefetcher`, `StreamingSwitchGLU`, `estimate_moe_streaming_budget`, `convert_safetensors_moe_to_fermat_moe`, `convert_and_attach_moe_streaming`, `generate_moe_streaming`, `normalize_ple_conv1d_weight`) and `xfermat moe-bench`.
 
 ### Honest Boundaries
 - **Lookahead Prefetch Overhead:** Uncalibrated single-step pre-attention prefetch (`prefetch_ahead=True`) hits `13.3–14.2%` on micro traces and slows real M2 `OLMoE-7B` decode (`4.651` vs `7.877 tok/s` with `prefetch_ahead=False`); `prefetch_ahead=False` is the M2 default until learned cross-layer routers land.
