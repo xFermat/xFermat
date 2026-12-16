@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xfermat"
-version = "2.1.0"
+version = "2.2.0"
 description = "Apple Silicon Metal GPU inference runtime: fused 2-bit/4-bit KIVI KV-cache, sub-second Safetensors loading, SDPA/FlashDecode, Mamba-2 SSD hybrids, and CRT-Ozaki II FP64"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -52,6 +52,7 @@ exclude = [
     "/src/fermat/codebook.py",
     "/src/fermat/distill.py",
     "/src/fermat/speculative.py",
+    "/src/fermat/moe_pro.py",
     "/src/fermat/studio_server.py",
     "/src/fermat/licensing.py",
     "/src/fermat/specialist_router.py",
@@ -73,6 +74,7 @@ exclude = [
     "/src/fermat/codebook.py",
     "/src/fermat/distill.py",
     "/src/fermat/speculative.py",
+    "/src/fermat/moe_pro.py",
     "/src/fermat/studio_server.py",
     "/src/fermat/licensing.py",
     "/src/fermat/specialist_router.py",

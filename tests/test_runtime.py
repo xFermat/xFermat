@@ -1,4 +1,4 @@
-"""Verification suite for the xFermat v2.1.0 Open Runtime package (excludes private compiler IP)."""
+"""Verification suite for the xFermat v2.2.0 Open Runtime package (excludes private compiler IP)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from fermat import (
     RadixPrefixNode,
     SSDLayer,
     ScheduledClientResult,
+    ServerConfig,
     SharedPrefixKVCache,
     SharedPrefixSlotScheduler,
     StreamingSwitchGLU,
@@ -40,6 +41,7 @@ from fermat import (
     build_offline_moe_transformer,
     chunked_prefill_with_cache,
     convert_and_attach_moe_streaming,
+    create_openai_server,
     estimate_moe_mac_profiles,
     estimate_moe_streaming_budget,
     estimate_radix_kv_memory,
@@ -82,6 +84,9 @@ def test_private_compiler_modules_excluded() -> None:
         "studio_server.py",
         "specialist_router.py",
         "workspace_index.py",
+        "doc_index.py",
+        "voice_stt.py",
+        "moe_pro.py",
     ):
         assert not (pkg_dir / secret_mod).exists(), f"Private module leaked: {secret_mod}"
 
@@ -166,7 +171,7 @@ def test_hadamard_persistence_roundtrip(tmp_path: Path) -> None:
 
 
 def test_structured_ssd_conv_and_cli() -> None:
-    assert __version__ == "2.1.0"
+    assert __version__ == "2.2.0"
     assert kronecker_hadamard_factor(1536) == (12, 128)
     gate = mx.random.normal((2, 256)).astype(mx.float16)
     up = mx.random.normal((2, 256)).astype(mx.float16)
@@ -662,3 +667,84 @@ def test_v150_rht_kvtuner_plugin_doc_cache_and_labs(tmp_path: Path) -> None:
 
     labs_info = list_labs()
     assert any(item.name == "rns_ozaki" and item.on_llm_serving_path is False for item in labs_info)
+
+
+def test_openai_compatible_serve_endpoints_and_prefix_reuse() -> None:
+    import threading
+    import urllib.request
+
+    cfg = FermatConfig(
+        d_model=64, d_ff=128, n_layers=2, n_heads=2, out_dim=64, vocab_size=64, mixer_type="hybrid_ssd_flash"
+    )
+    model = FermatModel(cfg)
+
+    class _DummyTok:
+        eos_token_id = 63
+
+        def encode(self, text: str) -> list[int]:
+            return [
+                (ord(ch) - 192) if 192 <= ord(ch) < 255 else (ord(ch) % 63)
+                for ch in text
+            ] or [1]
+
+        def decode(self, ids: list[int]) -> str:
+            return "".join(chr(192 + (int(i) % 63)) for i in ids)
+
+    srv = create_openai_server(
+        ServerConfig(model="synthetic-tiny", port=0, kv_preset="none", default_max_tokens=4),
+        model=model,
+        tokenizer=_DummyTok(),
+    )
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            assert json.loads(r.read())["status"] == "ok"
+        with urllib.request.urlopen(f"{base}/v1/models", timeout=5) as r:
+            models = json.loads(r.read())
+            assert models["object"] == "list" and models["data"][0]["id"] == "synthetic-tiny"
+
+        req_t1 = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "abcd"}], "max_tokens": 3, "temperature": 0.0}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req_t1, timeout=10) as r:
+            d1 = json.loads(r.read())
+            assert d1["choices"][0]["message"]["content"]
+            reply1 = d1["choices"][0]["message"]["content"]
+
+        req_t2_stream = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [
+                        {"role": "user", "content": "abcd"},
+                        {"role": "assistant", "content": reply1},
+                        {"role": "user", "content": "ef"},
+                    ],
+                    "max_tokens": 2,
+                    "temperature": 0.0,
+                    "stream": True,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req_t2_stream, timeout=10) as r:
+            sse_raw = r.read().decode("utf-8")
+        assert "data: [DONE]" in sse_raw and '"prefix_hit": true' in sse_raw
+
+        req_ant = urllib.request.Request(
+            f"{base}/v1/messages",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "temperature": 0.0}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req_ant, timeout=10) as r:
+            ant = json.loads(r.read())
+            assert ant["type"] == "message" and ant["content"][0]["text"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3)

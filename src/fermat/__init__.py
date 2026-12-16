@@ -1,4 +1,4 @@
-"""xFermat Open Runtime (`v2.1.0`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
+"""xFermat Open Runtime (`v2.2.0`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
 
 Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE): free for personal,
 academic, and internal corporate evaluation and use.
@@ -121,6 +121,13 @@ from fermat.moe_stream import (
     serialize_expert_payload,
 )
 from fermat.persistence import load_compressed_model, save_compressed_model
+from fermat.openai_server import (
+    FermatOpenAIEngine,
+    FermatOpenAIServer,
+    ServerConfig,
+    create_openai_server,
+    serve_openai,
+)
 from fermat.rns_ozaki import CRTModularGEMM, OZAKI2_MODULI_24, OZAKI_SLICE_MODULI_11
 from fermat.ssd_mamba import SSDLayer, ssd_chunked_scan
 from fermat.structured import (
@@ -139,7 +146,7 @@ from fermat.structured import (
 )
 from fermat.ternary import OzakiHadamardTernaryLinear
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 __all__ = [
     "CRTModularGEMM",
@@ -162,6 +169,8 @@ __all__ = [
     "FermatMoEReader",
     "FermatMoEWriter",
     "FermatModel",
+    "FermatOpenAIEngine",
+    "FermatOpenAIServer",
     "FermatPluginReport",
     "FermatRegisterQuantLinear",
     "HadamardQuantLinear",
@@ -187,6 +196,7 @@ __all__ = [
     "RadixPrefixNode",
     "SSDLayer",
     "ScheduledClientResult",
+    "ServerConfig",
     "SharedPrefixKVCache",
     "SharedPrefixSlotScheduler",
     "StreamingMoEHandle",
@@ -204,6 +214,7 @@ __all__ = [
     "classify_cache_entry",
     "convert_and_attach_moe_streaming",
     "convert_safetensors_moe_to_fermat_moe",
+    "create_openai_server",
     "default_cache_dir",
     "dequantize_mlx_affine_packed",
     "dequantize_weight_hadamard",
@@ -255,6 +266,7 @@ __all__ = [
     "restore_prompt_cache",
     "save_compressed_model",
     "score_kvtuner_layer_sensitivities",
+    "serve_openai",
     "serialize_expert_payload",
     "snapshot_prompt_cache",
     "split_kivi_cache_segment",

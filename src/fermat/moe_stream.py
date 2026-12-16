@@ -4749,29 +4749,41 @@ def _attach_layer_cache_eval_hook(layers: Sequence[Any], prefetcher: ExpertPrefe
             continue
 
         def _wrapped_call(self_lyr: Any, x: Any, *args: Any, _orig: Any = orig_call, **kwargs: Any) -> Any:
-            blk = _find_moe_block_on_layer(self_lyr)
-            sw = getattr(blk, "switch_mlp", None) if blk is not None else None
-            is_streaming = isinstance(sw, StreamingSwitchGLU)
+            sw = self_lyr.__dict__.get("_fermat_sw_cache")
+            if sw is None or getattr(sw.prefetcher, "_closed", False):
+                blk = _find_moe_block_on_layer(self_lyr)
+                cand_sw = getattr(blk, "switch_mlp", None) if blk is not None else None
+                if isinstance(cand_sw, StreamingSwitchGLU) and not getattr(cand_sw.prefetcher, "_closed", False):
+                    sw = cand_sw
+                    self_lyr.__dict__["_fermat_sw_cache"] = sw
+                else:
+                    sw = None
+                    self_lyr.__dict__.pop("_fermat_sw_cache", None)
+            is_streaming = sw is not None
             if is_streaming:
                 sw._check_cancel()
             y = _orig(self_lyr, x, *args, **kwargs)
             if is_streaming and getattr(x, "ndim", 0) >= 2:
                 seq_q = int(x.shape[1])
-                if seq_q == 1:
+                cache_arg = kwargs.get("cache", None)
+                if cache_arg is None:
+                    for a in args:
+                        if a is not None and not hasattr(a, "shape") and not isinstance(a, str) and (
+                            hasattr(a, "state") or hasattr(a, "caches")
+                        ):
+                            cache_arg = a
+                            break
+                if 1 <= seq_q <= 8:
                     if sw.prefetch_ahead and sw._hc_lookahead_active and not sw.prefetcher.hot_only_mode:
                         if hasattr(mx, "async_eval") and hasattr(y, "shape"):
                             mx.async_eval(y)
                         if sw.layer_idx + 1 >= sw.n_layers_total:
                             sw.prefetcher.cancel_lookahead()
+                    if cache_arg is not None and type(cache_arg).__name__ == "CacheList" and getattr(cache_arg, "caches", None):
+                        _sub0 = cache_arg.caches[0]
+                        if hasattr(_sub0, "release_transient"):
+                            _sub0.release_transient()
                 elif seq_q > 16:
-                    cache_arg = kwargs.get("cache", None)
-                    if cache_arg is None:
-                        for a in args:
-                            if a is not None and not hasattr(a, "shape") and not isinstance(a, str) and (
-                                hasattr(a, "state") or hasattr(a, "caches")
-                            ):
-                                cache_arg = a
-                                break
                     to_eval: list[Any] = (
                         [y]
                         if hasattr(y, "shape")
@@ -4782,6 +4794,10 @@ def _attach_layer_cache_eval_hook(layers: Sequence[Any], prefetcher: ExpertPrefe
                     to_eval.extend(_extract_cache_states(cache_arg))
                     if to_eval:
                         mx.eval(*to_eval)
+                        if cache_arg is not None and type(cache_arg).__name__ == "CacheList" and getattr(cache_arg, "caches", None):
+                            _sub0 = cache_arg.caches[0]
+                            if hasattr(_sub0, "release_transient"):
+                                _sub0.release_transient()
                         if hasattr(mx, "clear_cache"):
                             mx.clear_cache()
             return y
@@ -5803,7 +5819,7 @@ def prefill_moe_layer_major(
     prompt_cache: Any,
     *,
     attn_chunk_size: int = 512,
-    macro_chunk_size: int = 4096,
+    macro_chunk_size: int = 8192,
     prefill_cache_cap_mb: Optional[float] = None,
     cancel_event: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[dict[str, Any]], None]] = None,
@@ -5953,6 +5969,7 @@ def prefill_moe_layer_major(
                     is_lin = getattr(lyr, "layer_type", "") == "linear_attention"
                     has_ple = getattr(lyr, "ple", None) is not None
                     for s0 in range(0, macro_len, eff_attn_chunk):
+                        _check_abort()
                         s1 = min(macro_len, s0 + eff_attn_chunk)
                         h_s = h[:, s0:s1, :]
                         ids_s = ids_macro[:, s0:s1]
@@ -5976,6 +5993,7 @@ def prefill_moe_layer_major(
                     if hasattr(mx, "clear_cache"):
                         mx.clear_cache()
                     _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
+                    _check_abort()
                     x_m, inj_m = lyr.mlp_hyper_connection(h_post)
                     mx.eval(x_m, inj_m)
                     if (
@@ -5984,6 +6002,7 @@ def prefill_moe_layer_major(
                         and hasattr(lyr.mlp, "shared_expert")
                         and hasattr(lyr.mlp, "shared_expert_gate")
                     ):
+                        _check_abort()
                         r_logits = lyr.mlp.gate(x_m.astype(mx.float32))
                         r_k = int(lyr.mlp.top_k)
                         r_idx = mx.stop_gradient(mx.argpartition(-r_logits, r_k - 1, axis=-1)[..., :r_k])
@@ -5995,6 +6014,7 @@ def prefill_moe_layer_major(
                         del r_idx, r_w
                         sh_parts: list[Any] = []
                         for s0 in range(0, macro_len, eff_attn_chunk):
+                            _check_abort()
                             s1 = min(macro_len, s0 + eff_attn_chunk)
                             xs = x_m[:, s0:s1, :]
                             sh_s = mx.sigmoid(lyr.mlp.shared_expert_gate(xs)) * lyr.mlp.shared_expert(xs)
@@ -6005,6 +6025,7 @@ def prefill_moe_layer_major(
                         mlp_out = mlp_out + sh_out
                         del sh_out
                     else:
+                        _check_abort()
                         mlp_out = lyr.mlp(x_m)
                     h = _qwen4_inject(h_post, mlp_out, inj_m)
                     mx.eval(h)
@@ -6029,6 +6050,7 @@ def prefill_moe_layer_major(
                 _check_abort()
                 h_chunks = []
                 for s0 in range(0, macro_len, eff_attn_chunk):
+                    _check_abort()
                     s1 = min(macro_len, s0 + eff_attn_chunk)
                     h_s = h[:, s0:s1, :]
                     if create_attention_mask is not None:
@@ -6041,6 +6063,7 @@ def prefill_moe_layer_major(
                 h_post = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
                 del h_chunks
                 _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
+                _check_abort()
                 h = h_post + lyr.mlp(lyr.post_attention_layernorm(h_post))
                 mx.eval(h)
                 del h_post

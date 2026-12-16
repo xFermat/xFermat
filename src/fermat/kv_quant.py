@@ -33,6 +33,7 @@ _KIVI_FLASH_PREFILL_CACHE: dict[tuple[int, int, int, int, int, int, bool], objec
 _KIVI_FLASH_SIMD_PREFILL_CACHE: dict[tuple[int, int, int, int, int, int, bool], object] = {}
 _KIVI_QUANT_K_CACHE: dict[tuple[int, int, int, float], object] = {}
 _KIVI_UNPACK_K_CACHE: dict[tuple[int, int, int, int], object] = {}
+_KIVI_GATHER_KV_CACHE: dict[tuple[int, int, int, int, int, int, int], object] = {}
 _KIVI_QUANT_V_CACHE: dict[tuple[int, int], object] = {}
 _KIVI_QUANT_V_RHT_CACHE: dict[tuple[int, int], object] = {}
 _KIVI_UNPACK_V_RHT_CACHE: dict[tuple[int, int], object] = {}
@@ -64,11 +65,58 @@ def _is_registered_prefix_mask(mask: Any) -> bool:
     return isinstance(mask, mx.array) and any(m is mask for m in _PREFIX_BATCH_MASKS)
 
 
+def _get_kivi_dummy_u32() -> mx.array:
+    global _KIVI_DUMMY_U32
+    if _KIVI_DUMMY_U32 is None:
+        arr = mx.zeros((1,), dtype=mx.uint32)
+        mx.eval(arr)
+        _KIVI_DUMMY_U32 = arr
+    return _KIVI_DUMMY_U32
+
+
+def _get_kivi_dummy_u8() -> mx.array:
+    global _KIVI_DUMMY_U8
+    if _KIVI_DUMMY_U8 is None:
+        arr = mx.zeros((1,), dtype=mx.uint8)
+        mx.eval(arr)
+        _KIVI_DUMMY_U8 = arr
+    return _KIVI_DUMMY_U8
+
+
+def _get_kivi_dummy_f32() -> mx.array:
+    global _KIVI_DUMMY_F32
+    if _KIVI_DUMMY_F32 is None:
+        arr = mx.zeros((1,), dtype=mx.float32)
+        mx.eval(arr)
+        _KIVI_DUMMY_F32 = arr
+    return _KIVI_DUMMY_F32
+
+
 def _get_kivi_dummy_i16() -> mx.array:
     global _KIVI_DUMMY_I16
     if _KIVI_DUMMY_I16 is None:
-        _KIVI_DUMMY_I16 = mx.zeros((1,), dtype=mx.int16)
+        arr = mx.zeros((1,), dtype=mx.int16)
+        mx.eval(arr)
+        _KIVI_DUMMY_I16 = arr
     return _KIVI_DUMMY_I16
+
+
+def _get_kivi_dummy_i32() -> mx.array:
+    global _KIVI_DUMMY_I32
+    if _KIVI_DUMMY_I32 is None:
+        arr = mx.zeros((1,), dtype=mx.int32)
+        mx.eval(arr)
+        _KIVI_DUMMY_I32 = arr
+    return _KIVI_DUMMY_I32
+
+
+def _get_kivi_dummy_half(dtype: mx.Dtype) -> mx.array:
+    arr = _KIVI_DUMMY_HALF.get(dtype)
+    if arr is None:
+        arr = mx.zeros((1,), dtype=dtype)
+        mx.eval(arr)
+        _KIVI_DUMMY_HALF[dtype] = arr
+    return arr
 
 
 def _get_kivi_arange_i16(top_c: int) -> mx.array:
@@ -77,6 +125,7 @@ def _get_kivi_arange_i16(top_c: int) -> mx.array:
         if len(_KIVI_ARANGE_I16) > 32:
             _KIVI_ARANGE_I16.clear()
         arr = mx.arange(top_c, dtype=mx.int16).reshape(1, 1, 1, top_c)
+        mx.eval(arr)
         _KIVI_ARANGE_I16[top_c] = arr
     return arr
 
@@ -87,6 +136,7 @@ def _get_kivi_v_info(count: int) -> mx.array:
         if len(_KIVI_V_INFO_CACHE) > 256:
             _KIVI_V_INFO_CACHE.clear()
         arr = mx.array([count], dtype=mx.uint32)
+        mx.eval(arr)
         _KIVI_V_INFO_CACHE[count] = arr
     return arr
 
@@ -97,6 +147,7 @@ def _get_kivi_p_info(key: tuple[int, ...]) -> mx.array:
         if len(_KIVI_P_INFO_CACHE) > 256:
             _KIVI_P_INFO_CACHE.clear()
         arr = mx.array(list(key), dtype=mx.uint32)
+        mx.eval(arr)
         _KIVI_P_INFO_CACHE[key] = arr
     return arr
 
@@ -1027,6 +1078,159 @@ def _get_kivi_unpack_k_mixed_kernel(k_group_size: int, head_dim: int, bits: int 
         ensure_row_contiguous=True,
     )
     _KIVI_UNPACK_K_CACHE[key] = kernel
+    return kernel
+
+
+def _get_kivi_gather_kv_kernel(
+    head_dim: int,
+    k_group_size: int,
+    k_bits: int,
+    v_group_size: int,
+    v_bits: int,
+    top_c: int = 0,
+    group_size: int = 64,
+):
+    """Compile zero-materialization Metal KIVI sparse gather kernel over selected token indices.
+
+    Dequantizes ONLY the ``M_sel`` selected positions (e.g. QSAIndexer's 2,052 positions out of
+    16K/32K tokens) directly from KIVI sink + quantized blocks + FP16 residual buffers with zero
+    full-cache materialization and zero buffer slicing copies.
+    """
+    d = int(head_dim)
+    gs = int(group_size)
+    k_gs = int(k_group_size)
+    kb = int(k_bits)
+    v_gs = int(v_group_size)
+    vb = int(v_bits)
+    tc = int(top_c)
+    key = (d, gs, k_gs, kb, v_gs, vb, tc)
+    cached = _KIVI_GATHER_KV_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    n_k_sub = gs // k_gs
+    k_words = (k_gs * kb) // 32
+    k_packs = 32 // kb
+    k_mask = (1 << kb) - 1
+
+    n_v_grps = d // v_gs
+    v_words = (v_gs * vb) // 32
+    v_packs = 32 // vb
+    v_mask = (1 << vb) - 1
+
+    if tc > 0:
+        hi_block = """
+        threadgroup int ch_slot[D];
+        ch_slot[ch] = -1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint hi_base = (bh * cap_blocks + blk) * TOP_C;
+        for (uint hc = ch; hc < TOP_C; hc += D) {
+            ch_slot[(uint)Khi_idx[hi_base + hc]] = (int)hc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int slot = ch_slot[ch];
+        if (slot >= 0) {
+            uint hi_pk = Khi_q[(k_blk * K_WORDS + wi) * TOP_C + (uint)slot];
+            qval |= (((hi_pk >> bp) & 3u) << 2u);
+        }
+        """
+    else:
+        hi_block = ""
+
+    source = f"""
+        constexpr uint D = {d}u;
+        constexpr uint GS = {gs}u;
+        constexpr uint K_GS = {k_gs}u;
+        constexpr uint N_SUB = {n_k_sub}u;
+        constexpr uint K_BITS = {kb}u;
+        constexpr uint K_WORDS = {k_words}u;
+        constexpr uint K_PACKS = {k_packs}u;
+        constexpr uint K_MASK = {k_mask}u;
+        constexpr uint TOP_C = {tc}u;
+        constexpr uint V_GS = {v_gs}u;
+        constexpr uint N_V_GRPS = {n_v_grps}u;
+        constexpr uint V_BITS = {vb}u;
+        constexpr uint V_WORDS = {v_words}u;
+        constexpr uint V_PACKS = {v_packs}u;
+        constexpr uint V_MASK = {v_mask}u;
+
+        uint tg = threadgroup_position_in_grid.x;
+        uint ch = thread_position_in_threadgroup.x;
+        uint M_sel = Info[0];
+        uint H_kv = Info[1];
+        uint bh = tg / M_sel;
+        uint m = tg - bh * M_sel;
+        uint b = bh / H_kv;
+        uint sink_len = Info[2];
+        uint sink_cap = Info[3];
+        uint quant_end = Info[4];
+        uint cap_blocks = Info[5];
+        uint cap_k = Info[6];
+        uint res_cap = Info[7];
+        uint off = Info[8];
+
+        int raw_t = Idx[b * M_sel + m];
+        uint t = (raw_t < 0) ? 0u : ((uint)raw_t >= off ? (off - 1u) : (uint)raw_t);
+        uint out_idx = tg * D + ch;
+
+        if (t < sink_len) {{
+            uint s_idx = (bh * sink_cap + t) * D + ch;
+            Kout[out_idx] = Ksink[s_idx];
+            Vout[out_idx] = Vsink[s_idx];
+        }} else if (t < quant_end) {{
+            uint qpos = t - sink_len;
+            uint blk = qpos / GS;
+            uint in_blk = qpos - blk * GS;
+            uint k_sub = in_blk / K_GS;
+            uint in_k = in_blk - k_sub * K_GS;
+            uint k_blk = bh * cap_k + blk * N_SUB + k_sub;
+            uint wi = in_k / K_PACKS;
+            uint bp = (in_k - wi * K_PACKS) * K_BITS;
+            uint qval = (Kq[(k_blk * K_WORDS + wi) * D + ch] >> bp) & K_MASK;
+            {hi_block}
+            float ksc = (float)Ks[k_blk * D + ch];
+            float kbi = (float)Kb[k_blk * D + ch];
+            Kout[out_idx] = (T)(ksc * float(qval) + kbi);
+
+            uint v_grp = ch / V_GS;
+            uint in_v = ch - v_grp * V_GS;
+            uint v_wi = in_v / V_PACKS;
+            uint v_bp = (in_v - v_wi * V_PACKS) * V_BITS;
+            uint vs_idx = ((bh * cap_blocks + blk) * N_V_GRPS + v_grp) * GS + in_blk;
+            uint vq = (Vq[vs_idx * V_WORDS + v_wi] >> v_bp) & V_MASK;
+            float vsc = (float)Vs[vs_idx];
+            float vbi = (float)Vb[vs_idx];
+            Vout[out_idx] = (T)(vsc * float(vq) + vbi);
+        }} else {{
+            uint rpos = t - quant_end;
+            uint r_idx = (bh * res_cap + rpos) * D + ch;
+            Kout[out_idx] = Kres[r_idx];
+            Vout[out_idx] = Vres[r_idx];
+        }}
+    """
+    kernel = mx.fast.metal_kernel(
+        name=f"fermat_kivi_gather_kv_d{d}_g{gs}_kg{k_gs}_kb{kb}_vg{v_gs}_vb{vb}_tc{tc}",
+        input_names=[
+            "Idx",
+            "Ksink",
+            "Vsink",
+            "Kq",
+            "Ks",
+            "Kb",
+            "Khi_q",
+            "Khi_idx",
+            "Vq",
+            "Vs",
+            "Vb",
+            "Kres",
+            "Vres",
+            "Info",
+        ],
+        output_names=["Kout", "Vout"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+    _KIVI_GATHER_KV_CACHE[key] = kernel
     return kernel
 
 
@@ -3758,7 +3962,6 @@ class QuantizedKVCache:
 
     def _dequantize_blocks_range(self, start_blk: int, end_blk: int) -> tuple[mx.array, mx.array]:
         """Dequantize quantized blocks ``[start_blk, end_blk)`` into ``(K, V)`` of dtype ``self._dtype``."""
-        global _KIVI_DUMMY_U32, _KIVI_DUMMY_U8
         assert self._dtype is not None
         assert self.k_q is not None and self.k_scales is not None and self.k_biases is not None
         assert self.v_q is not None and self.v_scales is not None
@@ -3774,12 +3977,8 @@ class QuantizedKVCache:
                 khi_q_in = self.k_hi_q[..., sb_k:eb_k, :, :].reshape(-1)
                 khi_idx_in = self.k_hi_idx[..., start_blk:end_blk, :].reshape(-1)
             else:
-                if _KIVI_DUMMY_U32 is None:
-                    _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
-                if _KIVI_DUMMY_U8 is None:
-                    _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
-                khi_q_in = _KIVI_DUMMY_U32
-                khi_idx_in = _KIVI_DUMMY_U8
+                khi_q_in = _get_kivi_dummy_u32()
+                khi_idx_in = _get_kivi_dummy_u8()
             n_k_blk_tot = B * H_kv * nb_k
             k_unpack_ker = _get_kivi_unpack_k_mixed_kernel(self.k_group_size, D, self.bits, self._top_c)
             (k_dec,) = k_unpack_ker(
@@ -3890,6 +4089,130 @@ class QuantizedKVCache:
         if len(parts_k) == 1:
             return parts_k[0], parts_v[0]
         return mx.concatenate(parts_k, axis=2), mx.concatenate(parts_v, axis=2)
+
+    def supports_sparse_gather(self) -> bool:
+        """Return True if fused zero-materialization Metal sparse gather is supported for this cache."""
+        if not _has_metal() or self._dtype is None or self.offset <= 0:
+            return False
+        D = int(self._head_dim)
+        return (
+            D <= 256
+            and self.group_size == 64
+            and self.k_group_size in (16, 32, 64)
+            and self.v_group_size in (16, 32, 64)
+            and (D % self.v_group_size == 0)
+            and self.bits in (2, 4)
+            and self.v_bits in (2, 4)
+            and self.v_quant_mode == "affine"
+            and (self._top_c == 0 or (self.bits == 2 and self._idx_dtype == mx.uint8))
+        )
+
+    def gather_dequant(self, indices: mx.array) -> tuple[mx.array, mx.array]:
+        """Gather & dequantize ONLY selected token positions ``indices`` of shape ``(B, M_sel)``.
+
+        Avoids full-context FP16 materialization (e.g. dequantizes only 2,052 selected positions
+        instead of all 16,384 or 32,768 tokens during QSAIndexer sparse decode).
+        """
+        if self._dtype is None or self.offset == 0:
+            raise RuntimeError("Cannot gather from an empty QuantizedKVCache")
+        idx_i32 = indices.astype(mx.int32)
+        if idx_i32.ndim == 1:
+            idx_i32 = idx_i32[None, :]
+        B, M_sel = int(idx_i32.shape[0]), int(idx_i32.shape[1])
+        H_kv, D = int(self._n_kv_heads), int(self._head_dim)
+
+        if self.supports_sparse_gather() and B == int(self._batch) and M_sel > 0:
+            dummy_u32 = _get_kivi_dummy_u32()
+            dummy_u8 = _get_kivi_dummy_u8()
+            dummy_t = _get_kivi_dummy_half(self._dtype)
+
+            k_sink_in = self.k_sink if self.k_sink is not None else dummy_t
+            v_sink_in = self.v_sink if self.v_sink is not None else dummy_t
+            sink_cap = int(self.k_sink.shape[2]) if self.k_sink is not None else 1
+
+            quant_toks = (
+                (self.n_blocks - 1) * self.group_size + self.tail_block_len
+                if self.n_blocks > 0
+                else 0
+            )
+            quant_end = int(self.sink_len) + int(quant_toks)
+            cap_blocks = int(self.cap_blocks) if self.v_q is not None else 1
+            cap_k = int(self.cap_blocks * self._n_k_sub) if self.k_q is not None else 1
+
+            k_q_in = self.k_q if self.k_q is not None else dummy_u32
+            k_s_in = self.k_scales if self.k_scales is not None else dummy_t
+            k_b_in = self.k_biases if self.k_biases is not None else dummy_t
+            if self._top_c > 0 and self.k_hi_q is not None and self.k_hi_idx is not None:
+                khi_q_in = self.k_hi_q
+                khi_idx_in = self.k_hi_idx
+            else:
+                khi_q_in = dummy_u32
+                khi_idx_in = dummy_u8
+            v_q_in = self.v_q if self.v_q is not None else dummy_u32
+            v_s_in = self.v_scales if self.v_scales is not None else dummy_t
+            v_b_in = self.v_biases if self.v_biases is not None else dummy_t
+
+            k_res_in = self.k_res if self.k_res is not None else dummy_t
+            v_res_in = self.v_res if self.v_res is not None else dummy_t
+            res_cap = int(self.k_res.shape[2]) if self.k_res is not None else 1
+
+            info = mx.array(
+                [
+                    M_sel,
+                    H_kv,
+                    int(self.sink_len),
+                    sink_cap,
+                    quant_end,
+                    cap_blocks,
+                    cap_k,
+                    res_cap,
+                    int(self.offset),
+                ],
+                dtype=mx.uint32,
+            )
+            ker = _get_kivi_gather_kv_kernel(
+                head_dim=D,
+                k_group_size=self.k_group_size,
+                k_bits=self.bits,
+                v_group_size=self.v_group_size,
+                v_bits=self.v_bits,
+                top_c=self._top_c,
+                group_size=self.group_size,
+            )
+            k_out, v_out = ker(
+                inputs=[
+                    idx_i32,
+                    k_sink_in,
+                    v_sink_in,
+                    k_q_in,
+                    k_s_in,
+                    k_b_in,
+                    khi_q_in,
+                    khi_idx_in,
+                    v_q_in,
+                    v_s_in,
+                    v_b_in,
+                    k_res_in,
+                    v_res_in,
+                    info,
+                ],
+                template=[("T", self._dtype)],
+                output_shapes=[(B, H_kv, M_sel, D), (B, H_kv, M_sel, D)],
+                output_dtypes=[self._dtype, self._dtype],
+                grid=(B * H_kv * M_sel * D, 1, 1),
+                threadgroup=(D, 1, 1),
+            )
+            return k_out, v_out
+
+        # Exact reference fallback for non-Metal / non-affine configs
+        k_all, v_all = self.fetch_dequantized()
+        T = int(k_all.shape[2])
+        idx_clamped = mx.clip(idx_i32, 0, max(0, T - 1))
+        first = mx.arange(0, B * H_kv * T, T, dtype=mx.int32).reshape(B, H_kv, 1)
+        rows = first + idx_clamped[:, None, :]
+        k_sel = mx.take(k_all.reshape(-1, D), rows, axis=0)
+        v_sel = mx.take(v_all.reshape(-1, D), rows, axis=0)
+        return k_sel, v_sel
 
     def trim(self, n: int) -> int:
         """Roll back ``n`` trailing tokens cleanly across residual, block, and sink boundaries."""
@@ -4046,7 +4369,6 @@ class QuantizedKVCache:
         if scale is None:
             scale = 1.0 / math.sqrt(D)
 
-        global _KIVI_DUMMY_U32, _KIVI_DUMMY_U8, _KIVI_DUMMY_F32
         if L_q == 0:
             z = mx.zeros_like(q)
             return (z, mx.full((B, H_q, 0), -float("inf"), dtype=mx.float32)) if output_lse else z
@@ -4113,27 +4435,13 @@ class QuantizedKVCache:
             else:
                 ksink_flat, vsink_flat = kres_flat, vres_flat
 
-            dummy_t = _KIVI_DUMMY_HALF.get(work_dtype)
-            if dummy_t is None:
-                dummy_t = mx.zeros((1,), dtype=work_dtype)
-                _KIVI_DUMMY_HALF[work_dtype] = dummy_t
+            dummy_t = _get_kivi_dummy_half(work_dtype)
 
             if self.n_blocks > 0:
                 blk_flat = self._block_flat_cache
                 if blk_flat is None:
-                    if self.k_hi_q is not None:
-                        khi_q_flat = self.k_hi_q.reshape(-1)
-                    else:
-                        if _KIVI_DUMMY_U32 is None:
-                            _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
-                        khi_q_flat = _KIVI_DUMMY_U32
-
-                    if self.k_hi_idx is not None:
-                        khi_idx_flat = self.k_hi_idx.reshape(-1)
-                    else:
-                        if _KIVI_DUMMY_U8 is None:
-                            _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
-                        khi_idx_flat = _KIVI_DUMMY_U8
+                    khi_q_flat = self.k_hi_q.reshape(-1) if self.k_hi_q is not None else _get_kivi_dummy_u32()
+                    khi_idx_flat = self.k_hi_idx.reshape(-1) if self.k_hi_idx is not None else _get_kivi_dummy_u8()
 
                     assert self.k_q is not None and self.k_scales is not None and self.k_biases is not None
                     assert self.v_q is not None and self.v_scales is not None
@@ -4151,12 +4459,9 @@ class QuantizedKVCache:
                     self._block_flat_cache = blk_flat
                 kq_flat, ks_flat, kb_flat, khi_q_flat, khi_idx_flat, vq_flat, vs_flat, vb_flat = blk_flat
             else:
-                if _KIVI_DUMMY_U32 is None:
-                    _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
-                if _KIVI_DUMMY_U8 is None:
-                    _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
-                kq_flat = vq_flat = khi_q_flat = _KIVI_DUMMY_U32
-                khi_idx_flat = _KIVI_DUMMY_U8
+                dummy_u32 = _get_kivi_dummy_u32()
+                kq_flat = vq_flat = khi_q_flat = dummy_u32
+                khi_idx_flat = _get_kivi_dummy_u8()
                 ks_flat = kb_flat = vs_flat = vb_flat = dummy_t
 
             has_partial_tail = self.n_blocks > 0 and self.tail_block_len < self.group_size
@@ -4407,24 +4712,9 @@ class QuantizedKVCache:
 
                 blk_flat = self._block_flat_cache
                 if blk_flat is None:
-                    if self.k_hi_q is not None:
-                        khi_q_flat = self.k_hi_q.reshape(-1)
-                    else:
-                        if _KIVI_DUMMY_U32 is None:
-                            _KIVI_DUMMY_U32 = mx.zeros((1,), dtype=mx.uint32)
-                        khi_q_flat = _KIVI_DUMMY_U32
-
-                    if self.k_hi_idx is not None:
-                        khi_idx_flat = self.k_hi_idx.reshape(-1)
-                    else:
-                        if _KIVI_DUMMY_U8 is None:
-                            _KIVI_DUMMY_U8 = mx.zeros((1,), dtype=mx.uint8)
-                        khi_idx_flat = _KIVI_DUMMY_U8
-
-                    dummy_t = _KIVI_DUMMY_HALF.get(work_dtype)
-                    if dummy_t is None:
-                        dummy_t = mx.zeros((1,), dtype=work_dtype)
-                        _KIVI_DUMMY_HALF[work_dtype] = dummy_t
+                    khi_q_flat = self.k_hi_q.reshape(-1) if self.k_hi_q is not None else _get_kivi_dummy_u32()
+                    khi_idx_flat = self.k_hi_idx.reshape(-1) if self.k_hi_idx is not None else _get_kivi_dummy_u8()
+                    dummy_t = _get_kivi_dummy_half(work_dtype)
                     vb_flat = self.v_biases.reshape(-1) if self.v_biases is not None else dummy_t
 
                     blk_flat = (
@@ -4758,11 +5048,10 @@ class QuantizedKVCache:
                 threadgroup=(s1_tg, 1, 1),
             )
         else:
-            if _KIVI_DUMMY_F32 is None:
-                _KIVI_DUMMY_F32 = mx.zeros((1,), dtype=mx.float32)
-            part_o = _KIVI_DUMMY_F32
-            part_m = _KIVI_DUMMY_F32
-            part_l = _KIVI_DUMMY_F32
+            dummy_f32 = _get_kivi_dummy_f32()
+            part_o = dummy_f32
+            part_m = dummy_f32
+            part_l = dummy_f32
 
         s2_key = (
             (self.res_len, self.residual_len, gqa_ratio, n_splits_used, self.sink_len, self.sink_tokens, H_kv)
@@ -4915,6 +5204,17 @@ class FermatKIVICache:
 
     def update_and_fetch(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
         return self._kivi.update_and_fetch(keys, values)
+
+    def update_only(self, keys: mx.array, values: mx.array) -> None:
+        """Append ``(keys, values)`` into KIVI storage WITHOUT materializing full FP16 KV."""
+        self._kivi.update(keys, values)
+
+    def supports_sparse_gather(self) -> bool:
+        return self._kivi.supports_sparse_gather()
+
+    def gather_dequant(self, indices: mx.array) -> tuple[mx.array, mx.array]:
+        """Gather & dequantize ONLY selected token positions ``indices`` of shape ``(B, M_sel)``."""
+        return self._kivi.gather_dequant(indices)
 
     def reserve_blocks(self, needed_blocks: int) -> None:
         self._kivi.reserve_blocks(needed_blocks)
@@ -6124,7 +6424,6 @@ class SharedPrefixKVCache:
         scale: Optional[float],
         output_lse: bool,
     ) -> tuple[mx.array, Optional[mx.array]]:
-        global _KIVI_DUMMY_I32
         B, H_q, _, D = queries.shape
         work_dtype = self._suffix_core._dtype
         assert work_dtype is not None
@@ -6150,9 +6449,7 @@ class SharedPrefixKVCache:
             lp_buf = self._left_padding
             assert lp_buf is not None
         else:
-            if _KIVI_DUMMY_I32 is None:
-                _KIVI_DUMMY_I32 = mx.zeros((1,), dtype=mx.int32)
-            lp_buf = _KIVI_DUMMY_I32
+            lp_buf = _get_kivi_dummy_i32()
 
         info_key = (int(self._suffix_core.res_len), int(self._suffix_core.residual_len), gqa_ratio, H_q, 0)
         info_arr = self._suf_merge_info_cache.get(info_key)

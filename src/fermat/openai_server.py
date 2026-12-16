@@ -1,0 +1,1389 @@
+"""OpenAI- and Anthropic-compatible local inference server for xFermat Open Runtime.
+
+Exposes ``GET /health``, ``GET /v1/models``, ``POST /v1/chat/completions`` (streaming SSE and
+JSON), ``POST /v1/completions``, and ``POST /v1/messages`` over HTTP on localhost so tools such as
+Google Antigravity local mode, Codex CLI, Cursor, Continue, Open WebUI, and Claude Code can plug
+into xFermat's compressed KIVI KV cache and exact-prefix reuse engine in seconds.
+
+All model execution, KV quantization, and autoregressive decode run on a single dedicated GPU
+worker thread so concurrent HTTP handler threads never trigger cross-thread MLX stream errors.
+Licensed under Apache-2.0 as part of the pure-source xFermat Open Inference Runtime.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hmac
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import queue
+import re
+import signal
+import threading
+import time
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+import urllib.parse
+import uuid
+
+__all__ = [
+    "FermatOpenAIEngine",
+    "FermatOpenAIServer",
+    "ServerConfig",
+    "create_openai_server",
+    "serve_openai",
+]
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def _runtime_version() -> str:
+    try:
+        from fermat import __version__
+
+        return str(__version__)
+    except Exception:
+        return "2.1.0"
+
+
+def _extract_text_content(content: Any) -> str:
+    """Normalize string or OpenAI/Anthropic multi-part message content to plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                kind = str(item.get("type", "text"))
+                if kind in ("text", "input_text", "output_text"):
+                    parts.append(str(item.get("text", item.get("content", ""))))
+                elif kind == "tool_result":
+                    parts.append(_extract_text_content(item.get("content", "")))
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, Mapping):
+        if "text" in content:
+            return str(content["text"])
+        if "content" in content:
+            return _extract_text_content(content["content"])
+    return str(content)
+
+
+def _normalize_stop(stop: Any) -> list[str]:
+    if stop is None:
+        return []
+    if isinstance(stop, str):
+        return [stop] if stop else []
+    if isinstance(stop, Sequence):
+        return [str(s) for s in stop if isinstance(s, str) and s]
+    return []
+
+
+def _parse_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract ``<tool_call>{...}</tool_call>`` JSON payloads into OpenAI tool_calls format."""
+    matches = list(_TOOL_CALL_RE.finditer(text))
+    if not matches:
+        return text, []
+    calls: list[dict[str, Any]] = []
+    for match in matches:
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, Mapping) or "name" not in payload:
+            continue
+        raw_args = payload.get("arguments", payload.get("parameters", {}))
+        args_json = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "type": "function",
+                "function": {
+                    "name": str(payload["name"]),
+                    "arguments": args_json,
+                },
+            }
+        )
+    if not calls:
+        return text, []
+    cleaned = _TOOL_CALL_RE.sub("", text).strip()
+    return cleaned, calls
+
+
+def _format_tools_instruction(tools: Sequence[Mapping[str, Any]]) -> str:
+    compact: list[dict[str, Any]] = []
+    for t in tools:
+        fn = t.get("function") if isinstance(t, Mapping) else None
+        if isinstance(fn, Mapping):
+            compact.append(
+                {
+                    "name": fn.get("name"),
+                    "description": fn.get("description", ""),
+                    "parameters": fn.get("parameters", {}),
+                }
+            )
+        elif isinstance(t, Mapping) and "name" in t:
+            compact.append(
+                {
+                    "name": t.get("name"),
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", t.get("parameters", {})),
+                }
+            )
+    if not compact:
+        return ""
+    return (
+        "Available tools (invoke cleanly via <tool_call>{\"name\": ..., \"arguments\": {...}}</tool_call>):\n"
+        + json.dumps(compact, ensure_ascii=False)
+    )
+
+
+def _format_chat_prompt(
+    tokenizer: Any,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    tools: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> str:
+    """Apply tokenizer chat template cleanly with graceful fallback for plain/custom tokenizers."""
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role", "user") or "user")
+        entry: dict[str, Any] = {
+            "role": role,
+            "content": _extract_text_content(msg.get("content", "")),
+        }
+        if msg.get("name"):
+            entry["name"] = str(msg["name"])
+        if msg.get("tool_call_id"):
+            entry["tool_call_id"] = str(msg["tool_call_id"])
+        if msg.get("tool_calls"):
+            entry["tool_calls"] = list(msg["tool_calls"])
+        normalized.append(entry)
+
+    apply_fn = getattr(tokenizer, "apply_chat_template", None)
+    if callable(apply_fn):
+        if tools:
+            try:
+                out = apply_fn(
+                    normalized,
+                    tools=list(tools),
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if isinstance(out, str):
+                    return out
+            except Exception:
+                pass
+        try:
+            enriched = normalized
+            if tools:
+                tool_note = _format_tools_instruction(tools)
+                if tool_note:
+                    enriched = [{"role": "system", "content": tool_note}, *normalized]
+            out = apply_fn(enriched, tokenize=False, add_generation_prompt=True)
+            if isinstance(out, str):
+                return out
+        except Exception:
+            pass
+
+    lines: list[str] = []
+    if tools:
+        tool_note = _format_tools_instruction(tools)
+        if tool_note:
+            lines.append(f"system: {tool_note}")
+    for item in normalized:
+        lines.append(f"{item['role']}: {item['content']}")
+    lines.append("assistant: ")
+    return "\n".join(lines)
+
+
+def _encode_text(tokenizer: Any, text: str) -> list[int]:
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    except TypeError:
+        ids = tokenizer.encode(text)
+    if not isinstance(ids, list):
+        ids = list(ids)
+    return [int(x) for x in ids]
+
+
+def _decode_ids(tokenizer: Any, ids: Sequence[int]) -> str:
+    if not ids:
+        return ""
+    try:
+        out = tokenizer.decode(list(ids), skip_special_tokens=True)
+    except TypeError:
+        out = tokenizer.decode(list(ids))
+    return str(out)
+
+
+def _extract_eos_ids(tokenizer: Any) -> set[int]:
+    out: set[int] = set()
+    raw_multi = getattr(tokenizer, "eos_token_ids", None)
+    if raw_multi is not None:
+        try:
+            for item in raw_multi:
+                out.add(int(item))
+        except TypeError:
+            out.add(int(raw_multi))
+    raw_single = getattr(tokenizer, "eos_token_id", None)
+    if raw_single is not None:
+        out.add(int(raw_single))
+    return out
+
+
+@dataclass
+class ServerConfig:
+    """Configuration for the local OpenAI-compatible xFermat server."""
+
+    model: str
+    host: str = "127.0.0.1"
+    port: int = 8421
+    kv_preset: Optional[str] = "balanced_3_16b"
+    kv_bits: int = 4
+    prefill_chunk_size: int = 512
+    doc_cache: bool = False
+    doc_cache_dir: Optional[str] = None
+    api_key: Optional[str] = None
+    served_model_name: Optional[str] = None
+    default_max_tokens: int = 512
+    wrap_linear: bool = False
+
+
+@dataclass
+class _GenJob:
+    prompt: str
+    max_tokens: int
+    temperature: float
+    top_p: float
+    stop: list[str]
+    out_queue: "queue.Queue[tuple[str, Any]]"
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+class FermatOpenAIEngine:
+    """Single-worker-thread inference engine with compressed KIVI KV & exact-prefix reuse."""
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        model: Any = None,
+        tokenizer: Any = None,
+    ) -> None:
+        self.config = config
+        self._injected_model = model
+        self._injected_tokenizer = tokenizer
+        if model is not None and hasattr(model, "parameters") and callable(model.parameters):
+            try:
+                import mlx.core as mx
+
+                mx.eval(model.parameters())
+            except Exception:
+                pass
+        self.model: Any = None
+        self.tokenizer: Any = None
+        self._eos_ids: set[int] = set()
+        self._plugin_report: Any = None
+        self._kv_enabled: bool = not (config.kv_preset in (None, "", "none") or int(config.kv_bits) == 0)
+
+        self._prompt_cache: Any = None
+        self._cached_ids: list[int] = []
+        self._doc_store: Any = None
+        if config.doc_cache:
+            from fermat.doc_cache import DocumentKVStore, default_cache_dir
+
+            root = config.doc_cache_dir or str(default_cache_dir())
+            self._doc_store = DocumentKVStore(root=root)
+
+        self._jobs: "queue.Queue[Optional[_GenJob]]" = queue.Queue()
+        self._ready = threading.Event()
+        self._init_error: Optional[BaseException] = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._created_ts = int(time.time())
+
+        self.stats: dict[str, Any] = {
+            "requests": 0,
+            "prefix_hits": 0,
+            "doc_cache_hits": 0,
+            "total_prompt_tokens": 0,
+            "total_cached_tokens": 0,
+            "total_completion_tokens": 0,
+            "last_kv_mb": 0.0,
+            "last_prefill_ms": 0.0,
+            "last_decode_tok_s": 0.0,
+            "peak_gpu_gb": 0.0,
+        }
+
+        self._worker = threading.Thread(
+            target=self._worker_main,
+            name="fermat-openai-worker",
+            daemon=True,
+        )
+        self._worker.start()
+        self._ready.wait()
+        if self._init_error is not None:
+            raise RuntimeError(f"Failed to initialize FermatOpenAIEngine: {self._init_error}") from self._init_error
+
+    @property
+    def served_model_id(self) -> str:
+        return self.config.served_model_name or self.config.model
+
+    def metadata(self) -> dict[str, Any]:
+        with self._lock:
+            stats_snap = dict(self.stats)
+        report = self._plugin_report
+        return {
+            "id": self.served_model_id,
+            "source_model": self.config.model,
+            "created": self._created_ts,
+            "kv_enabled": self._kv_enabled,
+            "kv_preset": None if not self._kv_enabled else self.config.kv_preset,
+            "kv_bits": int(self.config.kv_bits),
+            "compressed_layers": int(getattr(report, "n_fermat_kv", 0)) if report is not None else 0,
+            "total_layers": int(getattr(report, "n_layers", 0)) if report is not None else 0,
+            "architecture": str(getattr(report, "architecture", "unknown")) if report is not None else "unknown",
+            "fused_decode": any(bool(getattr(lp, "fused_decode", False)) for lp in (getattr(report, "layers", None) or [])),
+            "prefix_cache": True,
+            "doc_cache": bool(self.config.doc_cache),
+            "stats": stats_snap,
+        }
+
+    def close(self) -> None:
+        if not self._stop_event.is_set():
+            self._stop_event.set()
+            self._jobs.put(None)
+            self._worker.join(timeout=5.0)
+
+    def _load_model_and_tokenizer(self) -> tuple[Any, Any]:
+        if self._injected_model is not None and self._injected_tokenizer is not None:
+            model = self._injected_model
+            tokenizer = self._injected_tokenizer
+        else:
+            from fermat.persistence import load_compressed_model
+
+            try:
+                model, tokenizer = load_compressed_model(self.config.model)
+            except FileNotFoundError:
+                try:
+                    import mlx_lm
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "mlx-lm is required to serve Hugging Face / MLX models; install with `pip install 'xfermat[llm]'`."
+                    ) from exc
+                model, tokenizer = mlx_lm.load(self.config.model)
+        if self.config.wrap_linear and model is not None:
+            try:
+                from fermat.mlx_plugin import wrap_linear_with_fermat
+
+                wrap_linear_with_fermat(model)
+            except Exception:
+                pass
+        return model, tokenizer
+
+    def _build_fresh_cache(self) -> tuple[Any, Any]:
+        model = self.model
+        if not self._kv_enabled:
+            if hasattr(model, "make_cache") and callable(model.make_cache):
+                return model.make_cache(), None
+            return None, None
+        from fermat.mlx_plugin import attach_fermat_kv
+
+        preset = self.config.kv_preset if self.config.kv_preset not in (None, "", "none", "kivi") else None
+        try:
+            cache, report = attach_fermat_kv(
+                model,
+                preset=preset,
+                bits=int(self.config.kv_bits),
+            )
+            return cache, report
+        except Exception:
+            if hasattr(model, "make_cache") and callable(model.make_cache):
+                return model.make_cache(), None
+            return None, None
+
+    def _doc_key_for_prefix(self, token_ids: Sequence[int]) -> Optional[str]:
+        if self._doc_store is None or len(token_ids) < 256:
+            return None
+        from fermat.doc_cache import make_document_key
+
+        raw = json.dumps(list(token_ids), separators=(",", ":")).encode("utf-8")
+        return make_document_key(
+            raw,
+            model_id=self.served_model_id,
+            config={
+                "kv_preset": self.config.kv_preset,
+                "kv_bits": int(self.config.kv_bits),
+            },
+        )
+
+    def _try_restore_doc_cache(self, prefix_ids: Sequence[int]) -> Optional[Any]:
+        key = self._doc_key_for_prefix(prefix_ids)
+        if key is None or self._doc_store is None:
+            return None
+        loaded = self._doc_store.load(key, backend="auto")
+        if loaded is None:
+            return None
+        tensors, meta = loaded
+        try:
+            from fermat.doc_cache import restore_prompt_cache
+
+            return restore_prompt_cache(tensors, meta, backend="mlx")
+        except Exception:
+            return None
+
+    def _save_doc_cache(self, prefix_ids: Sequence[int], cache: Any) -> None:
+        key = self._doc_key_for_prefix(prefix_ids)
+        if key is None or self._doc_store is None or not isinstance(cache, list):
+            return
+        try:
+            from fermat.doc_cache import snapshot_prompt_cache
+
+            tensors, meta = snapshot_prompt_cache(cache, flush_residual=True)
+            self._doc_store.save(key, tensors, meta)
+        except Exception:
+            pass
+
+    def _prepare_cache_for_prompt(self, prompt_ids: list[int]) -> tuple[list[int], int, bool, bool]:
+        """Reuse or trim rolling prompt KV cache cleanly; return (suffix_ids, cached_tokens, prefix_hit, doc_hit)."""
+        doc_hit = False
+        if self._prompt_cache is not None and self._cached_ids:
+            max_match = min(len(self._cached_ids), len(prompt_ids))
+            lcp = 0
+            while lcp < max_match and self._cached_ids[lcp] == prompt_ids[lcp]:
+                lcp += 1
+            if lcp == len(prompt_ids) and lcp > 1:
+                lcp -= 1
+
+            if lcp == len(self._cached_ids) and lcp > 0 and lcp < len(prompt_ids):
+                return prompt_ids[lcp:], lcp, True, False
+
+            min_trim_reuse = min(len(prompt_ids) - 1, 16)
+            if (
+                lcp > 0
+                and lcp >= min_trim_reuse
+                and lcp < len(prompt_ids)
+                and isinstance(self._prompt_cache, list)
+                and all(c is None or bool(getattr(c, "is_trimmable", lambda: False)()) for c in self._prompt_cache)
+            ):
+                trim_n = len(self._cached_ids) - lcp
+                try:
+                    ok = True
+                    for c in self._prompt_cache:
+                        if c is None:
+                            continue
+                        if int(c.trim(trim_n)) != trim_n:
+                            ok = False
+                            break
+                    if ok:
+                        self._cached_ids = self._cached_ids[:lcp]
+                        return prompt_ids[lcp:], lcp, True, False
+                except Exception:
+                    pass
+
+        self._cached_ids = []
+        if len(prompt_ids) > 1:
+            restored = self._try_restore_doc_cache(prompt_ids[:-1])
+            if restored is not None:
+                self._prompt_cache = restored
+                self._cached_ids = list(prompt_ids[:-1])
+                doc_hit = True
+                return [prompt_ids[-1]], len(self._cached_ids), True, True
+
+        cache, report = self._build_fresh_cache()
+        self._prompt_cache = cache
+        if report is not None and self._plugin_report is None:
+            self._plugin_report = report
+        return list(prompt_ids), 0, False, doc_hit
+
+    def _forward_model(self, tokens_arr: Any) -> Any:
+        if hasattr(self.model, "forward_with_cache") and callable(self.model.forward_with_cache):
+            logits, next_cache = self.model.forward_with_cache(
+                tokens_arr,
+                cache=self._prompt_cache,
+                preallocate_cache=(self._prompt_cache is None),
+                kv_bits=int(self.config.kv_bits) if (self._kv_enabled and int(self.config.kv_bits) in (2, 4)) else None,
+            )
+            self._prompt_cache = next_cache
+            return logits
+        return self.model(tokens_arr, cache=self._prompt_cache)
+
+    def _prefill_suffix(self, suffix_ids: list[int]) -> Any:
+        import mlx.core as mx
+
+        if len(suffix_ids) > 1:
+            head = suffix_ids[:-1]
+            arr = mx.array(head, dtype=mx.int32)[None, :]
+            try:
+                from fermat.kv_quant import chunked_prefill_with_cache
+
+                _, next_cache = chunked_prefill_with_cache(
+                    self.model,
+                    arr,
+                    cache=self._prompt_cache,
+                    chunk_size=max(16, int(self.config.prefill_chunk_size)),
+                )
+                self._prompt_cache = next_cache
+            except Exception:
+                out = self._forward_model(arr)
+                mx.eval(out)
+            self._cached_ids.extend(head)
+            if self.config.doc_cache and len(self._cached_ids) >= 256:
+                self._save_doc_cache(self._cached_ids, self._prompt_cache)
+
+        last_arr = mx.array([[suffix_ids[-1]]], dtype=mx.int32)
+        logits = self._forward_model(last_arr)
+        mx.eval(logits)
+        self._cached_ids.append(suffix_ids[-1])
+        return logits
+
+    def _sample_next(self, logits: Any, *, temperature: float, top_p: float) -> int:
+        import mlx.core as mx
+
+        step_logits = logits[:, -1, :] if getattr(logits, "ndim", 0) == 3 else logits
+        if float(temperature) <= 0.0:
+            tok = mx.argmax(step_logits, axis=-1)
+            mx.eval(tok)
+            return int(tok.item())
+
+        try:
+            from mlx_lm.sample_utils import make_sampler
+
+            sampler = make_sampler(temp=float(temperature), top_p=float(top_p))
+            tok = sampler(step_logits)
+            mx.eval(tok)
+            return int(tok.item())
+        except Exception:
+            scaled = step_logits / max(float(temperature), 1e-5)
+            tok = mx.random.categorical(scaled)
+            mx.eval(tok)
+            return int(tok.item())
+
+    def _measure_kv_mb(self) -> float:
+        if not isinstance(self._prompt_cache, list):
+            return 0.0
+        try:
+            from fermat.mlx_plugin import kv_cache_nbytes
+
+            info = kv_cache_nbytes(self._prompt_cache)
+            return round(float(info.get("total", 0)) / float(1024**2), 3)
+        except Exception:
+            return 0.0
+
+    def _worker_main(self) -> None:
+        try:
+            import mlx.core as mx
+
+            try:
+                mx.set_default_device(mx.default_device())
+            except Exception:
+                pass
+            self.model, self.tokenizer = self._load_model_and_tokenizer()
+            if self._injected_model is None and hasattr(self.model, "parameters") and callable(self.model.parameters):
+                mx.eval(self.model.parameters())
+            self._eos_ids = _extract_eos_ids(self.tokenizer)
+            _, report = self._build_fresh_cache()
+            self._plugin_report = report
+            self._prompt_cache = None
+        except BaseException as exc:
+            self._init_error = exc
+            self._ready.set()
+            return
+        self._ready.set()
+
+        while not self._stop_event.is_set():
+            job = self._jobs.get()
+            if job is None:
+                break
+            try:
+                self._execute_job(job)
+            except BaseException as exc:
+                job.out_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+    def _execute_job(self, job: _GenJob) -> None:
+        import mlx.core as mx
+
+        if hasattr(mx, "reset_peak_memory"):
+            mx.reset_peak_memory()
+
+        prompt_ids = _encode_text(self.tokenizer, job.prompt)
+        if not prompt_ids:
+            prompt_ids = [0]
+
+        t0 = time.perf_counter()
+        suffix_ids, cached_tokens, prefix_hit, doc_hit = self._prepare_cache_for_prompt(prompt_ids)
+        logits = self._prefill_suffix(suffix_ids)
+        prefill_ms = (time.perf_counter() - t0) * 1000.0
+
+        max_tokens = max(1, int(job.max_tokens))
+        stop_seqs = job.stop
+        max_stop_len = max((len(s) for s in stop_seqs), default=0)
+
+        generated_ids: list[int] = []
+        raw_text = ""
+        emitted_len = 0
+        finish_reason = "length"
+        t_dec_start = time.perf_counter()
+
+        for step in range(max_tokens):
+            if job.cancel_event.is_set() or self._stop_event.is_set():
+                finish_reason = "stop"
+                break
+
+            next_id = self._sample_next(
+                logits,
+                temperature=job.temperature,
+                top_p=job.top_p,
+            )
+            if next_id in self._eos_ids:
+                finish_reason = "stop"
+                break
+
+            generated_ids.append(next_id)
+            decoded = _decode_ids(self.tokenizer, generated_ids)
+            if "\ufffd" in decoded[emitted_len:]:
+                # Hold incomplete multi-byte UTF-8 boundary until the following token arrives.
+                safe_end = decoded.find("\ufffd", emitted_len)
+            elif max_stop_len > 1:
+                safe_end = max(emitted_len, len(decoded) - (max_stop_len - 1))
+            else:
+                safe_end = len(decoded)
+
+            raw_text = decoded
+            if stop_seqs:
+                cut_idx: Optional[int] = None
+                search_from = max(0, emitted_len - max_stop_len)
+                for s in stop_seqs:
+                    idx = raw_text.find(s, search_from)
+                    if idx != -1 and (cut_idx is None or idx < cut_idx):
+                        cut_idx = idx
+                if cut_idx is not None:
+                    raw_text = raw_text[:cut_idx]
+                    safe_end = min(safe_end, cut_idx)
+                    if cut_idx > emitted_len:
+                        chunk = raw_text[emitted_len:cut_idx]
+                        emitted_len = cut_idx
+                        if chunk:
+                            job.out_queue.put(("delta", chunk))
+                    finish_reason = "stop"
+                    break
+
+            if safe_end > emitted_len:
+                chunk = raw_text[emitted_len:safe_end]
+                emitted_len = safe_end
+                if chunk:
+                    job.out_queue.put(("delta", chunk))
+
+            if step + 1 >= max_tokens:
+                finish_reason = "length"
+                break
+
+            step_arr = mx.array([[next_id]], dtype=mx.int32)
+            logits = self._forward_model(step_arr)
+            mx.eval(logits)
+            self._cached_ids.append(next_id)
+
+        if finish_reason != "stop" or emitted_len < len(raw_text):
+            tail = raw_text[emitted_len:]
+            if tail:
+                emitted_len = len(raw_text)
+                job.out_queue.put(("delta", tail))
+
+        dec_s = max(time.perf_counter() - t_dec_start, 1e-6)
+        n_gen = len(generated_ids)
+        decode_tok_s = round(float(n_gen) / dec_s, 2) if n_gen > 0 else 0.0
+        kv_mb = self._measure_kv_mb()
+        peak_gb = (
+            round(float(mx.get_peak_memory()) / float(1024**3), 4)
+            if hasattr(mx, "get_peak_memory")
+            else 0.0
+        )
+
+        with self._lock:
+            self.stats["requests"] += 1
+            if prefix_hit:
+                self.stats["prefix_hits"] += 1
+            if doc_hit:
+                self.stats["doc_cache_hits"] += 1
+            self.stats["total_prompt_tokens"] += len(prompt_ids)
+            self.stats["total_cached_tokens"] += cached_tokens
+            self.stats["total_completion_tokens"] += n_gen
+            self.stats["last_kv_mb"] = kv_mb
+            self.stats["last_prefill_ms"] = round(prefill_ms, 2)
+            self.stats["last_decode_tok_s"] = decode_tok_s
+            self.stats["peak_gpu_gb"] = max(float(self.stats["peak_gpu_gb"]), peak_gb)
+
+        job.out_queue.put(
+            (
+                "done",
+                {
+                    "text": raw_text,
+                    "finish_reason": finish_reason,
+                    "prompt_tokens": len(prompt_ids),
+                    "cached_tokens": cached_tokens,
+                    "completion_tokens": n_gen,
+                    "total_tokens": len(prompt_ids) + n_gen,
+                    "prefix_hit": prefix_hit,
+                    "doc_hit": doc_hit,
+                    "kv_mb": kv_mb,
+                    "prefill_ms": round(prefill_ms, 2),
+                    "decode_tok_s": decode_tok_s,
+                    "peak_gpu_gb": peak_gb,
+                },
+            )
+        )
+
+    def stream(
+        self,
+        prompt: str,
+        *,
+        max_tokens: Optional[int] = None,
+        temperature: float = 0.7,
+        top_p: float = 0.95,
+        stop: Optional[Sequence[str]] = None,
+    ) -> Iterator[tuple[str, Any]]:
+        job = _GenJob(
+            prompt=prompt,
+            max_tokens=int(max_tokens if max_tokens is not None else self.config.default_max_tokens),
+            temperature=float(temperature),
+            top_p=float(top_p),
+            stop=list(stop or []),
+            out_queue=queue.Queue(),
+        )
+        self._jobs.put(job)
+        try:
+            while True:
+                kind, payload = job.out_queue.get()
+                if kind == "error":
+                    raise RuntimeError(str(payload))
+                yield kind, payload
+                if kind == "done":
+                    break
+        finally:
+            job.cancel_event.set()
+
+
+class FermatOpenAIServer(ThreadingHTTPServer):
+    """Threaded HTTP server exposing OpenAI and Anthropic local endpoints backed by FermatOpenAIEngine."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        engine: FermatOpenAIEngine,
+        config: ServerConfig,
+    ) -> None:
+        self.engine = engine
+        self.config = config
+        super().__init__(server_address, _OpenAIRequestHandler)
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            self.engine.close()
+
+
+def _authorized(headers: Any, expected_key: Optional[str]) -> bool:
+    if not expected_key:
+        return True
+    auth = str(headers.get("Authorization", "") or "").strip()
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if hmac.compare_digest(token, expected_key):
+            return True
+    x_key = str(headers.get("X-API-Key", "") or "").strip()
+    if x_key and hmac.compare_digest(x_key, expected_key):
+        return True
+    return False
+
+
+class _OpenAIRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: FermatOpenAIServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_cors_headers(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, X-API-Key, anthropic-version",
+        )
+        self.send_header("X-Fermat-AirGap", "100%-on-device")
+
+    def _send_json(self, code: int, payload: Mapping[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, code: int, message: str, err_type: str = "invalid_request_error") -> None:
+        self._send_json(
+            code,
+            {
+                "error": {
+                    "message": message,
+                    "type": err_type,
+                    "code": code,
+                }
+            },
+        )
+
+    def _start_sse(self) -> None:
+        self.send_response(HTTPStatus.OK)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _write_sse(self, data: str, *, event: Optional[str] = None) -> None:
+        chunk = f"event: {event}\ndata: {data}\n\n" if event else f"data: {data}\n\n"
+        self.wfile.write(chunk.encode("utf-8"))
+        self.wfile.flush()
+
+    def _read_json_body(self) -> Optional[dict[str, Any]]:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header.")
+            return None
+        if length <= 0 or length > 32 * 1024 * 1024:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "Request body missing or too large.")
+            return None
+        raw = self.rfile.read(length)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, f"Malformed JSON body: {exc}")
+            return None
+        if not isinstance(parsed, dict):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "JSON request body must be an object.")
+            return None
+        return parsed
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        if not _authorized(self.headers, self.server.config.api_key):
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "Invalid or missing API key.", "authentication_error")
+            return
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        meta = self.server.engine.metadata()
+        if path in ("/health", "/v1/health"):
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "version": _runtime_version(),
+                    "model": meta["id"],
+                    "kv_enabled": meta["kv_enabled"],
+                    "kv_preset": meta["kv_preset"],
+                    "kv_bits": meta["kv_bits"],
+                    "compressed_layers": meta["compressed_layers"],
+                    "prefix_cache": True,
+                    "doc_cache": meta["doc_cache"],
+                    "stats": meta["stats"],
+                },
+            )
+            return
+        if path in ("/v1/models", "/models"):
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": meta["id"],
+                            "object": "model",
+                            "created": meta["created"],
+                            "owned_by": "xfermat",
+                            "x_fermat": {
+                                "source_model": meta["source_model"],
+                                "kv_preset": meta["kv_preset"],
+                                "kv_bits": meta["kv_bits"],
+                                "prefix_cache": True,
+                                "doc_cache": meta["doc_cache"],
+                            },
+                        }
+                    ],
+                },
+            )
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found_error")
+
+    def do_POST(self) -> None:
+        if not _authorized(self.headers, self.server.config.api_key):
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "Invalid or missing API key.", "authentication_error")
+            return
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+        body = self._read_json_body()
+        if body is None:
+            return
+        if path in ("/v1/chat/completions", "/chat/completions"):
+            self._handle_chat_completions(body)
+            return
+        if path in ("/v1/completions", "/completions"):
+            self._handle_completions(body)
+            return
+        if path == "/v1/messages":
+            self._handle_anthropic_messages(body)
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", "not_found_error")
+
+    def _resolve_gen_params(self, body: Mapping[str, Any]) -> tuple[int, float, float, list[str], bool]:
+        max_raw = body.get("max_completion_tokens", body.get("max_tokens", self.server.config.default_max_tokens))
+        max_tokens = max(1, int(max_raw))
+        temperature = float(body.get("temperature", 0.7))
+        top_p = float(body.get("top_p", 0.95))
+        stop = _normalize_stop(body.get("stop", body.get("stop_sequences")))
+        stream = bool(body.get("stream", False))
+        return max_tokens, temperature, top_p, stop, stream
+
+    @staticmethod
+    def _usage_payload(done_meta: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "prompt_tokens": int(done_meta["prompt_tokens"]),
+            "completion_tokens": int(done_meta["completion_tokens"]),
+            "total_tokens": int(done_meta["total_tokens"]),
+            "prompt_tokens_details": {
+                "cached_tokens": int(done_meta["cached_tokens"]),
+            },
+        }
+
+    @staticmethod
+    def _fermat_ext(done_meta: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "kv_mb": done_meta["kv_mb"],
+            "prefix_hit": bool(done_meta["prefix_hit"]),
+            "doc_hit": bool(done_meta["doc_hit"]),
+            "cached_tokens": int(done_meta["cached_tokens"]),
+            "prefill_ms": done_meta["prefill_ms"],
+            "decode_tok_s": done_meta["decode_tok_s"],
+            "peak_gpu_gb": done_meta["peak_gpu_gb"],
+        }
+
+    def _handle_chat_completions(self, body: Mapping[str, Any]) -> None:
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "`messages` must be a non-empty list.")
+            return
+        tools = body.get("tools")
+        prompt = _format_chat_prompt(
+            self.server.engine.tokenizer,
+            messages,
+            tools=tools if isinstance(tools, Sequence) else None,
+        )
+        max_tokens, temperature, top_p, stop, stream = self._resolve_gen_params(body)
+        req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
+        created = int(time.time())
+        model_id = str(body.get("model") or self.server.engine.served_model_id)
+
+        if not stream:
+            try:
+                done_meta: Optional[dict[str, Any]] = None
+                for kind, payload in self.server.engine.stream(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                ):
+                    if kind == "done":
+                        done_meta = payload
+                assert done_meta is not None
+            except Exception as exc:
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
+                return
+
+            raw_text = str(done_meta["text"])
+            clean_text, tool_calls = _parse_tool_calls(raw_text) if tools else (raw_text, [])
+            msg_obj: dict[str, Any] = {
+                "role": "assistant",
+                "content": clean_text if (clean_text or not tool_calls) else None,
+            }
+            finish_reason = done_meta["finish_reason"]
+            if tool_calls:
+                msg_obj["tool_calls"] = tool_calls
+                finish_reason = "tool_calls"
+
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": msg_obj,
+                            "finish_reason": finish_reason,
+                        }
+                    ],
+                    "usage": self._usage_payload(done_meta),
+                    "x_fermat": self._fermat_ext(done_meta),
+                },
+            )
+            return
+
+        stream_opts = body.get("stream_options") or {}
+        include_usage = bool(stream_opts.get("include_usage", True)) if isinstance(stream_opts, Mapping) else True
+        try:
+            self._start_sse()
+            self._write_sse(
+                json.dumps(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                )
+            )
+            done_meta = None
+            for kind, payload in self.server.engine.stream(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+            ):
+                if kind == "delta":
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
+                            }
+                        )
+                    )
+                elif kind == "done":
+                    done_meta = payload
+
+            if done_meta is not None:
+                _, tool_calls = _parse_tool_calls(str(done_meta["text"])) if tools else ("", [])
+                final_delta: dict[str, Any] = {}
+                finish_reason = done_meta["finish_reason"]
+                if tool_calls:
+                    final_delta["tool_calls"] = [
+                        {
+                            "index": idx,
+                            **tc,
+                        }
+                        for idx, tc in enumerate(tool_calls)
+                    ]
+                    finish_reason = "tool_calls"
+                final_chunk: dict[str, Any] = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": final_delta, "finish_reason": finish_reason}],
+                    "x_fermat": self._fermat_ext(done_meta),
+                }
+                if include_usage:
+                    final_chunk["usage"] = self._usage_payload(done_meta)
+                self._write_sse(json.dumps(final_chunk))
+            self._write_sse("[DONE]")
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _handle_completions(self, body: Mapping[str, Any]) -> None:
+        raw_prompt = body.get("prompt")
+        if raw_prompt is None:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "`prompt` is required.")
+            return
+        prompt = raw_prompt[0] if isinstance(raw_prompt, list) and raw_prompt else str(raw_prompt)
+        max_tokens, temperature, top_p, stop, stream = self._resolve_gen_params(body)
+        req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
+        created = int(time.time())
+        model_id = str(body.get("model") or self.server.engine.served_model_id)
+
+        if not stream:
+            try:
+                done_meta: Optional[dict[str, Any]] = None
+                for kind, payload in self.server.engine.stream(
+                    str(prompt),
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                ):
+                    if kind == "done":
+                        done_meta = payload
+                assert done_meta is not None
+            except Exception as exc:
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
+                return
+
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "text": done_meta["text"],
+                            "finish_reason": done_meta["finish_reason"],
+                        }
+                    ],
+                    "usage": self._usage_payload(done_meta),
+                    "x_fermat": self._fermat_ext(done_meta),
+                },
+            )
+            return
+
+        try:
+            self._start_sse()
+            done_meta = None
+            for kind, payload in self.server.engine.stream(
+                str(prompt),
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+            ):
+                if kind == "delta":
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{"index": 0, "text": payload, "finish_reason": None}],
+                            }
+                        )
+                    )
+                elif kind == "done":
+                    done_meta = payload
+            if done_meta is not None:
+                self._write_sse(
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{"index": 0, "text": "", "finish_reason": done_meta["finish_reason"]}],
+                            "usage": self._usage_payload(done_meta),
+                            "x_fermat": self._fermat_ext(done_meta),
+                        }
+                    )
+                )
+            self._write_sse("[DONE]")
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _handle_anthropic_messages(self, body: Mapping[str, Any]) -> None:
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "`messages` must be a non-empty list.")
+            return
+        chat_msgs: list[dict[str, Any]] = []
+        sys_txt = _extract_text_content(body.get("system"))
+        if sys_txt:
+            chat_msgs.append({"role": "system", "content": sys_txt})
+        for m in messages:
+            if isinstance(m, Mapping):
+                chat_msgs.append({"role": str(m.get("role", "user")), "content": m.get("content", "")})
+        tools = body.get("tools")
+        prompt = _format_chat_prompt(
+            self.server.engine.tokenizer,
+            chat_msgs,
+            tools=tools if isinstance(tools, Sequence) else None,
+        )
+        max_tokens, temperature, top_p, stop, stream = self._resolve_gen_params(body)
+        req_id = f"msg_{uuid.uuid4().hex[:16]}"
+        model_id = str(body.get("model") or self.server.engine.served_model_id)
+
+        if not stream:
+            try:
+                done_meta: Optional[dict[str, Any]] = None
+                for kind, payload in self.server.engine.stream(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                ):
+                    if kind == "done":
+                        done_meta = payload
+                assert done_meta is not None
+            except Exception as exc:
+                self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
+                return
+
+            stop_reason = "max_tokens" if done_meta["finish_reason"] == "length" else "end_turn"
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "id": req_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model_id,
+                    "content": [{"type": "text", "text": done_meta["text"]}],
+                    "stop_reason": stop_reason,
+                    "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": int(done_meta["prompt_tokens"]),
+                        "output_tokens": int(done_meta["completion_tokens"]),
+                        "cache_read_input_tokens": int(done_meta["cached_tokens"]),
+                    },
+                    "x_fermat": self._fermat_ext(done_meta),
+                },
+            )
+            return
+
+        try:
+            self._start_sse()
+            self._write_sse(
+                json.dumps(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": req_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model_id,
+                            "content": [],
+                            "usage": {"input_tokens": 0, "output_tokens": 0},
+                        },
+                    }
+                ),
+                event="message_start",
+            )
+            self._write_sse(
+                json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                event="content_block_start",
+            )
+            done_meta = None
+            for kind, payload in self.server.engine.stream(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+            ):
+                if kind == "delta":
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": payload},
+                            }
+                        ),
+                        event="content_block_delta",
+                    )
+                elif kind == "done":
+                    done_meta = payload
+            self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
+            stop_reason = "max_tokens" if (done_meta and done_meta["finish_reason"] == "length") else "end_turn"
+            out_tok = int(done_meta["completion_tokens"]) if done_meta else 0
+            self._write_sse(
+                json.dumps(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                        "usage": {"output_tokens": out_tok},
+                    }
+                ),
+                event="message_delta",
+            )
+            self._write_sse(json.dumps({"type": "message_stop"}), event="message_stop")
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+
+def create_openai_server(
+    config: ServerConfig,
+    *,
+    model: Any = None,
+    tokenizer: Any = None,
+) -> FermatOpenAIServer:
+    """Create (but do not block on) a bound OpenAI-compatible ``FermatOpenAIServer``."""
+    engine = FermatOpenAIEngine(config, model=model, tokenizer=tokenizer)
+    try:
+        return FermatOpenAIServer((config.host, int(config.port)), engine, config)
+    except Exception:
+        engine.close()
+        raise
+
+
+def serve_openai(
+    config: ServerConfig,
+    *,
+    model: Any = None,
+    tokenizer: Any = None,
+) -> int:
+    """Start the local OpenAI/Anthropic-compatible xFermat server and block until interrupt."""
+    server = create_openai_server(config, model=model, tokenizer=tokenizer)
+    host, actual_port = server.server_address[:2]
+    base_url = f"http://{host}:{actual_port}"
+    meta = server.engine.metadata()
+
+    print(f"xFermat Open Runtime Server v{_runtime_version()} (100% on-device · zero telemetry)")
+    print(f"  Model               : {meta['id']} ({meta['compressed_layers']}/{meta['total_layers']} KIVI layers, preset={meta['kv_preset']})")
+    print(f"  OpenAI Base URL     : {base_url}/v1   (Antigravity / Codex / Cursor / Open WebUI)")
+    print(f"  Anthropic Base URL  : {base_url}      (Claude Code: ANTHROPIC_BASE_URL={base_url})")
+    print(f"  Endpoints           : GET /v1/models | POST /v1/chat/completions | POST /v1/messages | GET /health")
+    print(f"  10-Second Test      : curl -s {base_url}/v1/chat/completions -H 'Content-Type: application/json' -d '{{\"model\":\"{meta['id']}\",\"messages\":[{{\"role\":\"user\",\"content\":\"Say hi.\"}}]}}'")
+    sys_flush = getattr(os, "fsync", None)
+    del sys_flush
+    import sys
+
+    sys.stdout.flush()
+
+    stop_requested = threading.Event()
+
+    def _sig_handler(signum: int, frame: Any) -> None:
+        stop_requested.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    old_int = signal.getsignal(signal.SIGINT)
+    old_term = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(signal.SIGINT, _sig_handler)
+        signal.signal(signal.SIGTERM, _sig_handler)
+    except ValueError:
+        pass
+
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.server_close()
+        try:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+        except ValueError:
+            pass
+    return 0

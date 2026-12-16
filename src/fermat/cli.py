@@ -1,4 +1,4 @@
-"""Command-line interface for xFermat Open Runtime (`info`, `bench`, `shared-bench`, `chain-bench`, `radix-bench`, `moe-bench`, and `run`)."""
+"""Command-line interface for xFermat Open Runtime (`info`, `bench`, `shared-bench`, `chain-bench`, `radix-bench`, `moe-bench`, `run`, and `serve`)."""
 
 from __future__ import annotations
 
@@ -1027,10 +1027,30 @@ def _cmd_moe_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from fermat.openai_server import ServerConfig, serve_openai
+
+    cfg = ServerConfig(
+        model=str(args.model),
+        host=str(args.host),
+        port=int(args.port),
+        kv_preset=str(args.kv_preset),
+        kv_bits=int(args.kv_bits),
+        prefill_chunk_size=max(16, int(args.prefill_chunk_size)),
+        doc_cache=bool(args.doc_cache),
+        doc_cache_dir=args.doc_cache_dir,
+        api_key=args.api_key,
+        served_model_name=args.served_model_name,
+        default_max_tokens=max(1, int(args.max_tokens)),
+        wrap_linear=bool(args.wrap_linear),
+    )
+    return serve_openai(cfg)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v2.1.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v2.2.0 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="Show version, device, bundled tensor status, and pillars.")
@@ -1215,6 +1235,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chunk length for memory-bounded long-context KIVI prefill (default: 512).",
     )
 
+    serve_p = sub.add_parser(
+        "serve",
+        help="Start OpenAI & Anthropic-compatible local server (/v1/chat/completions, /v1/models, /v1/messages) with KIVI KV & prefix reuse.",
+    )
+    serve_p.add_argument("model", help="Hugging Face repo ID (e.g. mlx-community/Qwen3-4B-4bit) or local model directory.")
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1 localhost only).")
+    serve_p.add_argument("--port", type=int, default=8421, help="Bind port (default: 8421; 0 for ephemeral).")
+    serve_p.add_argument(
+        "--kv-preset",
+        default="balanced_3_16b",
+        choices=("balanced_3_16b", "ultra_1_85b", "ultra_1_81b", "high_3_48b", "none"),
+        help="Compressed KIVI/KVTuner KV preset (default: balanced_3_16b; 'none' keeps FP16 KV).",
+    )
+    serve_p.add_argument("--kv-bits", type=int, default=4, choices=(4, 2, 0), help="Fallback KIVI bit-width (0 disables; default: 4).")
+    serve_p.add_argument("--prefill-chunk-size", type=int, default=512, help="Chunk length for long-context KIVI prefill (default: 512).")
+    serve_p.add_argument("--max-tokens", type=int, default=512, help="Default max completion tokens (default: 512).")
+    serve_p.add_argument("--doc-cache", action="store_true", help="Persist long prompt KV snapshots to ~/.fermat/doc_kv_cache.")
+    serve_p.add_argument("--doc-cache-dir", default=None, help="Optional custom DocumentKVStore directory.")
+    serve_p.add_argument("--api-key", default=None, help="Optional local Bearer / X-API-Key token.")
+    serve_p.add_argument("--served-model-name", default=None, help="Override model ID advertised by /v1/models.")
+    serve_p.add_argument("--wrap-linear", action="store_true", help="Wrap dense linear projections with Fermat runtime kernels.")
+
     comp_p = sub.add_parser("compress", help="Offline Weight Surgery & VPTQ compiler (xFermat Pro / Enterprise).")
     comp_p.add_argument("extra", nargs=argparse.REMAINDER, help="Passed arguments (Pro/Enterprise CLI only).")
     return parser
@@ -1237,6 +1279,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _cmd_moe_bench(args)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "serve":
+        return _cmd_serve(args)
     if args.command == "compress":
         return _cmd_compress(args)
     return 1
