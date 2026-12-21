@@ -131,6 +131,35 @@ def _metal_working_set_mb() -> float:
         return 0.0
 
 
+def _disable_non_hc_blind_prefetch(model: Any) -> int:
+    """Disable blind next-layer hot-expert guessing on non-HC MoE models (e.g., Qwen3.5).
+
+    HC-lookahead models (Qwen4) keep ``prefetch_ahead=True`` (0 wasted prefetches), while
+    non-HC models waste ~95% of prefetches (+91% NVMe read traffic), starving demand reads.
+    """
+    disabled = 0
+    seen: set[int] = set()
+    roots = (
+        getattr(model, "model", None),
+        getattr(getattr(model, "language_model", None), "model", None),
+        model,
+    )
+    for root in roots:
+        if root is None:
+            continue
+        for lyr in getattr(root, "layers", None) or []:
+            mlp_mod = getattr(lyr, "mlp", None)
+            sw = getattr(mlp_mod, "switch_mlp", None) if mlp_mod is not None else None
+            if sw is None or id(sw) in seen:
+                continue
+            seen.add(id(sw))
+            if hasattr(sw, "prefetch_ahead") and not bool(getattr(sw, "_hc_lookahead_active", False)):
+                if bool(sw.prefetch_ahead):
+                    sw.prefetch_ahead = False
+                    disabled += 1
+    return disabled
+
+
 def _resolve_moe_bundle(
     model_ref: str,
     explicit_archive: Optional[str],
@@ -1004,6 +1033,12 @@ class FermatOpenAIEngine:
                 if moe_cfg.get("group_size") is not None:
                     moe_kw["group_size"] = int(moe_cfg["group_size"])
                 handle = convert_and_attach_moe_streaming(moe_model_ref, **moe_kw)
+                disabled_blind = _disable_non_hc_blind_prefetch(handle.model)
+                if disabled_blind:
+                    logging.getLogger("fermat.openai_server").info(
+                        "Disabled blind non-HC prefetch on %d MoE layers (preserves HC lookahead on Qwen4).",
+                        disabled_blind,
+                    )
                 hooks_fn = getattr(handle, "set_runtime_hooks", None)
                 if callable(hooks_fn):
                     hooks_fn(last_token_logits_only=True, hot_only_mode=False)

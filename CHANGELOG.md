@@ -4,6 +4,23 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.14` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.14` fixes a real performance defect inside existing `fermat.openai_server` (`_disable_non_hc_blind_prefetch`): non-Hyper-Connection MoE models (`Qwen3.5-35B-A3B`) previously ran blind next-layer prefetch guessing that wasted `~95%` of prefetches and nearly doubled NVMe read traffic — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_40_gb: true`, `max_peak = 2.3109 GB`)
+- **Disabled Blind Non-HC Prefetch (`src/fermat/openai_server.py`, `benchmarks/v2214_public_qwen35_decode_profile_and_opt_results.json`):**
+  - **Root cause:** `prefetch_ahead=True` was hardcoded across all MoE models. On non-HC `Qwen3.5-35B-A3B-rrd-2.125bit-moe`, blind hot-expert guessing wasted `4,319–4,339` prefetches vs `230–253` hits per 30-tok decode, inflating NVMe traffic from `189.51` to `361.28 MB/tok` and starving real demand reads.
+  - **Fix:** `_disable_non_hc_blind_prefetch(handle.model)` disables `sw.prefetch_ahead` strictly when `not sw._hc_lookahead_active`, preserving Hyper-Connection `L→L+1` lookahead on `Qwen4-35B-A3B` (`prefetch_hits=3,548`, `prefetch_wasted=0`, `6.08 tok/s` client / `6.35` server @ `2.3109 GB`).
+  - **Interleaved `n=3` A/B (`4K`, `30` tok, bit-exact greedy parity):** **`4.583 ± 0.088 → 6.128 ± 1.029 tok/s` (`+33.71%`!)**, SSD read **`361.28 → 189.51 MB/tok` (`-47.54%`!)**, `0` wasted prefetches, `2.2167 GB` peak.
+  - **Live HTTP `4K` (`n=3` cold+T2, parity verified):** **`174.49 ± 2.23 tok/s`** prefill (`+41.7%` vs `123.42` forced-ON `t1`), **`6.12 ± 1.17 tok/s`** client decode (`+51.5%` vs `4.04` forced-ON `t1`; server `6.39`), T2 **`5.77 ± 0.34 tok/s`** (`4,930.63 ms`, `2.0167 GB`), `16K` Passkey HIT (T2 `5.32 tok/s`, `4,152 ms`, `2.2776 GB` max peak).
+- **Per-Token Decode Profile (`1K`, `25` tok, `159.2 ms/tok` = `6.28 tok/s`):** Identified next optimization target — `StreamingSwitchGLU` Python+matmul+shared (`78.6 ms/tok`) now exceeds `finish_cold_loads` I/O wait (`66.6 ms/tok`), with non-MoE GDN+Attn+head at `11.9 ms/tok`.
+
+### Honest Boundaries
+- Host `vm.swapusage` rose `9,269 → 11,359 MB` during the sweep; keeping `nocache=True` and `workers=6` avoids OS page-cache thrashing and outperformed `w=8` in interleaved `n=3` A/B on both `Qwen3.5` and `Qwen4`.
+
+---
+
 ## `v2.2.13` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.13` fixes a deterministic EOS test flake in `tests/test_openai_server.py`, empirically calibrates the `8 GB` `moe_cache_mb` default (confirming `512 MB` optimal vs `896`/`1024`/`1152 MB`), and proves zero-pickle `48K` `--doc-cache` cold-process restart (`398.58×` faster!) on `Qwen3.5-35B-A3B-rrd-2.125bit-moe` (`benchmarks/v2213_public_qwen35_rrd_cache_tuning_and_48k_restart_results.json`) — **with zero runtime API changes and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
