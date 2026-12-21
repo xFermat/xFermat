@@ -4,6 +4,24 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.17` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.17` adds reproducible long-context safety and speed proof (`benchmarks/v2217_public_auto896_longctx_and_warm_ids_results.json`) for `v2.2.16`'s `moe_cache_auto=True` (`32K` `Qwen3.5-RRD` + standalone `Qwen4-35B` `8K`/`16K`) and records an honest negative A/B declining eager `hot_ids.json` prewarm — **with zero `src/` changes, zero new public APIs, and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_45_gb: true`, `max_peak = 2.4089 GB`)
+- **`Qwen3.5-RRD 32K` (`32,085` tok) Safety & Speed (`moe_cache_auto=True → 896 MB`, `post_close=0.4 MB`):**
+  - **Cold `32K` (`'739184'` HIT):** **`3.30 tok/s` (`+29.4%` vs `v2.2.11`'s `2.55 tok/s` at `512 MB`)**, `101.23 tok/s`, `194.496 MB` KV, **`2.2313 GB` peak** (`-11.4 MB` vs `v2.2.11`).
+  - **Turn-2 `32K` (`cached=32,081` HIT):** **`3.98 tok/s` (`+35.4%` vs `v2.2.11`'s `2.94 tok/s`)**, **`4,232.45 ms` (`74.9×` vs cold)**, **`1.8689 GB` peak**.
+  - Verified `48K` cap math (`1,315.0 MB` pinned): prefill `73.0 MB` (`<= 128 MB`), decode est `605.0 MB`.
+- **`Qwen4-35B` Standalone `8K` & `16K` (`512 MB` preserved, `0` wasted HC prefetches):**
+  - **`8K` (`'582914'` HIT):** cold `6.11 tok/s` (`111.19 t/s`, `261.55 MB` KV, `2.2351 GB`, `1,526` HC hits / `0` wasted) → T2 **`6.30 tok/s`** (`2,909 ms`, `2.2112 GB`).
+  - **`16K` (`'614829'` HIT):** cold `3.83 tok/s` (`111.97 t/s`, `455.30 MB` KV, **`2.4089 GB`**, `1,984` HC hits / `0` wasted) → T2 **`6.06 tok/s`** (`2,777 ms`, **`2.2011 GB`**). Post-`close()`: `0.40–0.41 MB`.
+
+### Honest Boundaries
+- Eager zero-pickle `hot_ids.json` warm-start (`3,468 B`, `891` IDs) doubled `tok 1–15` cold-restart hit rate (`0.23 → 0.46`) and cut `541–599 MB` (`-7.2%`) SSD reads, but eager `+685–2,789 ms` loading regressed TTFT (`1.0 s → 1.83–11.37 s`) and total 42-tok wall time (`8.29 → 9.15 s`, `8.97 → 18.18 s`). Declined cleanly from default path.
+
+---
+
 ## `v2.2.16` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.16` tunes the existing default MoE cache sizing inside `fermat.openai_server` / `xfermat serve` (`512 → 896 MB` auto-expansion strictly for `<= 1,400 MB` pinned MoE models on `<= 6,000 MB` working-set Macs, keeping `prefill <= 512 MB` / `>= 40K <= 128 MB`, `Qwen4` at `512 MB`, and explicit `--moe-cache-mb` respected) — **with zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
