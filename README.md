@@ -1,4 +1,4 @@
-# xFermat (`v2.2.7`) — Run a 35B AI on an 8 GB Mac. Your files never leave.
+# xFermat (`v2.2.8`) — Run a 35B AI on an 8 GB Mac. Your files never leave.
 
 **5.5–6.1 tok/s public `xfermat serve` decode · 145.6 tok/s `4K` prefill (`6.89×` faster) · 3.59 s Turn-2 reuse · 2.20 GB peak GPU (`2.41 GB` at `8K`) · live Anthropic XML `tool_use` — 100% Apache-2.0 reproducible.**
 
@@ -44,7 +44,7 @@ For packing and serving your own `.fermat-moe` archives using only Apache-2.0 AP
 
 ---
 
-## Verified Public Benchmarks (`v2.2.7`, 100% Apache-2.0 Path)
+## Verified Public Benchmarks (`v2.2.8`, 100% Apache-2.0 Path)
 
 All headline MoE numbers below were captured on a base **8 GB Apple M2** (`mlx 0.32.4`, `512 MB` hot expert cache, `9.2–11.3 GB` host swap active, `max_peak_gpu_gb = 2.4133 GB < 2.50 GB`) directly via `xfermat serve` — no proprietary extensions. Raw JSON logs and full protocols live in [`WHITEPAPER.md`](https://github.com/xFermat/xFermat/blob/main/WHITEPAPER.md) and [`benchmarks/`](https://github.com/xFermat/xFermat/tree/main/benchmarks).
 

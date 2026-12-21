@@ -832,6 +832,23 @@ class FermatOpenAIEngine:
                 except Exception:
                     pass
             self._moe_handle = None
+        # Release model weights, prompt cache, and CPU SSM snapshot so back-to-back server
+        # restarts never retain the previous instance's Unified Memory footprint.
+        self._ssm_checkpoint = None
+        self._prompt_cache = None
+        self._cached_ids.clear()
+        self.model = None
+        self.tokenizer = None
+        try:
+            import gc
+
+            gc.collect()
+            import mlx.core as mx
+
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+        except Exception:
+            pass
 
     def _load_model_and_tokenizer(self) -> tuple[Any, Any]:
         if self._injected_model is not None and self._injected_tokenizer is not None:
@@ -943,7 +960,8 @@ class FermatOpenAIEngine:
             from fermat.doc_cache import restore_prompt_cache
 
             return restore_prompt_cache(tensors, meta, backend="mlx")
-        except Exception:
+        except Exception as exc:
+            logging.getLogger("fermat.openai_server").warning("doc_cache restore failed: %s", exc)
             return None
 
     def _save_doc_cache(self, prefix_ids: Sequence[int], cache: Any) -> None:
@@ -955,8 +973,8 @@ class FermatOpenAIEngine:
 
             tensors, meta = snapshot_prompt_cache(cache, flush_residual=True)
             self._doc_store.save(key, tensors, meta)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger("fermat.openai_server").warning("doc_cache save failed: %s", exc)
 
     def _prepare_cache_for_prompt(self, prompt_ids: list[int]) -> tuple[list[int], int, bool, bool]:
         """Reuse or trim rolling prompt KV cache cleanly; return (suffix_ids, cached_tokens, prefix_hit, doc_hit)."""
@@ -1069,6 +1087,16 @@ class FermatOpenAIEngine:
                 self._cached_ids = list(prompt_ids[:-1])
                 doc_hit = True
                 return [prompt_ids[-1]], len(self._cached_ids), True, True
+            cp_rel = _find_thinking_checkpoint_rel(self.tokenizer, prompt_ids)
+            if cp_rel is not None and cp_rel >= 256:
+                restored_cp = self._try_restore_doc_cache(prompt_ids[:cp_rel])
+                if restored_cp is not None:
+                    self._prompt_cache = restored_cp
+                    self._cached_ids = list(prompt_ids[:cp_rel])
+                    snaps = _snapshot_non_trimmable_states(restored_cp)
+                    self._ssm_checkpoint = (list(self._cached_ids), snaps) if snaps else None
+                    doc_hit = True
+                    return prompt_ids[cp_rel:], cp_rel, True, True
 
         cache, report = self._build_fresh_cache()
         self._prompt_cache = cache
@@ -1168,22 +1196,34 @@ class FermatOpenAIEngine:
             cp_rel = _find_thinking_checkpoint_rel(self.tokenizer, suffix_ids) if has_non_trimmable else None
             if cp_rel is not None and 0 < cp_rel < len(suffix_ids):
                 head_cp = suffix_ids[:cp_rel]
-                tail_mid = suffix_ids[cp_rel:-1]
+                tail_full = suffix_ids[cp_rel:]
                 used_layer_major = self._prefill_tokens_chunk(head_cp, cancel_event=cancel_event)
                 if self.config.doc_cache and len(self._cached_ids) >= 256:
                     self._save_doc_cache(self._cached_ids, self._prompt_cache)
                 snaps = _snapshot_non_trimmable_states(self._prompt_cache)
                 self._ssm_checkpoint = (list(self._cached_ids), snaps) if snaps else None
-                if tail_mid:
-                    tail_arr = mx.array(tail_mid, dtype=mx.int32)[None, :]
-                    out_tail = self._forward_model(tail_arr)
-                    mx.eval(out_tail)
-                    self._cached_ids.extend(tail_mid)
-            else:
-                head = suffix_ids[:-1]
-                used_layer_major = self._prefill_tokens_chunk(head, cancel_event=cancel_event)
-                if self.config.doc_cache and len(self._cached_ids) >= 256:
-                    self._save_doc_cache(self._cached_ids, self._prompt_cache)
+                # Run the entire trailing <think> stub in a single forward sweep (2 sweeps total instead of 3).
+                tail_arr = mx.array(tail_full, dtype=mx.int32)[None, :]
+                out_tail = self._forward_model(tail_arr)
+                logits = out_tail[:, -1:, :] if (getattr(out_tail, "ndim", 0) == 3 and int(out_tail.shape[1]) > 1) else out_tail
+                mx.eval(logits)
+                self._cached_ids.extend(tail_full)
+                return logits, used_layer_major
+            if (
+                len(suffix_ids) <= 8
+                and self._ssm_checkpoint is not None
+                and self._ssm_checkpoint[0] == self._cached_ids
+            ):
+                tail_arr = mx.array(suffix_ids, dtype=mx.int32)[None, :]
+                out_tail = self._forward_model(tail_arr)
+                logits = out_tail[:, -1:, :] if (getattr(out_tail, "ndim", 0) == 3 and int(out_tail.shape[1]) > 1) else out_tail
+                mx.eval(logits)
+                self._cached_ids.extend(suffix_ids)
+                return logits, used_layer_major
+            head = suffix_ids[:-1]
+            used_layer_major = self._prefill_tokens_chunk(head, cancel_event=cancel_event)
+            if self.config.doc_cache and len(self._cached_ids) >= 256:
+                self._save_doc_cache(self._cached_ids, self._prompt_cache)
 
         last_arr = mx.array([[suffix_ids[-1]]], dtype=mx.int32)
         logits = self._forward_model(last_arr)

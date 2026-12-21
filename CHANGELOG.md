@@ -4,6 +4,30 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.8` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.8` fixes `--doc-cache` restart lookup for hybrid `<think>`-boundary checkpoints, merges the trailing `<think>` stub into 2 sweeps, and fixes a `1.73 GB` GPU retention leak in `FermatOpenAIEngine.close()` inside existing `fermat.openai_server` — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, Zero Pickle, `all_under_2_50_gb: true`)
+- **Zero-Pickle Hybrid `--doc-cache` Cold-Restart (`121.77×` Faster, `benchmarks/v228_public_hybrid_doc_cache_and_qwen4_results.json`):**
+  - `_prepare_cache_for_prompt` now checks `prompt_ids[:cp_rel]` (`<think>` boundary) in `.safetensors` `--doc-cache` (`129.44 MB`, **`0` `.pkl` files**) and seeds `self._ssm_checkpoint` immediately from restored `ArraysCache` layers.
+  - **`Qwen3.5-35B-A3B-2.5bit-moe 16K` (`10/40` KIVI, `max_peak = 2.1681 GB`):**
+    - S1 cold `16K`: `127.95 tok/s`, `ttft = 125,723.4 ms`, `128.19 MB` KV, `2.1681 GB`, Passkey HIT.
+    - **S2 RESTART `16K` T1:** **`doc_cache_hit: true`, `cached = 16,073`, `ttft = 1,032.44 ms` (`121.77×` faster!)**, **`4.00 tok/s`**, **`peak = 2.0111 GB`**, Passkey HIT.
+    - S2 Turn-2 after restart: `prefix_hit: true`, `ttft = 4,556.81 ms`, `3.45 tok/s`, **`2.0359 GB`**, Passkey HIT.
+    - **Anthropic `/v1/messages` `16K`:** T1 **`prefill_ms = 773.47 ms`** (`doc_hit: true`, `2.0405 GB`, `3.97 tok/s`, HIT), T2 `4,682.87 ms` (`2.0357 GB`, HIT).
+    - **`enable_thinking=True` live check:** T2 hits exact `<think>\n` boundary (`cached = 24/26`, `prefix_hit: true`, `1.9372 GB`).
+- **`FermatOpenAIEngine.close()` GPU Leak Fix (`1.73 GB → 12.1 MB`):**
+  - Clears `_ssm_checkpoint`, `_prompt_cache`, `_cached_ids`, `model`, `tokenizer` + `gc.collect()` + `mx.clear_cache()` on shutdown so back-to-back server restarts never stack weights in Unified Memory.
+- **`Qwen4-35B 16K 15%` Depth Completion (`3/3` Depths Combined with `v2.2.7`):**
+  - Cold `15%`: `118.36 tok/s`, `4.18 tok/s`, `455.30 MB` KV, `2.4525 GB`, Passkey HIT | Turn-2: **`2,720.53 ms`**, **`6.03 tok/s`**, **`2.2884 GB`**, Passkey HIT.
+
+### Honest Boundaries
+- **`Qwen4-35B 16K 15%` Cold (`2.4525 GB`):** Exceeded `2.45 GB` by `+2.5 MB` (still `< 2.50 GB`, Turn-2 `2.2884 GB`); tightening `2280 → 2240 MB` decode budget in `v2.2.9`.
+- **`Qwen3.5` Multi-Turn Suffix (`4.56–5.04 s`):** Dominated by SSD reads for `25` new tokens across 40 layers (`reader_nocache=True`), whereas `--doc-cache` restart only ran `4` tokens (`1.03 s`).
+
+---
+
 ## `v2.2.7` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.7` fixes `Qwen3.5` (and generic hybrid `ArraysCache` + thinking-template) `/v1/chat/completions` Turn-2 prefix misses and dynamically caps `Qwen4-35B 16K` native-KV MoE decode memory inside existing `fermat.openai_server` (`xfermat serve`) — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
