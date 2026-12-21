@@ -4,6 +4,28 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.7` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.7` fixes `Qwen3.5` (and generic hybrid `ArraysCache` + thinking-template) `/v1/chat/completions` Turn-2 prefix misses and dynamically caps `Qwen4-35B 16K` native-KV MoE decode memory inside existing `fermat.openai_server` (`xfermat serve`) — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_45_gb: true`, `max_peak_gpu_gb = 2.4211 GB`)
+- **`Qwen3.5-35B 16K` Turn-2/Turn-3 Prefix Reuse Fix (`30.9×` Faster, `benchmarks/v227_public_qwen35_turn2_and_qwen4_16k_results.json`):**
+  - Diagnosed Qwen3.5 Jinja dropping trailing `<think>\n\n</think>\n\n` across assistant turns while 30 `ArraysCache` linear layers cannot call `trim()`. Added `_find_thinking_checkpoint_rel`, lossless CPU-byte `_snapshot_non_trimmable_states` (`bf16` via `uint16` view = **`0.0 MB` GPU**, `61.41 MB` CPU), and recursive `_materialize_prompt_cache`.
+  - **T1 (cold `16,077` tok):** **`152.14 tok/s`** prefill, `3.22 tok/s`, `128.19 MB` KV, `peak = 2.2022 GB`, Passkey HIT.
+  - **T2:** **`prefix_hit: true`, `cached = 16,073`, `ttft = 4,938.87 ms`** (**`30.9×` faster** than `v2.2.6`'s `152,477 ms`!), `3.43 tok/s`, **`peak = 2.0834 GB`**, Passkey HIT.
+  - **T3 (rolling checkpoint):** **`prefix_hit: true`, `cached = 16,098`, `ttft = 4,720.25 ms`**, `3.28 tok/s`, **`peak = 2.0820 GB`**, Passkey HIT.
+  - **Unrelated prompt isolation (`"What is 2 + 2?"`):** `prefix_hit: false`, `cached = 0`, `reply = '4'`, `1.8920 GB`, `isolated_ok: true`.
+- **`Qwen4-35B 16K` Native `CacheList` Dynamic MoE Decode Cap (`-238.0 MB` Turn-2, `2/2` HIT):**
+  - Added `_dynamic_decode_moe_cache_cap_mb` on constrained UMA (`<= 6000 MB`), keeping `pinned + est_kv + cache <= 2,280 MB` and restoring `max_bytes` cleanly to `512 MB` in `finally:`.
+  - **Cold (`n=2`, `50%`/`85%`):** `121.51 ± 20.4 tok/s` prefill, `4.72 ± 3.35 tok/s` decode, **`peak = 2.4114–2.4211 GB`** (`-66.1 MB` vs `v2.2.6`).
+  - **Turn-2 (`n=2`):** **`2,527.69 ± 763.89 ms` TTFT**, **`5.93 ± 1.17 tok/s`** (`6.32` / `5.54 tok/s`), **`peak = 2.2662–2.2779 GB`** (**`-238.0 MB`** vs `v2.2.6`'s `2.5042 GB`!), **`2/2` Passkey hits**.
+
+### Honest Boundaries
+- **`Qwen3.5` Turn-2/Turn-3 TTFT (`4.72–4.94 s`):** Restores `61.4 MB` CPU SSM bytes and runs `29` suffix tokens across 40 streamed SSD MoE layers (`reader_nocache=True`); suffix optimization and persistent hybrid `--doc-cache` restart reload queued in `v2.2.8`.
+- **`Qwen4 16K` Cold `85%` Decode (`3.60 tok/s` vs `5.83 tok/s` at `50%`):** Reflects swap/expert locality variance on `8 GB` M2 (`n=2`).
+
+---
+
 ## `v2.2.6` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.6` tightens existing `12K+`/`16K+` dense `layer_step` scheduling and eliminates batched `reserve_blocks()` (`+218 MB`) and partial-prefix `trim()` (`+37 MB`) memory spikes in `fermat.kv_quant` / `fermat.openai_server`, plus adds reproducible live `16K` Passkey HTTP proofs across dense `4B` and `35B` MoEs alongside a guarded `mlx-lm` FP16 `16K` baseline — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).

@@ -180,29 +180,139 @@ def _materialize_prompt_cache(cache: Any) -> None:
     except ImportError:
         return
     to_eval: list[Any] = []
+
+    def _collect(obj: Any) -> None:
+        if obj is None:
+            return
+        if isinstance(obj, mx.array):
+            to_eval.append(obj)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _collect(item)
+
     for entry in cache:
         if entry is None:
             continue
         state = getattr(entry, "state", None)
         if state is not None:
-            if isinstance(state, (list, tuple)):
-                to_eval.extend(x for x in state if x is not None)
-            else:
-                to_eval.append(state)
+            _collect(state)
             continue
         caches = getattr(entry, "caches", None)
         if isinstance(caches, (list, tuple)):
             for sub in caches:
-                sub_state = getattr(sub, "state", None)
-                if isinstance(sub_state, (list, tuple)):
-                    to_eval.extend(x for x in sub_state if x is not None)
-                elif sub_state is not None:
-                    to_eval.append(sub_state)
+                _collect(getattr(sub, "state", None))
     if to_eval:
         try:
             mx.eval(*to_eval)
         except Exception:
             pass
+
+
+_THINKING_TAIL_RE = re.compile(r"<think>(?:\s*</think>)?\s*")
+
+
+def _find_thinking_checkpoint_rel(tokenizer: Any, suffix_ids: Sequence[int]) -> Optional[int]:
+    """Return index right before a trailing chat-template ``<think>`` stub (or ``None``)."""
+    n = len(suffix_ids)
+    if n < 2:
+        return None
+    for k in range(min(12, n - 1), 0, -1):
+        tail_text = _decode_ids(tokenizer, list(suffix_ids[-k:]))
+        if tail_text and _THINKING_TAIL_RE.fullmatch(tail_text):
+            return n - k
+    return None
+
+
+def _snapshot_non_trimmable_states(cache: Any) -> dict[int, Any]:
+    """Snapshot non-trimmable cache layers (e.g., ``ArraysCache``) losslessly to CPU bytes (0 GPU RAM)."""
+    if not isinstance(cache, list):
+        return {}
+    try:
+        import mlx.core as mx
+        import numpy as np
+    except ImportError:
+        return {}
+
+    snaps: dict[int, Any] = {}
+    to_eval: list[Any] = []
+
+    def _collect(obj: Any) -> None:
+        if isinstance(obj, mx.array):
+            to_eval.append(obj)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _collect(item)
+
+    for idx, entry in enumerate(cache):
+        if entry is None or bool(getattr(entry, "is_trimmable", lambda: False)()):
+            continue
+        if not hasattr(entry, "state"):
+            continue
+        _collect(entry.state)
+    if to_eval:
+        mx.eval(*to_eval)
+
+    def _encode(obj: Any) -> Any:
+        if obj is None:
+            return None
+        if isinstance(obj, mx.array):
+            if obj.dtype == mx.bfloat16:
+                arr_np = np.asarray(obj.view(mx.uint16))
+                return ("_mx", tuple(int(d) for d in obj.shape), "bf16", arr_np.tobytes())
+            arr_np = np.asarray(obj)
+            return ("_mx", tuple(int(d) for d in obj.shape), str(arr_np.dtype), arr_np.tobytes())
+        if isinstance(obj, list):
+            return ("_list", [_encode(x) for x in obj])
+        if isinstance(obj, tuple):
+            return ("_tuple", [_encode(x) for x in obj])
+        return ("_val", obj)
+
+    for idx, entry in enumerate(cache):
+        if entry is None or bool(getattr(entry, "is_trimmable", lambda: False)()):
+            continue
+        if not hasattr(entry, "state"):
+            continue
+        snaps[idx] = _encode(entry.state)
+    return snaps
+
+
+def _restore_non_trimmable_states(cache: Any, snaps: dict[int, Any]) -> None:
+    """Restore non-trimmable cache layers losslessly from CPU bytes created by ``_snapshot_non_trimmable_states``."""
+    import mlx.core as mx
+    import numpy as np
+
+    def _decode(obj: Any) -> Any:
+        if obj is None:
+            return None
+        tag = obj[0]
+        if tag == "_mx":
+            _, shape, dt_str, raw = obj
+            if dt_str == "bf16":
+                arr_np = np.frombuffer(raw, dtype=np.uint16).reshape(shape)
+                return mx.array(arr_np).view(mx.bfloat16)
+            arr_np = np.frombuffer(raw, dtype=np.dtype(dt_str)).reshape(shape)
+            return mx.array(arr_np)
+        if tag == "_list":
+            return [_decode(x) for x in obj[1]]
+        if tag == "_tuple":
+            return tuple(_decode(x) for x in obj[1])
+        return obj[1]
+
+    to_eval: list[Any] = []
+
+    def _collect(obj: Any) -> None:
+        if isinstance(obj, mx.array):
+            to_eval.append(obj)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _collect(item)
+
+    for idx, encoded in snaps.items():
+        restored = _decode(encoded)
+        cache[idx].state = restored
+        _collect(restored)
+    if to_eval:
+        mx.eval(*to_eval)
 
 
 def _runtime_version() -> str:
@@ -549,6 +659,7 @@ class FermatOpenAIEngine:
 
         self._prompt_cache: Any = None
         self._cached_ids: list[int] = []
+        self._ssm_checkpoint: Optional[tuple[list[int], dict[int, Any]]] = None
         self._doc_store: Any = None
         if config.doc_cache:
             from fermat.doc_cache import DocumentKVStore, default_cache_dir
@@ -639,6 +750,46 @@ class FermatOpenAIEngine:
             f"moe_cache={moe_mb:.0f} MB, "
             f"kv_preset={kv_label}"
         )
+
+    def _find_moe_cache_obj(self) -> Any:
+        pf = getattr(self._moe_handle, "prefetcher", None) if self._moe_handle is not None else None
+        cand = getattr(pf, "cache", None) if pf is not None else None
+        if cand is not None and hasattr(cand, "max_bytes") and hasattr(cand, "_lock") and hasattr(cand, "_evict_until_fit"):
+            return cand
+        inner = getattr(self.model, "model", self.model)
+        for lyr in getattr(inner, "layers", []) or []:
+            mlp_mod = getattr(lyr, "mlp", None)
+            sw_mod = getattr(mlp_mod, "switch_mlp", None) if mlp_mod is not None else None
+            pf_l = getattr(sw_mod, "prefetcher", None) or getattr(mlp_mod, "prefetcher", None)
+            cand_l = getattr(pf_l, "cache", None) if pf_l is not None else None
+            if cand_l is not None and hasattr(cand_l, "max_bytes") and hasattr(cand_l, "_lock") and hasattr(cand_l, "_evict_until_fit"):
+                return cand_l
+        return None
+
+    def _dynamic_decode_moe_cache_cap_mb(self, n_total_tokens: int) -> Optional[float]:
+        """Keep steady-state pinned + KV + MoE cache comfortably under 2.45 GB on 8 GB Macs."""
+        if self._moe_handle is None or not (0.0 < float(self._working_set_mb) <= 6000.0):
+            return None
+        pinned_mb = float(getattr(self._moe_handle, "pinned_bytes", 0)) / float(1024**2)
+        if pinned_mb <= 0.0:
+            return None
+        cache_obj = self._find_moe_cache_obj()
+        if cache_obj is None:
+            return None
+        cur_max_mb = float(getattr(cache_obj, "max_bytes", 0)) / float(1024**2)
+        if cur_max_mb <= 0.0:
+            return None
+        cur_kv_mb = self._measure_kv_mb()
+        compressed_layers = int(getattr(self._plugin_report, "compressed_layers", 0) or 0)
+        if compressed_layers == 0:
+            est_kv_mb = max(cur_kv_mb, float(n_total_tokens) * 0.029)
+        else:
+            est_kv_mb = max(cur_kv_mb, min(320.0, float(n_total_tokens) * 0.010))
+        budget_mb = 2280.0 - pinned_mb - est_kv_mb
+        cap_mb = max(128.0, round(budget_mb, 1))
+        if cap_mb < cur_max_mb:
+            return float(cap_mb)
+        return None
 
     def _dynamic_prefill_cache_cap_mb(self, n_suffix_tokens: int) -> Optional[float]:
         if float(self._working_set_mb) > 6000.0 and float(self.config.moe_cache_mb) > 1024.0:
@@ -861,6 +1012,55 @@ class FermatOpenAIEngine:
                 except Exception:
                     pass
 
+            # Hybrid SSM / linear-attention models (e.g., Qwen3.5 ArraysCache) cannot call trim().
+            # Restore from the CPU-byte checkpoint captured right before the trailing <think> stub.
+            if self._ssm_checkpoint is not None and isinstance(self._prompt_cache, list):
+                cp_ids, cp_snaps = self._ssm_checkpoint
+                cp_len = len(cp_ids)
+                if (
+                    cp_len > 0
+                    and len(prompt_ids) > cp_len
+                    and len(self._cached_ids) >= cp_len
+                    and prompt_ids[:cp_len] == cp_ids
+                    and cp_snaps
+                    and all(
+                        c is None
+                        or bool(getattr(c, "is_trimmable", lambda: False)())
+                        or (i in cp_snaps)
+                        for i, c in enumerate(self._prompt_cache)
+                    )
+                ):
+                    trim_n = len(self._cached_ids) - cp_len
+                    try:
+                        import mlx.core as mx
+
+                        ok = True
+                        for i, c in enumerate(self._prompt_cache):
+                            if c is None or i in cp_snaps:
+                                continue
+                            if trim_n > 0:
+                                if int(c.trim(trim_n)) != trim_n:
+                                    ok = False
+                                    break
+                                if trim_n >= 256:
+                                    try:
+                                        from fermat.kv_quant import _extract_kv_cache_arrays
+
+                                        arrs = _extract_kv_cache_arrays([c])
+                                        if arrs:
+                                            mx.eval(*arrs)
+                                    except Exception:
+                                        pass
+                        if ok:
+                            _restore_non_trimmable_states(self._prompt_cache, cp_snaps)
+                            if hasattr(mx, "clear_cache"):
+                                mx.clear_cache()
+                            self._cached_ids = list(cp_ids)
+                            return prompt_ids[cp_len:], cp_len, True, False
+                    except Exception:
+                        pass
+
+        self._ssm_checkpoint = None
         self._cached_ids = []
         if len(prompt_ids) > 1:
             restored = self._try_restore_doc_cache(prompt_ids[:-1])
@@ -888,6 +1088,69 @@ class FermatOpenAIEngine:
             return logits
         return self.model(tokens_arr, cache=self._prompt_cache)
 
+    def _prefill_tokens_chunk(
+        self,
+        tokens: list[int],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> bool:
+        import mlx.core as mx
+
+        used_layer_major = False
+        if not tokens:
+            return False
+        if (
+            self._moe_handle is not None
+            and len(tokens) >= 31
+            and self._prompt_cache is not None
+        ):
+            from fermat.moe_stream import prefill_moe_layer_major
+
+            cfg_chunk = self._effective_prefill_chunk_size()
+            attn_chunk = min(cfg_chunk, 256, max(16, len(tokens) - 1)) if len(tokens) > 16 else max(1, len(tokens) - 1)
+            macro_chunk = max(
+                attn_chunk,
+                4096 if (0.0 < float(self._working_set_mb) <= 6000.0 or float(self.config.moe_cache_mb) <= 1024.0) else 8192,
+            )
+            prefill_cap_mb = self._dynamic_prefill_cache_cap_mb(len(tokens) + 1)
+            try:
+                used_layer_major = bool(
+                    prefill_moe_layer_major(
+                        self.model,
+                        tokens,
+                        self._prompt_cache,
+                        attn_chunk_size=attn_chunk,
+                        macro_chunk_size=macro_chunk,
+                        prefill_cache_cap_mb=prefill_cap_mb,
+                        cancel_event=cancel_event,
+                    )
+                )
+                if used_layer_major:
+                    _materialize_prompt_cache(self._prompt_cache)
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise
+                if type(exc).__name__ == "MoEStreamingCancelled":
+                    raise
+                used_layer_major = False
+        if not used_layer_major:
+            arr = mx.array(tokens, dtype=mx.int32)[None, :]
+            try:
+                from fermat.kv_quant import chunked_prefill_with_cache
+
+                _, next_cache = chunked_prefill_with_cache(
+                    self.model,
+                    arr,
+                    cache=self._prompt_cache,
+                    chunk_size=self._effective_prefill_chunk_size(),
+                )
+                self._prompt_cache = next_cache
+            except Exception:
+                out = self._forward_model(arr)
+                mx.eval(out)
+        self._cached_ids.extend(tokens)
+        return used_layer_major
+
     def _prefill_suffix(
         self,
         suffix_ids: list[int],
@@ -898,59 +1161,29 @@ class FermatOpenAIEngine:
 
         used_layer_major = False
         if len(suffix_ids) > 1:
-            head = suffix_ids[:-1]
-            if (
-                self._moe_handle is not None
-                and len(suffix_ids) >= 32
-                and self._prompt_cache is not None
-            ):
-                from fermat.moe_stream import prefill_moe_layer_major
-
-                cfg_chunk = self._effective_prefill_chunk_size()
-                attn_chunk = min(cfg_chunk, 256, max(16, len(head) - 1)) if len(head) > 16 else max(1, len(head) - 1)
-                macro_chunk = max(
-                    attn_chunk,
-                    4096 if (0.0 < float(self._working_set_mb) <= 6000.0 or float(self.config.moe_cache_mb) <= 1024.0) else 8192,
-                )
-                prefill_cap_mb = self._dynamic_prefill_cache_cap_mb(len(suffix_ids))
-                try:
-                    used_layer_major = bool(
-                        prefill_moe_layer_major(
-                            self.model,
-                            head,
-                            self._prompt_cache,
-                            attn_chunk_size=attn_chunk,
-                            macro_chunk_size=macro_chunk,
-                            prefill_cache_cap_mb=prefill_cap_mb,
-                            cancel_event=cancel_event,
-                        )
-                    )
-                    if used_layer_major:
-                        _materialize_prompt_cache(self._prompt_cache)
-                except Exception as exc:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise
-                    if type(exc).__name__ == "MoEStreamingCancelled":
-                        raise
-                    used_layer_major = False
-            if not used_layer_major:
-                arr = mx.array(head, dtype=mx.int32)[None, :]
-                try:
-                    from fermat.kv_quant import chunked_prefill_with_cache
-
-                    _, next_cache = chunked_prefill_with_cache(
-                        self.model,
-                        arr,
-                        cache=self._prompt_cache,
-                        chunk_size=self._effective_prefill_chunk_size(),
-                    )
-                    self._prompt_cache = next_cache
-                except Exception:
-                    out = self._forward_model(arr)
-                    mx.eval(out)
-            self._cached_ids.extend(head)
-            if self.config.doc_cache and len(self._cached_ids) >= 256:
-                self._save_doc_cache(self._cached_ids, self._prompt_cache)
+            has_non_trimmable = isinstance(self._prompt_cache, list) and any(
+                c is not None and not bool(getattr(c, "is_trimmable", lambda: False)()) and hasattr(c, "state")
+                for c in self._prompt_cache
+            )
+            cp_rel = _find_thinking_checkpoint_rel(self.tokenizer, suffix_ids) if has_non_trimmable else None
+            if cp_rel is not None and 0 < cp_rel < len(suffix_ids):
+                head_cp = suffix_ids[:cp_rel]
+                tail_mid = suffix_ids[cp_rel:-1]
+                used_layer_major = self._prefill_tokens_chunk(head_cp, cancel_event=cancel_event)
+                if self.config.doc_cache and len(self._cached_ids) >= 256:
+                    self._save_doc_cache(self._cached_ids, self._prompt_cache)
+                snaps = _snapshot_non_trimmable_states(self._prompt_cache)
+                self._ssm_checkpoint = (list(self._cached_ids), snaps) if snaps else None
+                if tail_mid:
+                    tail_arr = mx.array(tail_mid, dtype=mx.int32)[None, :]
+                    out_tail = self._forward_model(tail_arr)
+                    mx.eval(out_tail)
+                    self._cached_ids.extend(tail_mid)
+            else:
+                head = suffix_ids[:-1]
+                used_layer_major = self._prefill_tokens_chunk(head, cancel_event=cancel_event)
+                if self.config.doc_cache and len(self._cached_ids) >= 256:
+                    self._save_doc_cache(self._cached_ids, self._prompt_cache)
 
         last_arr = mx.array([[suffix_ids[-1]]], dtype=mx.int32)
         logits = self._forward_model(last_arr)
@@ -1040,6 +1273,26 @@ class FermatOpenAIEngine:
     def _execute_job(self, job: _GenJob) -> None:
         import mlx.core as mx
 
+        prompt_ids = _encode_text(self.tokenizer, job.prompt)
+        if not prompt_ids:
+            prompt_ids = [0]
+
+        moe_cache_obj: Any = None
+        orig_moe_max_bytes: Optional[int] = None
+        decode_cap_mb = self._dynamic_decode_moe_cache_cap_mb(len(prompt_ids) + max(0, int(job.max_tokens)))
+        if decode_cap_mb is not None:
+            moe_cache_obj = self._find_moe_cache_obj()
+            if moe_cache_obj is not None:
+                cap_bytes = int(round(decode_cap_mb * float(1024**2)))
+                with moe_cache_obj._lock:
+                    cur_max = int(moe_cache_obj.max_bytes)
+                    if 0 < cap_bytes < cur_max:
+                        orig_moe_max_bytes = cur_max
+                        moe_cache_obj.max_bytes = cap_bytes
+                        moe_cache_obj._evict_until_fit(needed=0)
+                if orig_moe_max_bytes is not None and hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+
         if hasattr(mx, "reset_peak_memory"):
             mx.reset_peak_memory()
 
@@ -1048,10 +1301,6 @@ class FermatOpenAIEngine:
             hooks_fn(cancel_event=job.cancel_event, last_token_logits_only=True, hot_only_mode=False)
 
         try:
-            prompt_ids = _encode_text(self.tokenizer, job.prompt)
-            if not prompt_ids:
-                prompt_ids = [0]
-
             t0 = time.perf_counter()
             suffix_ids, cached_tokens, prefix_hit, doc_hit = self._prepare_cache_for_prompt(prompt_ids)
             logits, used_layer_major = self._prefill_suffix(suffix_ids, cancel_event=job.cancel_event)
@@ -1141,6 +1390,9 @@ class FermatOpenAIEngine:
                 else 0.0
             )
         finally:
+            if moe_cache_obj is not None and orig_moe_max_bytes is not None:
+                with moe_cache_obj._lock:
+                    moe_cache_obj.max_bytes = orig_moe_max_bytes
             if callable(hooks_fn):
                 hooks_fn(cancel_event=None, last_token_logits_only=True, hot_only_mode=False)
             if hasattr(mx, "clear_cache") and (
