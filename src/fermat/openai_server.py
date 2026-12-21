@@ -785,7 +785,7 @@ class FermatOpenAIEngine:
             est_kv_mb = max(cur_kv_mb, float(n_total_tokens) * 0.029)
         else:
             est_kv_mb = max(cur_kv_mb, min(320.0, float(n_total_tokens) * 0.010))
-        budget_mb = 2280.0 - pinned_mb - est_kv_mb
+        budget_mb = 2240.0 - pinned_mb - est_kv_mb
         cap_mb = max(128.0, round(budget_mb, 1))
         if cap_mb < cur_max_mb:
             return float(cap_mb)

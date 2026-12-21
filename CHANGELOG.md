@@ -4,6 +4,27 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.9` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.9` tightens the existing `_dynamic_decode_moe_cache_cap_mb` budget (`2280.0 → 2240.0 MB`) in `fermat.openai_server` so all three `Qwen4-35B 16K` depths fit strictly below `2.45 GB`, and proves live `32K` (`32,085` tok) zero-pickle hybrid `--doc-cache` restart on `Qwen3.5-35B` inside `1.81–2.24 GB` — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, Zero Pickle, `all_under_2_45_gb: true`, `max_peak = 2.4123 GB`)
+- **`Qwen3.5-35B 32K` Zero-Pickle `--doc-cache` Cold-Restart (`258.23×` Faster, `benchmarks/v229_public_qwen35_32k_restart_and_qwen4_results.json`):**
+  - Persisted cache: **`1` `.safetensors` file (`195.59 MB`), `0` `.pkl` files**; post-S1 `close()` active GPU **`12.02 MB`**.
+  - **S1 cold `32K` (`32,085` tok, `50%` passkey `'739154'`):** **HIT**, `88.01 tok/s`, `ttft = 364,634.56 ms` (`6.08 min`), `2.11 tok/s`, **`kv = 194.50 MB`**, **`peak = 2.2445 GB`**.
+  - **S1 Turn-2 `32K`:** **HIT**, `prefix_hit: true`, `cached = 32,081`, **`ttft = 4,940.65 ms`** (**`73.8×`** faster), `2.56 tok/s`, **`peak = 1.8515 GB`**.
+  - **S2 RESTART `32K` T1:** **`doc_cache_hit: true`, `cached = 32,081`, `ttft = 1,412.07 ms` (`258.23×` faster!)**, `2.65 tok/s`, **`kv = 194.50 MB`**, **`peak = 1.8073 GB`**, **HIT**.
+  - **Anthropic `/v1/messages` `32K` T1:** **HIT**, **`prefill_ms = 788.83 ms`** (in-memory SSM checkpoint hit, `cached = 32,081`), **`peak = 1.8152 GB`**.
+- **`Qwen4-35B 16K 15%` Under `2.45 GB` (`2240 MB` Steady-State Budget):**
+  - Cold `15%`: **HIT**, **`142.70 tok/s`**, `4.12 tok/s`, `455.30 MB` KV, **`peak = 2.4123 GB`** (`-40.2 MB` vs `v2.2.8`'s `2.4525 GB`).
+  - Turn-2 `15%`: **HIT**, `prefix_hit: true`, **`2,632.16 ms`**, **`5.96 tok/s`**, **`peak = 2.2380 GB`** (`-50.4 MB` vs `v2.2.8`).
+  - Combined `3/3` depths (`15%`/`50%`/`85%` with `v2.2.7`): **`2.4114 / 2.4123 / 2.4211 GB`** cold, **`2.2380 / 2.2662 / 2.2779 GB`** Turn-2 (`100% < 2.45 GB`).
+
+### Honest Boundaries
+- Single-trial (`n=1`) measurements per scenario in `v229_public_qwen35_32k_restart_and_qwen4_results.json`. On `Qwen3.5 32K`, Anthropic T1 hit the live in-memory SSM checkpoint (`doc_hit: false`, `prefix_hit: true`, `788.83 ms` prefill) because it ran immediately after S2's OpenAI restart request.
+
+---
+
 ## `v2.2.8` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.8` fixes `--doc-cache` restart lookup for hybrid `<think>`-boundary checkpoints, merges the trailing `<think>` stub into 2 sweeps, and fixes a `1.73 GB` GPU retention leak in `FermatOpenAIEngine.close()` inside existing `fermat.openai_server` — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
