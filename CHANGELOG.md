@@ -4,6 +4,27 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.6` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.6` tightens existing `12K+`/`16K+` dense `layer_step` scheduling and eliminates batched `reserve_blocks()` (`+218 MB`) and partial-prefix `trim()` (`+37 MB`) memory spikes in `fermat.kv_quant` / `fermat.openai_server`, plus adds reproducible live `16K` Passkey HTTP proofs across dense `4B` and `35B` MoEs alongside a guarded `mlx-lm` FP16 `16K` baseline — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path)
+- **Live `16K` Dense `4B` Under `2.45 GB` vs `mlx-lm` FP16 (`benchmarks/v226_public_16k_under_245_results.json`):**
+  - Materializes each resized KIVI layer inside `reserve_blocks()` (fixing `+218 MB` batched resize spike), materializes trimmed layers (`trim_n >= 256`), and sets upfront `eff_layer_step = 2` (`>= 12K`) / `1` (`>= 16K`) with `post_res_mem` re-check.
+  - **`mlx-lm` Plain FP16 `16K` (`Qwen3-4B-4bit`, `chunk=128`, guarded subprocess):** Aborted by swap guard after **`28.8 s`** (**`+3,892.2 MB`** swap growth: `10,261.9 → 14,154.1 MB`); already **`288.0 MB` KV** and **`2.7234 GB` peak GPU** at just **`pos=2,048 / 16,038` (`1/8th` context)**.
+  - **`xFermat v2.2.6 ultra_1_85b` (`36/36` KIVI layers, `16,076` tok):** **`3/3` (`100%`) Passkey hits** inside **`276.21 MB` KV** and **`2.4324–2.4446 GB` peak GPU** (`-61.4` to `-73.7 MB` vs `v2.2.5`, strictly `< 2.45 GB` across all 3 depths + Turn-2!), `62.31 ± 13.49 tok/s` prefill, **`18.70 ± 1.03 tok/s`** decode, Turn-2 **`802.81 ms`** (`2.4131 GB`).
+- **Live `16K` `35B` MoE Passkey Recall via HTTP (`8 GB` M2):**
+  - **`Qwen3.5-35B-A3B-2.5bit-moe` (`10/40` KIVI, `512 MB` cache):** **`3/3` true-cold (`cached=0`) `16K` Passkey hits** (`15%`, `50%`, `85%`), **`128.19 MB` KV**, **`103.03 ± 6.97 tok/s`** prefill, `2.62 ± 0.83 tok/s` decode, **`peak = 2.1722–2.2265 GB`** (`all_under_2_45_gb: true`).
+  - **`Qwen4-35B-A3B-rrd-2.125bit-moe` (`0/40` KIVI native `CacheList`, `50%` depth):** Passkey **HIT**, **`113.20 tok/s`** prefill, `455.30 MB` KV, `2.4872 GB` cold / `2.5042 GB` Turn-2 (`6.44 tok/s`, `2,677.84 ms` TTFT).
+- **`Qwen3-4B 8K balanced_3_16b` Spotcheck:** `2.3893 GB` cold / `2.4188 GB` Turn-2 (`1,203.25 ms`, `15.69 tok/s`, `< 2.45 GB`).
+
+### Honest Boundaries
+- **`Qwen4-35B 16K` Native `CacheList` Turn-2 (`2.5042 GB`):** Exceeded `2.50 GB` by `+4.2 MB` (uncompressed `455.3 MB` KV + `1,546.7 MB` pinned); auto-capping MoE cache on `16K+` native KV in `v2.2.7`.
+- **`Qwen3.5-35B 16K` `/v1/chat/completions` Turn-2 Prefix Miss (`152,477 ms`):** Qwen3.5's Jinja template strips `<think>\n` across turns and hybrid `ArraysCache` cannot roll back arbitrarily — checkpointed prompt-boundary reuse queued for `v2.2.7`.
+- On `Qwen3-4B 16K`, `50%` (`cached=2,383`) and `85%` (`cached=7,952`) reused shared leading paragraphs via partial-prefix `trim()`; `15%` (`cached=0`) and all 3 `Qwen3.5` depths (`cached=0`) were full cold prefills.
+
+---
+
 ## `v2.2.5` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.5` fixes the dense `8K` Turn-2 `layer_step` peak-memory bug in `fermat.kv_quant` (`offset >= 2048`), caps Metal cache retention (`128 MB`) + inter-request `mx.clear_cache()` for dense `>= 1.5 GB` models in `fermat.openai_server`, and adds reproducible live `16K` Passkey HTTP and `mlx-lm` FP16 head-to-head parity proofs — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).

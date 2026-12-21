@@ -838,7 +838,24 @@ class FermatOpenAIEngine:
                         if int(c.trim(trim_n)) != trim_n:
                             ok = False
                             break
+                        if trim_n >= 256:
+                            try:
+                                import mlx.core as mx
+                                from fermat.kv_quant import _extract_kv_cache_arrays
+
+                                arrs = _extract_kv_cache_arrays([c])
+                                if arrs:
+                                    mx.eval(*arrs)
+                            except Exception:
+                                pass
                     if ok:
+                        if trim_n >= 256:
+                            try:
+                                import mlx.core as mx
+
+                                mx.clear_cache()
+                            except Exception:
+                                pass
                         self._cached_ids = self._cached_ids[:lcp]
                         return prompt_ids[lcp:], lcp, True, False
                 except Exception:

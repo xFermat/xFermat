@@ -7867,6 +7867,7 @@ def chunked_prefill_with_cache(
 
     eff_chunk = int(chunk_size)
     eff_layer_step = layer_step
+    dense_high_mem = False
     if (first_kivi is not None or has_heavy_mamba) and not use_fermat_model:
         active_mem = int(mx.get_active_memory()) if hasattr(mx, "get_active_memory") else 0
         if has_heavy_mamba and active_mem >= int(1.45 * (1024**3)):
@@ -7877,6 +7878,7 @@ def chunked_prefill_with_cache(
             total_len > 2048
             or (first_kivi is not None and int(getattr(first_kivi, "offset", 0)) >= 2048)
         ) and active_mem >= int(1.85 * (1024**3)):
+            dense_high_mem = bool(first_kivi is not None)
             eff_chunk = min(eff_chunk, 128)
             if eff_layer_step is None and can_layer_step and len(inner.layers) >= 24:
                 eff_layer_step = 4
@@ -7894,6 +7896,17 @@ def chunked_prefill_with_cache(
             create_ssm_mask_fn = None
 
     base_kivi_offset = int(getattr(first_kivi, "offset", 0)) if first_kivi is not None else 0
+    if (
+        layer_step is None
+        and dense_high_mem
+        and can_layer_step
+        and first_kivi is not None
+        and len(inner.layers) >= 24
+        and (base_kivi_offset + total_len) >= 12288
+    ):
+        # reserve_blocks() allocates the full target KV up front at step 0, so tighten layer_step
+        # for the entire 12K+/16K+ prefill rather than only after eff_pos crosses 12288.
+        eff_layer_step = 1 if (base_kivi_offset + total_len) >= 16384 else 2
     last_logits: Optional[mx.array] = None
     step_idx = 0
     start = 0
@@ -7918,7 +7931,17 @@ def chunked_prefill_with_cache(
         elif use_inner:
             cur_lstep = eff_layer_step
             eff_pos = base_kivi_offset + start
-            if cur_lstep is None and can_layer_step and first_kivi is not None and eff_pos >= 8192 and len(inner.layers) >= 24:
+            if (
+                layer_step is None
+                and dense_high_mem
+                and can_layer_step
+                and first_kivi is not None
+                and eff_pos >= 12288
+                and len(inner.layers) >= 24
+            ):
+                # Keep 16K+ dense 4B prefill well below 2.45 GB UMA without touching <= 12K throughput.
+                cur_lstep = 1 if eff_pos >= 16384 else min(cur_lstep or 2, 2)
+            elif cur_lstep is None and can_layer_step and first_kivi is not None and eff_pos >= 8192 and len(inner.layers) >= 24:
                 if first_kivi._n_kv_heads <= 2 and eff_chunk >= 64:
                     cur_lstep = 1 if eff_pos >= 24576 else 2
                 elif first_kivi.v_bits == 3:
@@ -8003,12 +8026,29 @@ def chunked_prefill_with_cache(
                     needed_blks = needed_toks // kivi.group_size
                     if not (total_len > 2048 and needed_blks >= 64):
                         needed_blks += 1
+                    prev_cap = int(getattr(kivi, "cap_blocks", 0))
                     kivi.reserve_blocks(needed_blks)
-                    reserved_any = True
-            if reserved_any:
-                mx.eval(*_extract_kv_cache_arrays(cache))
-                if hasattr(mx, "clear_cache"):
-                    mx.clear_cache()
+                    if int(getattr(kivi, "cap_blocks", 0)) > prev_cap:
+                        # Materialize each resized layer immediately so 36x old+new KV copies never coexist.
+                        layer_arrs = _extract_kv_cache_arrays([c])
+                        if layer_arrs:
+                            mx.eval(*layer_arrs)
+                        reserved_any = True
+            if reserved_any and hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            if (
+                reserved_any
+                and layer_step is None
+                and dense_high_mem
+                and can_layer_step
+                and len(inner.layers) >= 24
+                and hasattr(mx, "get_active_memory")
+            ):
+                post_res_mem = int(mx.get_active_memory())
+                if post_res_mem >= int(2.41 * (1024**3)):
+                    eff_layer_step = 1
+                elif post_res_mem >= int(2.32 * (1024**3)) and (eff_layer_step is None or eff_layer_step > 2):
+                    eff_layer_step = 2
 
         start = end
         step_idx += 1
