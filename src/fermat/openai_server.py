@@ -762,7 +762,7 @@ class FermatOpenAIEngine:
                 cfg_chunk = max(16, int(self.config.prefill_chunk_size))
                 attn_chunk = min(cfg_chunk, 256, max(16, len(head) - 1)) if len(head) > 16 else max(1, len(head) - 1)
                 macro_chunk = max(attn_chunk, 8192)
-                prefill_cap_mb: Optional[float] = 32.0 if float(self.config.moe_cache_mb) <= 768.0 else None
+                prefill_cap_mb: Optional[float] = 32.0 if float(self.config.moe_cache_mb) <= 1024.0 else None
                 try:
                     used_layer_major = bool(
                         prefill_moe_layer_major(

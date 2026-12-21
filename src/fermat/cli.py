@@ -1027,7 +1027,91 @@ def _cmd_moe_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_serve_args(args: argparse.Namespace) -> Optional[str]:
+    """Validate ``xfermat serve`` arguments before loading weights or binding a port."""
+    model_raw = str(getattr(args, "model", "") or "").strip()
+    if not model_raw:
+        return "ERROR: model argument must not be empty. Pass a local model/bundle directory or a Hugging Face repo ID."
+
+    port = int(getattr(args, "port", 8421))
+    if not (0 <= port <= 65535):
+        return f"ERROR: --port must be between 0 and 65535, got {port}."
+
+    prefill_chunk = int(getattr(args, "prefill_chunk_size", 512))
+    if prefill_chunk < 16:
+        return f"ERROR: --prefill-chunk-size must be >= 16, got {prefill_chunk}."
+
+    max_tokens = int(getattr(args, "max_tokens", 512))
+    if max_tokens < 1:
+        return f"ERROR: --max-tokens must be >= 1, got {max_tokens}."
+
+    moe_cache_mb = float(getattr(args, "moe_cache_mb", 512.0))
+    if not math.isfinite(moe_cache_mb) or moe_cache_mb <= 0.0:
+        return f"ERROR: --moe-cache-mb must be a positive finite number, got {moe_cache_mb!r}."
+
+    doc_cache_dir = getattr(args, "doc_cache_dir", None)
+    if doc_cache_dir:
+        dc_path = Path(str(doc_cache_dir)).expanduser()
+        if dc_path.exists() and not dc_path.is_dir():
+            return f"ERROR: --doc-cache-dir must be a directory path, not a file: {dc_path}"
+
+    moe_archive_raw = getattr(args, "moe_archive", None)
+    if moe_archive_raw:
+        arch_path = Path(str(moe_archive_raw)).expanduser()
+        if not arch_path.exists():
+            return f"ERROR: --moe-archive file not found: {arch_path}"
+        if not arch_path.is_file():
+            return f"ERROR: --moe-archive must point to a .fermat-moe archive file, not a directory: {arch_path}"
+
+    looks_local = (
+        model_raw.startswith(("/", "./", "../", "~/"))
+        or model_raw in (".", "..")
+        or model_raw.endswith(".fermat-moe")
+    )
+    model_path = Path(model_raw).expanduser()
+    if looks_local and not model_path.exists():
+        return (
+            f"ERROR: Local model path does not exist: {model_path}. "
+            "Pass an existing directory or a Hugging Face repo ID (e.g. mlx-community/Qwen2.5-1.5B-Instruct-4bit)."
+        )
+    if model_path.exists():
+        if model_path.is_file():
+            if model_raw.endswith(".fermat-moe"):
+                return (
+                    f"ERROR: '{model_path}' is a .fermat-moe archive file, not a model directory. "
+                    "Pass the base model directory as <model> with '--moe-archive <file>', or use a bundle directory containing moe_streaming_config.json."
+                )
+            return f"ERROR: Local model path must be a directory, not a file: {model_path}"
+        cfg_path = model_path / "moe_streaming_config.json"
+        if cfg_path.is_file() and not (model_path / "config.json").is_file():
+            try:
+                moe_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return f"ERROR: Invalid moe_streaming_config.json in {model_path}: {exc}"
+            if not isinstance(moe_cfg, dict):
+                return f"ERROR: moe_streaming_config.json must contain a JSON object: {cfg_path}"
+            if not moe_archive_raw:
+                arch_name = str(moe_cfg.get("archive_file") or "experts.fermat-moe").strip()
+                if not arch_name or "/" in arch_name or "\\" in arch_name or arch_name in (".", ".."):
+                    return f"ERROR: Invalid archive_file {arch_name!r} in {cfg_path}"
+                bundle_arch = model_path / arch_name
+                if bundle_arch.is_symlink() or not bundle_arch.is_file():
+                    return f"ERROR: Bundle archive listed in moe_streaming_config.json not found: {bundle_arch}"
+            src_raw = str(moe_cfg.get("source_model_dir") or "").strip()
+            if not src_raw:
+                return f"ERROR: {cfg_path} is missing required 'source_model_dir'."
+            src_dir = Path(src_raw).expanduser()
+            if not src_dir.is_dir() or not (src_dir / "config.json").is_file():
+                return f"ERROR: source_model_dir in {cfg_path} does not exist or lacks config.json: {src_dir}"
+    return None
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    err = _validate_serve_args(args)
+    if err is not None:
+        print(err, file=sys.stderr)
+        return 2
+
     from fermat.openai_server import ServerConfig, serve_openai
 
     cfg = ServerConfig(
@@ -1052,7 +1136,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v2.2.1 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v2.2.2 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("info", help="Show version, device, bundled tensor status, and pillars.")

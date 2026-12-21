@@ -1,45 +1,77 @@
-# xFermat (`v2.2.1`) — Run 35B Models & 32K Contexts on an 8 GB Mac
+# xFermat (`v2.2.2`) — Run a 35B AI on an 8 GB Mac. Your files never leave.
 
-**Run larger local models and long documents on an ordinary Mac, and plug them into Google Antigravity, Codex, Cursor, or Claude Code in 10 seconds with `xfermat serve` — with zero bytes leaving your machine.**
+**5.5–6.1 tok/s public `xfermat serve` decode · 145.6 tok/s `4K` prefill (`6.89×` faster) · 3.59 s Turn-2 reuse · 2.20 GB peak GPU (`2.41 GB` at `8K`) · live Anthropic XML `tool_use` — 100% Apache-2.0 reproducible.**
 
-**xFermat Open Runtime** (`Apache-2.0`) combines compressed KIVI KV caching, exact multi-turn/prefix reuse, and NVMe-to-Metal Mixture-of-Experts streaming in pure-source Python and Metal kernels so your local coding agent doesn't crash on memory walls or re-prefill your repository on every turn.
+**xFermat Open Runtime** (`pip install "xfermat[llm]"`, `Apache-2.0`) combines compressed KIVI KV caching, exact multi-turn/prefix reuse, and NVMe-to-Metal `.fermat-moe` expert streaming in pure-source Python and runtime-compiled Metal kernels — with zero opaque binaries, zero `pickle`, and zero telemetry.
 
 ---
 
-## 10-Second Plug-In Quickstart (OpenAI & Anthropic Local Server)
+## 60-Second Quickstart (OpenAI & Anthropic Local Server)
 
 ```bash
-# 1. Install the Apache-2.0 open runtime (Apple Silicon, Python >= 3.12; e.g. uv venv --python 3.12)
+# 1. Install the Apache-2.0 open runtime with dependencies (Apple Silicon, Python >= 3.12).
+#    Do NOT use --no-deps: fermat/__init__.py eagerly imports mlx, numpy, and scipy.
 pip install "xfermat[llm]"
+xfermat --version
 
-# 2. Start the OpenAI + Anthropic compatible local server (with compressed KIVI KV + prefix cache)
-xfermat serve mlx-community/Qwen3-4B-4bit
+# 2. Start the OpenAI + Anthropic compatible local server (dense HF repo OR .fermat-moe bundle dir)
+xfermat serve mlx-community/Qwen2.5-1.5B-Instruct-4bit --port 8421
+
+#    Tip for 4B dense models on memory-contended 8 GB Macs: lower chunk size to 128
+#    xfermat serve mlx-community/Qwen3-4B-4bit --port 8421 --prefill-chunk-size 128
+
+#    Or serve a packed .fermat-moe bundle directory (auto-resolves moe_streaming_config.json)
+#    xfermat serve ~/.fermat/models/Qwen4-35B-A3B-rrd-2.125bit-moe --port 8421 --moe-cache-mb 512
 ```
 
-Point any coding agent or desktop tool at your Mac in 10 seconds:
+Connect coding agents and local tools immediately:
 
-- **Google Antigravity / Codex CLI / Cursor / Continue / Open WebUI (OpenAI `/v1`):**
-  - Base URL: `http://127.0.0.1:8421/v1` · Model: `mlx-community/Qwen3-4B-4bit` · API Key: `local`
-- **Claude Code / Anthropic SDKs (`/v1/messages`):**
+- **OpenAI `/v1` clients (Antigravity, Codex CLI, Cursor, Continue, Open WebUI):**
+  - Base URL: `http://127.0.0.1:8421/v1` · API Key: `local`
+  ```bash
+  curl -s http://127.0.0.1:8421/v1/models
+  curl -s http://127.0.0.1:8421/v1/chat/completions     -H "Content-Type: application/json"     -d '{"model":"mlx-community/Qwen2.5-1.5B-Instruct-4bit","messages":[{"role":"user","content":"Say hi."}],"max_tokens":32}'
+  ```
+- **Anthropic `/v1/messages` clients (Claude Code, supports native Qwen XML `tool_use` + `</think>`):**
   ```bash
   ANTHROPIC_BASE_URL=http://127.0.0.1:8421 ANTHROPIC_API_KEY=local claude
   ```
-- **10-Second Verification Test (`curl`):**
   ```bash
-  curl -s http://127.0.0.1:8421/v1/models
-  curl -s http://127.0.0.1:8421/v1/chat/completions     -H "Content-Type: application/json"     -d '{"model":"mlx-community/Qwen3-4B-4bit","messages":[{"role":"user","content":"Say hi."}],"max_tokens":32}'
+  curl -s http://127.0.0.1:8421/v1/messages     -H "Content-Type: application/json"     -d '{"model":"mlx-community/Qwen2.5-1.5B-Instruct-4bit","max_tokens":64,"messages":[{"role":"user","content":"Say hi."}]}'
   ```
+
+For packing and serving your own `.fermat-moe` archives using only Apache-2.0 APIs, see [`docs/PUBLIC_MODEL_ARCHIVE_GUIDE.md`](https://github.com/xFermat/xFermat/blob/main/docs/PUBLIC_MODEL_ARCHIVE_GUIDE.md).
 
 ---
 
-## What Problem xFermat Solves (And When You Actually Need It)
+## Verified Public Benchmarks (`v2.2.2`, 100% Apache-2.0 Path)
 
-If a 1.5B–3B model with a short prompt fits easily in your Mac's RAM, plain `mlx-lm` or `ollama` already works well. You hit a wall — and need xFermat — in three concrete cases:
+All headline MoE numbers below were captured on a base **8 GB Apple M2** (`mlx 0.32.4`, `512 MB` hot expert cache, `9.2–11.3 GB` host swap active, `max_peak_gpu_gb = 2.4133 GB < 2.50 GB`) directly via `xfermat serve` — no proprietary extensions. Raw JSON logs and full protocols live in [`WHITEPAPER.md`](https://github.com/xFermat/xFermat/blob/main/WHITEPAPER.md) and [`benchmarks/`](https://github.com/xFermat/xFermat/tree/main/benchmarks).
 
-1. **You want to run a 35B MoE model on an 8 GB Mac (`< 2.4 GB` peak GPU):** NVMe-to-Metal `.fermat-moe` streaming keeps hot experts on GPU and streams cold experts on demand (`pread`/`F_NOCACHE`). Honest speed expectation: `Qwen4-35B-A3B` decodes at **`6.8 tok/s`** reading speed inside **`2.29 GB`** GPU on an 8 GB M2 (where stock runtimes OOM), and `15–30+ tok/s` when RAM-resident on 16 GB+ Macs.
-2. **You paste long PDFs, codebases, or 16K–32K prompts without blowing up RAM or recall:** Sensitivity-aware `KVTuner` + `RHT-LM` KIVI compression fits `16K–32K` contexts on an 8 GB Mac with **`100%` Passkey recall** where plain 4-bit KV scores `0%`, reopens saved prompt caches in **`4.5–56.8 ms`** (`fermat.doc_cache`), and cuts `Qwen3-4B 8K` TTFT **`2.24×`** vs FP16.
-3. **Your agent loops on multi-turn context (`Antigravity` / `Codex` / `Claude Code`):** Rolling prefix reuse (`xfermat serve`) and `RadixPrefixKVTree` skip re-prefilling unchanged system prompts and documents (`up to 50×` faster context switching & `18.7×–35.9×` smaller multi-doc KV).
-4. **100% Pure Source & Zero Telemetry:** Distributed as `py3-none-any` Python plus runtime-compiled Metal kernels — zero opaque binaries, zero `pickle`, and zero network calls ([`SECURITY.md`](https://github.com/xFermat/xFermat/blob/main/SECURITY.md)).
+| Workload (`8 GB` Apple M2) | Baseline | **xFermat Apache-2.0 `xfermat serve`** | Result |
+| :--- | :--- | :--- | :--- |
+| **`Qwen4-35B-A3B` `4K` cold** (`2.125-bit`, `9.10 GB`, `n=3`) | Chunked-512: `21.15 tok/s` (`194.06 s` TTFT, `4.91 tok/s` dec) | **`145.64 ± 14.12 tok/s`** prefill (**`28.17 ± 3.01 s`** TTFT), **`5.52 ± 1.07 tok/s`** decode, `167.80 MB` KV, **`2.200 GB`** GPU | **`6.89×` faster `4K` prefill** |
+| **`Qwen4-35B-A3B` `4K` Turn-2 reuse** (`n=3`, `4,106` cached) | Cold `4K` (`28.17 s`) / chunked-512 (`194.06 s`) | **`3.59 ± 0.17 s`** TTFT, **`6.09 ± 0.26 tok/s`** decode, **`2.218 GB`** GPU | **`7.85×` vs cold** (`54×` vs baseline) |
+| **`Qwen4-35B-A3B` `8K` cold / Turn-2** (`n=2`, `8,047` tok) | — | Cold **`123.24 tok/s`** (`66.27 s`, `4.41 tok/s`, **`2.4133 GB`** GPU); Turn-2 **`4.10 s`** (`5.31 tok/s`) | **Fits `8K` 35B MoE `< 2.42 GB`** |
+| **`Qwen3.5-35B-A3B` `4K` cold / Turn-2** (`2.5-bit`, `10.59 GB`, `n=2`) | — | Cold **`95.35 tok/s`** (`45.71 s`, **`2.57 tok/s`** decode, **`79.31 MB`** KIVI KV, `1.986 GB`); Turn-2 **`1.55 s`** | **`10` KIVI layers · `tool_use` HTTP `200`** |
+| **Dense `xfermat serve` (`v2.2.0`, `n=3`)** | Cold prefill (`1.5B 4K` `21.17 s`; `0.5B 2K` `2.63 s`) | `1.5B 4K` Turn-2 **`438.1 ms`** (`1.13 GB` GPU, `/v1/messages` `425.0 ms`); `0.5B 2K` **`151.2 ms`** (`0.44 GB`) | **`48.32×` / `17.41×` prefix reuse** |
+| **`OLMoE-1B-7B` Streaming (`v2.0`, `640 MB` cache)** | Sync lookahead: `4.651 tok/s` | **`7.877 ± 1.309 tok/s`** (`0.930 GiB` GPU, `44.7%` hit rate) | **`+69.4%` decode under `0.95 GiB`** |
+| **Radix Prefix Tree & `doc_cache` (`16K–32K`)** | Cold FP16 (`LFM2.5 32K` `83.96 s`; `1.5B 32K` `188.82 s`) | `LFM2.5 32K` **`1.68 s`** (`50.03×`); `1.5B 32K` **`4.13 s`** (`45.72×`, `19.44×` KV); `doc_cache` **`4.5–56.8 ms`** | **`21.6×–50.0×` branch switches** |
+
+*(Anthropic `/v1/messages` `tool_use` verified live HTTP `200`, `stop_reason: "tool_use"` on both `Qwen4-35B-A3B` JSON+SSE and `Qwen3.5-35B-A3B` JSON.)*
+
+---
+
+## Honest Caveats & Boundaries
+
+| Topic | Exact Status & Guidance |
+| :--- | :--- |
+| **`Qwen3.5-35B-A3B` public decode speed** | **`2.57 tok/s`** on `8 GB` M2 (vs `5.52–6.09 tok/s` on `Qwen4-35B-A3B`) because its `2.5-bit` archive is larger (`10.59 GB` vs `9.10 GB`) and lacks `hot_experts_by_layer` prewarm metadata. |
+| **`Qwen4` `compressed_layers` reporting** | Honestly reports **`0`** on `Qwen4`'s native `CacheList` (main + sparse indexer KV caches), whereas `Qwen3.5` reports **`10`** KIVI `balanced_3_16b` layers. |
+| **`16 GB+` Apple Silicon Macs** | All MoE numbers above were captured on an **`8 GB` M2** under `~9–11 GB` host swap, so decode is bound by NVMe cold-expert bandwidth. `16 GB+` unified-memory Macs keep more experts resident without swap and will run natively faster — we do **not** publish unmeasured `16 GB+` `tok/s` claims here until benchmarked directly. |
+| **Dense `4B` models on contended `8 GB` Macs** | `Qwen3-4B-4bit` with `prefill_chunk_size=512` peaked at `2.5988 GiB` under swap (`v2.2.0`); pass **`--prefill-chunk-size 128`**. |
+| **Installation (`--no-deps`)** | `fermat/__init__.py` eagerly imports `mlx`, `numpy`, and `scipy`; always install with `pip install "xfermat[llm]"` (not `--no-deps`). |
+| **When plain `mlx-lm` / `ollama` is enough** | If a 1.5B–3B model with short prompts already fits comfortably in RAM, stock runtimes work well. xFermat helps when you stream 35B MoEs on `8 GB`, run long `16K–32K` KIVI contexts, or loop on shared coding-agent prefixes. |
 
 ---
 
@@ -56,48 +88,26 @@ prompt_cache, report = attach_fermat_kv(model, preset="balanced_3_16b")
 print(generate(model, tokenizer, prompt="Summarize the key obligations.", prompt_cache=prompt_cache))
 ```
 
-Or run a one-shot CLI generation or quick local self-check:
+Quick offline checks:
 
 ```bash
-xfermat run Qwen/Qwen2.5-0.5B-Instruct --kv-bits 4 --prompt "Explain Fermat's principle."
 xfermat info && xfermat bench --json
+xfermat moe-bench --bits 2.5 --cache-mb 128 --json
 pytest -q
 ```
 
 ---
 
-## Measured Benchmark Highlights (`v2.2.1`, Apple Silicon M2 8 GB & A100)
-
-Full reproducible protocols, `median ± IQR` metrics, null-result boundaries, and raw JSON logs live in [`WHITEPAPER.md`](https://github.com/xFermat/xFermat/blob/main/WHITEPAPER.md) and [`benchmarks/`](https://github.com/xFermat/xFermat/tree/main/benchmarks):
-
-| Workload | Strongest Baseline | **xFermat `v2.2.1`** | Verified Advantage |
-| :--- | :--- | :--- | :--- |
-| **10-Second Local Server (`xfermat serve`)** | Cold multi-turn re-prefill (`1.5B` `4K` `21.17 s`; `0.5B` `2K` `2.63 s`) | `1.5B` `4K` SSE Turn-2 **`438.1 ms`** (`1.13 GB` GPU, `/v1/messages` `425.0 ms`); `0.5B` `2K` **`151.2 ms`** (`0.44 GB`, `/v1/messages` `132.8 ms`) | **`48.32×`** (`1.5B 4K`) / **`17.41×`** (`0.5B 2K`) prefill speedup across OpenAI & Claude Code |
-| **`32K` & `16K` Zero-Mat KIVI (`Qwen4-35B`)** | Full-mat `16K` KIVI (`3.74 tok/s`, `16.40 s` Turn-2, `172.0 MB` KV) | `_get_kivi_gather_kv_kernel`: **`16K` `7.084 tok/s`** (`6.39 s` = `50.7×`, `100.8 MB` KV, `2.17 GB`); **`32K` `100%` Passkey** (`201.2 MB`, **`2.244 GB`**, `66.1×–91.7×`) | **`1.89×` faster `16K` decode**, **`100%` `32K` recall under `2.25 GB`**, **`-71.2 MB` KV** |
-| **`35B` MoE SSD Streaming** (`Qwen4-35B-A3B`, M2 8 GB) | Chunked `512`-tok prefill (`64.9 tok/s`, `55.1 s` TTFT, `45.96 GiB` read); unpipelined `17,928` sync loads | `2.125-bit` `R-RD` (`9.10 GB`): up to **`9.13 tok/s`** Adaptive Turbo (`11.86` peak, `63.9 MB/tok` SSD); default `2.29 GB` **`6.8 tok/s`**; `128.8 t/s` 4K prefill | **`6.8–9.13 tok/s` `35B` MoE inside `< 2.3 GB` on 8 GB Mac**, **`2.23×` TTFT**, **`-59.3%` SSD reads** |
-| **`7B` MoE Streaming** (`OLMoE-1B-7B`, M2 8 GB) | Synchronous lookahead: `4.651 tok/s` | `640 MB` hot cache (`2.5b`): **`7.877 ± 1.309 tok/s`** (`0.930 GiB` GPU, `44.7%` hit), **`-52.83%` NVMe I/O** | **`+69.4%` decode speed** under `0.95 GiB` GPU |
-| **Long-Context KIVI & Frontier (`16K–32K`)** | `mlx-lm FP16` `Qwen3-4B 8K` TTFT `126.5s`; `kv4` `0/3` Passkey | `Qwen3-4B 8K` **`56.52s` (`2.24×`)**, `16K` **`5/5` Passkey** (`2.46 GiB`); A100 `Qwen3-30B 2.0b VQ4` `17.01` PPL (`KL 0.236`, `3/3 32K`); `doc_cache` **`4.5–56.8 ms`** | **Up to `3.06×` batched vs SDPA**, **`100%` `16K–32K` recall**, **`929×–6,649×` doc reopen** |
-| **Multi-Level Radix Tree & Prefix Batching (`16K–32K`)** | Cold FP16 (`LFM2.5 32K` `83.96s`; `1.5B 32K` `188.82s`; serialized `B=4+1` `261.36s`) | `RadixPrefixKVTree`: `LFM2.5 32K` **`1.68s` (`50.03×`)**, `1.5B 32K` **`4.13s` (`45.72×`, `19.44×` KV)**; `SharedPrefixKVCache`: up to **`48.26×`** makespan & **`35.91×` KV** | **`21.6×–50.0×` branch switches** & **`18.7×–35.9×` KV cuts** |
-| **Dense Model Footprint (`0.5B–3B`)** | `mlx_lm.awq` (`0.5B 3b`: `23.27` WT2 PPL; `3B` BF16 `5.75 GiB` OOM) | `0.5B 4b` **`15.20` WT2 (`181.8 tok/s`)**; `0.5B 3b` **`17.99` WT2**; `3B 3b` **`1,474 MB` (`10.42` WT2)** | **Fits `3B` inside 8 GB Macs** with `-22.7%` lower 3b PPL vs AWQ |
-
-### Honest Boundaries & Trade-Offs
-
-- **Recommended Quantization Tiers:** `3-bit` and `4-bit` remain the recommended production weight tiers; `k_outlier_ratio=0.625` KIVI KV uses `~3.16` effective bits per element while `k_outlier_ratio=0.0` runs pure `2-bit` KV.
-- **Autotuned Dispatch (`mode="auto"`):** `FermatEngine` profiles shapes once into `~/.fermat/autotune_cache.json` (`107×–614×` lookup) and falls back cleanly to native Apple GEMM/BLAS whenever native GEMM is faster.
-- **Isolated Research Kernels (`fermat.labs`):** Sub-cubic bilinear/Strassen, CRT-Ozaki FP64, ternary LUTs, and standalone Mamba-2 SSD labs stay lazily isolated in `fermat.labs`, off the LLM serving path by default.
-
----
-
 ## Runtime Modules (`src/fermat/`)
 
-- **MoE & Model Streaming:** [`moe_stream.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/moe_stream.py) (`.fermat-moe` NVMe-to-Metal `pread`/`F_NOCACHE` streaming & hot-expert cache) · [`persistence.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/persistence.py) (sub-second `.safetensors` loading) · [`model.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/model.py) (`FermatModel`)
+- **MoE & Model Streaming:** [`moe_stream.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/moe_stream.py) (`.fermat-moe` NVMe-to-Metal `pread`/`F_NOCACHE` streaming, layer-major prefill & hot-expert cache) · [`persistence.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/persistence.py) (sub-second `.safetensors` loading) · [`model.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/model.py) (`FermatModel`)
 - **KV Cache & Prefix Serving:** [`openai_server.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/openai_server.py) (`xfermat serve` OpenAI/Anthropic local server) · [`kv_quant.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/kv_quant.py) (`FermatKIVICache`, `SharedPrefixKVCache`, `RHT-LM`, `KVTuner`, Split-H `GQA-8`) · [`mlx_plugin.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/mlx_plugin.py) (`attach_fermat_kv`, `RadixPrefixKVTree`, `ChainedPrefixKVCache`, `ContinuousBatchEngine`) · [`doc_cache.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/doc_cache.py) (`DocumentKVStore` `.safetensors` KV snapshots)
 - **Metal Kernels & Autotuning:** [`engine.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/engine.py) (`FermatEngine` persistent autotuner) · [`io_algebra.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/io_algebra.py) (`flash_tiled_attention` / Split-KV `FlashDecode`) · [`structured.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/structured.py) (register-unpacking GEMV, zero-barrier FWHT, `fused_swiglu_rht`)
 - **Experimental Algebra Labs (`fermat.labs`):** [`labs.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/labs.py) · [`bilinear.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/bilinear.py) · [`rns_ozaki.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/rns_ozaki.py) · [`ternary.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/ternary.py) · [`ssd_mamba.py`](https://github.com/xFermat/xFermat/blob/main/src/fermat/ssd_mamba.py)
 
 ---
 
-## Licensing & Commercial Offerings ([`LICENSE`](https://github.com/xFermat/xFermat/blob/main/LICENSE) · [`NOTICE`](https://github.com/xFermat/xFermat/blob/main/NOTICE))
+## Licensing & Commercial Offerings ([`LICENSE`](https://github.com/xFermat/xFermat/blob/main/LICENSE) · [`NOTICE`](https://github.com/xFermat/xFermat/blob/main/NOTICE) · [`SECURITY.md`](https://github.com/xFermat/xFermat/blob/main/SECURITY.md))
 
-- **xFermat Open Inference Runtime (`pip install xfermat`):** Licensed under the **Apache License 2.0** (`€0`, free for personal, academic, and internal corporate evaluation and use). Automated GitHub Releases & PyPI publishing workflows live in [`.github/workflows/`](https://github.com/xFermat/xFermat/tree/main/.github/workflows).
+- **xFermat Open Inference Runtime (`pip install "xfermat[llm]"`):** Licensed under the **Apache License 2.0** (`€0`, free for personal, academic, and internal corporate evaluation and use). Automated GitHub Releases & PyPI publishing workflows live in [`.github/workflows/`](https://github.com/xFermat/xFermat/tree/main/.github/workflows).
 - **Commercial Products ([`aopas software development`](https://xfermat.com/pricing)):** **`xFermat Studio Pro`** (native macOS desktop app — `€19/mo` or `€149/yr` per Mac, excl. VAT), the proprietary offline compression & distillation toolchain (`surgery`, `codebook`, `distill`, `speculative`), and **Private Document Appliance** deployments (`€4,900/yr` single office · `From €750/mo` multi-site fleet, excl. VAT) are proprietary commercial software not included in this repository.

@@ -4,6 +4,26 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.2` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.2` removes shape-cache GPU pipeline stalls in `fermat.structured`, cuts wasted non-HC MoE prefetches by `-85%`, adds TinyLFU-lite admission + persistent hot-expert warm-start in `fermat.moe_stream`, adds `xfermat --version`/`-V` + `serve` pre-flight validation in `fermat.cli`, and ships the rewritten plain-English Apache-2.0 `README.md` + `docs/PUBLIC_MODEL_ARCHIVE_GUIDE.md` — **with zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `max_peak_gpu_gb = 2.4142 GB < 2.50 GB`)
+- **Shape-Cache GPU Stall Fix & Public MoE Decode Speedups (`benchmarks/v222_public_moe_opt_results.json`):**
+  - Removed `5,493–7,697` `mx.eval` stalls per `4K` prefill (`+24.2%` back-to-back `Qwen4` `2K` prefill `45.8 → 56.8 tok/s`; evictions `-50%` on `Qwen4` and `-56%` on `Qwen3.5`).
+  - **`Qwen3.5-35B-A3B-2.5bit-moe` (`10` KIVI layers, `512 MB` cold):** decode **`2.57 → 3.45 tok/s` (`+34.5%`)**, `4K` Turn-2 TTFT **`1,553 → 911 ms` (`-41.3%`)** at **`1.91–1.97 GB`** peak GPU (`78.48 MB` KV); with `896 MB` auto-warm-start: **`109.06 tok/s`** `4K` prefill, **`834 ms`** Turn-2 TTFT, **`3.57 tok/s`** Turn-2 decode at **`2.29–2.35 GB`** peak GPU.
+  - **`Qwen4-35B-A3B-rrd-2.125bit-moe` (`512 MB`):** `8K` decode **`4.41 → 5.63 tok/s` (`+27.7%`)**, `8K` Turn-2 TTFT **`4,098 → 3,520 ms`** (`2.4142 GB` peak), `4K` decode **`5.69 ± 0.86 tok/s`** (`6.05 ± 0.24` Turn-2 @ `3,468 ms` TTFT, `2.199 GB` peak).
+  - Live Anthropic `/v1/messages` `tool_use` JSON + SSE verified on both `Qwen4` and `Qwen3.5`.
+- **Developer Experience & Clean-Room Readiness:**
+  - Added `xfermat --version` / `-V` and `_validate_serve_args` pre-flight validation (exit `2` with actionable diagnostics before model load).
+  - Rewrote public `README.md` around strictly Apache-2.0 reproducible numbers + honest caveats and exported `docs/PUBLIC_MODEL_ARCHIVE_GUIDE.md`.
+
+### Honest Boundaries
+- **`Qwen3.5` `8 GB` Ceiling (`3.45–3.57 tok/s`):** Oracle top-12 coverage is `0.413` on the larger `10.6 GB` uniform `2.5-bit` archive (raw NVMe contiguous `pread` ceiling `906.4 MB/s`). Higher throughput needs either a smaller `R-RD` archive or `16 GB+` RAM.
+- **`Qwen4` `CacheList` Reporting & `8K` Peak:** `mlx_lm.models.qwen4_exp.layers.Attention` requires native `(keys, values)` for sparse attention (`compressed_layers: 0` reported honestly), and `8K` `macro_chunk_size=8192` peaks at `2.4142 GB` (`< 2.50 GB`).
+
+---
+
 ## `v2.2.1` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.1` wires existing public `prefill_moe_layer_major` into existing `xfermat serve` (`fermat.openai_server`), resolves `.fermat-moe` bundle sidecars automatically, extends `prefill_moe_layer_major` to hybrid linear+full-attention MoEs (`Qwen3.5`), and adds native Qwen XML `tool_use` + `</think>` reasoning separation so real 35B MoE tool-calling runs cleanly on the 100% Apache-2.0 open path — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).

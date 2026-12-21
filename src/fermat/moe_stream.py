@@ -26,6 +26,7 @@ import copy
 from dataclasses import asdict, dataclass, field
 import fcntl
 import gc
+import hashlib
 import json
 import math
 import mmap
@@ -2506,13 +2507,48 @@ class HotExpertLRUCache:
             self._router_freq[key] = self._router_freq.get(key, 0) + 1
             self._misses += 1
 
-    def top_hot_experts(self, layer_idx: int, k: int = 8) -> list[int]:
+    def top_hot_experts(self, layer_idx: int, k: int = 8, *, min_freq: int = 1) -> list[int]:
         """Return up to ``k`` most frequently routed expert IDs observed for ``layer_idx``."""
         lyr = int(layer_idx)
+        mf = max(1, int(min_freq))
         with self._lock:
-            cands = [(freq, eid) for (l_i, eid), freq in self._router_freq.items() if l_i == lyr]
+            cands = [(freq, eid) for (l_i, eid), freq in self._router_freq.items() if l_i == lyr and freq >= mf]
         cands.sort(reverse=True)
         return [eid for _, eid in cands[: max(0, int(k))]]
+
+    def record_router_freqs(self, layer_idx: int, counts: Mapping[int, int]) -> None:
+        """Accumulate batch/prefill routing token counts so frequency admission reflects true skew."""
+        lyr = int(layer_idx)
+        with self._lock:
+            for eid, cnt in counts.items():
+                c = int(cnt)
+                if c <= 0:
+                    continue
+                key = (lyr, int(eid))
+                self._router_freq[key] = self._router_freq.get(key, 0) + c
+                self._freq_lookups += c
+            if self.admission_policy == "freq" and self._freq_lookups >= 131072:
+                # Keep long-running servers responsive to topic shifts without wiping skew.
+                self._freq_lookups >>= 1
+                for fk in list(self._router_freq):
+                    fv = self._router_freq[fk]
+                    if fv > 1:
+                        self._router_freq[fk] = max(1, fv >> 1)
+
+    def export_hot_experts(self, top_k_per_layer: int = 32, *, min_freq: int = 2) -> dict[str, list[int]]:
+        """Export per-layer frequency-ranked hot expert IDs for warm-start persistence."""
+        k = max(1, int(top_k_per_layer))
+        mf = max(1, int(min_freq))
+        by_layer: dict[int, list[tuple[int, int]]] = {}
+        with self._lock:
+            for (l_i, eid), freq in self._router_freq.items():
+                if freq >= mf:
+                    by_layer.setdefault(l_i, []).append((freq, eid))
+        out: dict[str, list[int]] = {}
+        for l_i in sorted(by_layer):
+            ranked = sorted(by_layer[l_i], reverse=True)[:k]
+            out[str(l_i)] = [eid for _, eid in ranked]
+        return out
 
     def put(self, payload: ExpertPayload, *, pinned: bool = False) -> ExpertPayload:
         prepared = self._prepare_payload(payload)
@@ -2601,13 +2637,13 @@ class HotExpertLRUCache:
             for ck, cent in self._entries.items():
                 if not cent.pinned:
                     cands.append((int(self._router_freq.get(ck, 1)), ck))
-                    if len(cands) >= 16:
+                    if len(cands) >= 32:
                         break
             if not cands:
                 self._bypass_skips += 1
                 return prepared
             cands.sort(key=lambda item: item[0])
-            if new_freq < cands[0][0]:
+            if new_freq <= cands[0][0]:
                 self._bypass_skips += 1
                 return prepared
             for _, vkey in cands:
@@ -3174,7 +3210,15 @@ class StreamingSwitchGLU:
     def _next_layer_candidates(self, flat_x: Any, next_lyr: int, override: Optional[Sequence[int]]) -> list[int]:
         if override is not None:
             return [int(e) for e in override]
-        hot = self.prefetcher.cache.top_hot_experts(next_lyr, self.prefetch_top_k)
+        if not self._hc_lookahead_active:
+            hot_wide = self.prefetcher.cache.top_hot_experts(next_lyr, max(32, self.prefetch_top_k), min_freq=2)
+            if len(hot_wide) >= 2:
+                # Without HC lookahead, next_gate sees the wrong residual stream; prefetch only top uncached hot experts.
+                uncached = [e for e in hot_wide if self.prefetcher.cache.peek(next_lyr, e) is None]
+                return uncached[: min(4, len(uncached))]
+            hot = hot_wide[: self.prefetch_top_k]
+        else:
+            hot = self.prefetcher.cache.top_hot_experts(next_lyr, self.prefetch_top_k, min_freq=2)
         if self.next_gate is None or (hot and not self.router_lookahead):
             return hot
         try:
@@ -3426,6 +3470,12 @@ class StreamingSwitchGLU:
                 eid = int(flat_idx[t, slot])
                 eid_to_rows.setdefault(eid, []).append((t, slot))
         unique_eids = sorted(eid_to_rows)
+        if n_tok >= 8:
+            # Cap per-batch prefill weight so routing priors seed skew without freezing decode adaptation.
+            self.prefetcher.cache.record_router_freqs(
+                self.layer_idx,
+                {eid: min(8, 1 + int(math.log2(len(pairs)))) for eid, pairs in eid_to_rows.items() if pairs},
+            )
 
         if n_tok >= 8 and getattr(self.prefetcher, "on_prefill_layer", None) is not None:
             self.prefetcher.on_prefill_layer(self.layer_idx + 1, self.n_layers_total, n_tok)
@@ -3483,7 +3533,7 @@ class StreamingSwitchGLU:
                 if do_eval:
                     mx.eval(out_k)
 
-        batch_size = 4 if n_tok > 1024 else (8 if n_tok > 512 else 16)
+        batch_size = 4 if n_tok > 4608 else (8 if n_tok > 1024 else 16)
         if n_tok <= 16:
             # Small-batch speculative verify: parallel QD=6 page-cached reads overlapped with hot Metal experts
             hot_map, pending_single, span_futs, claimed = self.prefetcher.split_hot_and_submit_cold(
@@ -4288,7 +4338,36 @@ class StreamingMoEHandle:
                 mx.clear_cache()
         return loaded
 
+    def save_hot_profile(self, path: Optional[str | Path] = None, *, top_k_per_layer: int = 32, min_lookups: int = 1000) -> Optional[Path]:
+        """Atomically persist learned per-layer hot expert IDs for warm-start across sessions."""
+        cache = self.prefetcher.cache
+        with cache._lock:
+            lookups = int(cache._freq_lookups)
+        if lookups < int(min_lookups):
+            return None
+        hot_map = cache.export_hot_experts(top_k_per_layer=top_k_per_layer, min_freq=2)
+        if not hot_map:
+            return None
+        target = Path(path) if path is not None else _hot_profile_cache_path(self.archive_path)
+        if target is None:
+            return None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_p = target.with_suffix(".tmp")
+            payload = {"archive": str(self.archive_path.name), "hot_experts_by_layer": hot_map}
+            tmp_p.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_p, target)
+            return target
+        except OSError:
+            return None
+
     def close(self) -> None:
+        if (
+            not self._owns_archive
+            and os.environ.get("FERMAT_TESTING", "").strip() != "1"
+            and not (isinstance(getattr(self.reader, "metadata", None), Mapping) and self.reader.metadata.get("hot_experts_by_layer"))
+        ):
+            self.save_hot_profile()
         self.prefetcher.close()
         self.reader.close()
         for closer in list(self._extra_closers):
@@ -4316,6 +4395,30 @@ _UNUSED_NON_TEXT_PREFIXES = (
     "multi_modal_projector.",
     "mtp.",
 )
+
+
+def _hot_profile_cache_path(archive_path: str | Path) -> Optional[Path]:
+    try:
+        p = Path(archive_path).resolve()
+        st = p.stat()
+    except OSError:
+        return None
+    digest = hashlib.sha256(f"{p}:{st.st_size}".encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".fermat" / "cache" / f"moe_hot_{digest}.json"
+
+
+def _load_hot_profile(archive_path: str | Path) -> Optional[dict[str, list[int]]]:
+    p = _hot_profile_cache_path(archive_path)
+    if p is None or not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        hot = raw.get("hot_experts_by_layer") if isinstance(raw, Mapping) else None
+        if isinstance(hot, Mapping) and hot:
+            return {str(k): [int(e) for e in v] for k, v in hot.items() if isinstance(v, list) and v}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    return None
 
 
 def _is_routed_expert_key(key: str) -> bool:
@@ -5770,8 +5873,13 @@ def convert_and_attach_moe_streaming(
         _tmp_dir=tmp_dir,
         _extra_closers=extra_closers,
     )
-    if prewarm_hot and isinstance(getattr(reader, "metadata", None), Mapping) and reader.metadata.get("hot_experts_by_layer"):
-        handle.prewarm_hot_experts(fill_fraction=0.80)
+    if prewarm_hot:
+        if isinstance(getattr(reader, "metadata", None), Mapping) and reader.metadata.get("hot_experts_by_layer"):
+            handle.prewarm_hot_experts(fill_fraction=0.80)
+        elif not owns_archive and os.environ.get("FERMAT_TESTING", "").strip() != "1":
+            learned_hot = _load_hot_profile(eff_archive)
+            if learned_hot:
+                handle.prewarm_hot_experts(learned_hot, fill_fraction=0.80, prior_weight=4)
     if resident_mode == "metal" and float(max_expert_cache_mb) <= 768.0 and hasattr(mx, "set_cache_limit"):
         mx.set_cache_limit(128 * 1024 * 1024)
     return handle
@@ -6002,8 +6110,9 @@ def prefill_moe_layer_major(
                         h_s = _qwen4_inject(h_s, x_a, inj_a)
                         mx.eval(h_s)
                         h_chunks.append(h_s)
+                    del h
                     h_post = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
-                    del h, h_chunks
+                    del h_chunks
                     if hasattr(mx, "clear_cache"):
                         mx.clear_cache()
                     _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
@@ -6027,23 +6136,28 @@ def prefill_moe_layer_major(
                         mx.eval(mlp_out)
                         del r_idx, r_w
                         sh_parts: list[Any] = []
-                        for s0 in range(0, macro_len, eff_attn_chunk):
+                        sh_chunk = min(macro_len, max(eff_attn_chunk, eff_attn_chunk * 2))
+                        for s0 in range(0, macro_len, sh_chunk):
                             _check_abort()
-                            s1 = min(macro_len, s0 + eff_attn_chunk)
+                            s1 = min(macro_len, s0 + sh_chunk)
                             xs = x_m[:, s0:s1, :]
                             sh_s = mx.sigmoid(lyr.mlp.shared_expert_gate(xs)) * lyr.mlp.shared_expert(xs)
                             mx.eval(sh_s)
                             sh_parts.append(sh_s)
+                        del x_m
                         sh_out = sh_parts[0] if len(sh_parts) == 1 else mx.concatenate(sh_parts, axis=1)
                         del sh_parts
                         mlp_out = mlp_out + sh_out
                         del sh_out
+                        h = _qwen4_inject(h_post, mlp_out, inj_m)
+                        mx.eval(h)
+                        del h_post, inj_m, mlp_out
                     else:
                         _check_abort()
                         mlp_out = lyr.mlp(x_m)
-                    h = _qwen4_inject(h_post, mlp_out, inj_m)
-                    mx.eval(h)
-                    del h_post, x_m, inj_m, mlp_out
+                        h = _qwen4_inject(h_post, mlp_out, inj_m)
+                        mx.eval(h)
+                        del h_post, x_m, inj_m, mlp_out
                     if hasattr(mx, "clear_cache"):
                         mx.clear_cache()
                     _emit_prog(macro_idx, m0, macro_len, lyr_idx, 1.0)
@@ -6084,8 +6198,9 @@ def prefill_moe_layer_major(
                         h_s = h_s + r_s
                         mx.eval(h_s)
                         h_chunks.append(h_s)
+                    del h
                     h_post = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
-                    del h, h_chunks
+                    del h_chunks
                     if hasattr(mx, "clear_cache"):
                         mx.clear_cache()
                     _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
@@ -6111,23 +6226,28 @@ def prefill_moe_layer_major(
                         mx.eval(mlp_out)
                         del r_idx, r_w
                         sh_parts = []
-                        for s0 in range(0, macro_len, eff_attn_chunk):
+                        sh_chunk = min(macro_len, max(eff_attn_chunk, eff_attn_chunk * 2))
+                        for s0 in range(0, macro_len, sh_chunk):
                             _check_abort()
-                            s1 = min(macro_len, s0 + eff_attn_chunk)
+                            s1 = min(macro_len, s0 + sh_chunk)
                             xs = x_m[:, s0:s1, :]
                             sh_s = mx.sigmoid(lyr.mlp.shared_expert_gate(xs)) * lyr.mlp.shared_expert(xs)
                             mx.eval(sh_s)
                             sh_parts.append(sh_s)
+                        del x_m
                         sh_out = sh_parts[0] if len(sh_parts) == 1 else mx.concatenate(sh_parts, axis=1)
                         del sh_parts
                         mlp_out = mlp_out + sh_out
                         del sh_out
+                        h = h_post + mlp_out
+                        mx.eval(h)
+                        del h_post, mlp_out
                     else:
                         _check_abort()
                         mlp_out = lyr.mlp(x_m)
-                    h = h_post + mlp_out
-                    mx.eval(h)
-                    del h_post, x_m, mlp_out
+                        h = h_post + mlp_out
+                        mx.eval(h)
+                        del h_post, x_m, mlp_out
                     if hasattr(mx, "clear_cache"):
                         mx.clear_cache()
                     _emit_prog(macro_idx, m0, macro_len, lyr_idx, 1.0)

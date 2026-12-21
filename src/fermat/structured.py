@@ -49,21 +49,20 @@ def _get_shape3(m_rows: int, k_dim: int, n_dim: int) -> mx.array:
     arr = _SHAPE3_CACHE.get(key)
     if arr is None:
         arr = mx.array([key[0], key[1], key[2]], dtype=mx.uint32)
-        mx.eval(arr)
-        if len(_SHAPE3_CACHE) >= 512:
-            _SHAPE3_CACHE.clear()
+        if len(_SHAPE3_CACHE) >= 4096:
+            _SHAPE3_CACHE.pop(next(iter(_SHAPE3_CACHE)))
         _SHAPE3_CACHE[key] = arr
     return arr
 
 
 def _get_rows_shape(rows: int) -> mx.array:
-    arr = _ROWS_SHAPE_CACHE.get(rows)
+    key = int(rows)
+    arr = _ROWS_SHAPE_CACHE.get(key)
     if arr is None:
-        arr = mx.array([int(rows)], dtype=mx.uint32)
-        mx.eval(arr)
-        if len(_ROWS_SHAPE_CACHE) >= 512:
-            _ROWS_SHAPE_CACHE.clear()
-        _ROWS_SHAPE_CACHE[rows] = arr
+        arr = mx.array([key], dtype=mx.uint32)
+        if len(_ROWS_SHAPE_CACHE) >= 4096:
+            _ROWS_SHAPE_CACHE.pop(next(iter(_ROWS_SHAPE_CACHE)))
+        _ROWS_SHAPE_CACHE[key] = arr
     return arr
 
 
