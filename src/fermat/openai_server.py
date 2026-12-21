@@ -923,10 +923,14 @@ class FermatOpenAIEngine:
         if pinned_mb <= 0.0:
             return float(min(256.0, float(self.config.moe_cache_mb)))
         n_total = len(self._cached_ids) + int(n_suffix_tokens)
-        kv_est_mb = min(320.0, float(n_total) * 0.032)
+        kv_est_mb = min(512.0, float(n_total) * 0.032) if n_total >= 40960 else min(320.0, float(n_total) * 0.032)
         act_est_mb = 420.0 if int(n_suffix_tokens) >= 1024 else 256.0
         headroom_mb = 2320.0 - pinned_mb - kv_est_mb - act_est_mb
-        return float(max(32.0, min(float(self.config.moe_cache_mb), 512.0, round(headroom_mb, 1))))
+        cap = float(max(32.0, min(float(self.config.moe_cache_mb), 512.0, round(headroom_mb, 1))))
+        if n_total >= 40960:
+            # Keep 48K+ hybrid MoE prefill comfortably under 2.45 GB on 8 GB Unified Memory Macs.
+            cap = min(cap, 128.0)
+        return cap
 
     def _effective_prefill_chunk_size(self) -> int:
         cfg_chunk = max(16, int(self.config.prefill_chunk_size))

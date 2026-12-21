@@ -4,6 +4,25 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.11` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.11` tightens the `>= 40K` prefill cache cap (`kv_est_mb <= 512 MB`, `prefill_cache_cap_mb <= 128 MB`) in existing `fermat.openai_server` and adds reproducible head-to-head benchmarks for the pure Apache-2.0 `Qwen3.5-35B-A3B-rrd-2.125bit-moe` (`8.946 GiB` / `9.606 GB`) packing format already shipped in `fermat.moe_stream` — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_45_gb: true`, `max_peak = 2.2654 GB`)
+- **`Qwen3.5-35B-A3B-rrd-2.125bit-moe` (`8.946 GiB` / `9.606 GB`) vs `2.5-bit` (`9.884 GiB` / `10.613 GB`, `-1.007 GB` / `-9.5%`, `benchmarks/v2211_public_qwen35_rrd2125_vs_25b_results.json`):**
+  - Packed purely via Apache-2.0 `fermat.moe_stream.convert_safetensors_moe_to_fermat_moe` (`hot32@3b + cold224@2b`, `gs=128`, `10,240` experts, zero `VQ4` / zero proprietary code).
+  - **`4K` `512 MB` cache (`n=2`):** cold decode **`3.28 → 4.37 tok/s` (`+33.4%`)**, Turn-2 **`3.66 → 4.51 tok/s` (`+23.2%`)**, Turn-2 TTFT `5,598 → 5,243 ms`, **`561` resident experts (`+43`)**, **`-6.2%` SSD bytes read** (`2.237 GB` peak).
+  - **`4K` `896 MB` warm-start (`n=2`):** cold decode **`3.66 → 4.45 tok/s` (`+21.4%`)**, Turn-2 **`3.71 → 4.60 tok/s` (`+24.2%`)**, Turn-2 TTFT **`5,455 → 5,080 ms`**, `122.80 tok/s` prefill, **`883` resident (`+69`)**, **`-6.7%` SSD bytes read** (`2.259 GB` peak).
+  - **`16K` Passkey (`n=3` true-cold, `512 MB`):** **`3/3` HITS**, **`118.4 ± 7.22 tok/s`** prefill, **`3.48 ± 0.84 tok/s`** decode (Turn-2 **`4.56 tok/s`**, `4,144 ms`, `2.099 GB`), `128.13 MB` KV, **`2.1687 GB` max peak**.
+  - **`32K` (`32,085` tok) zero-pickle `--doc-cache` restart:** cold **`105.88 tok/s` (`+20.3%` vs `2.5-bit`'s `88.01`)**, `2.55 tok/s`, `2.2427 GB` → **restart `1,292.14 ms` (`234.59×` faster!)**, **`2.94 tok/s`**, **`1.8076 GB`**, `195.59 MB` `.safetensors`, `0` `.pkl`, Passkey HIT.
+- **Tightened `>= 40K` Prefill Cache Cap (`openai_server.py`):**
+  - Uncaps `kv_est_mb` to `512 MB` and bounds `prefill_cache_cap_mb <= 128 MB` when `n_total >= 40960` (live `48K` verification queued in `v2.2.12`).
+
+### Honest Boundaries
+- `48K` live re-run was not repeated inside `v2.2.11` (unit-tested `cap_48k <= 128.0 MB` vs `265 MB` prior); scheduled next on the faster `R-RD 2.125-bit` archive alongside live `35B` MoE OpenAI/Anthropic agent tool loops.
+
+---
+
 ## `v2.2.10` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.10` fixes real coding-agent wire-protocol defects inside existing `fermat.openai_server` (`xfermat serve`) — Anthropic `tool_use`/`tool_result` preservation, OpenAI `tool_calls` JSON-string→dict normalization, `role: "developer"`, `response_format` JSON guidance, `n != 1` validation, `X-Fermat-*` / `anthropic-beta` CORS headers, and Anthropic SSE `message_delta` usage — and adds a live `Qwen3.5-35B 48K` boundary probe — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
