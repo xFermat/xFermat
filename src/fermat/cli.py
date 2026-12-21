@@ -1139,7 +1139,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v2.2.17 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v2.2.18 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     parser.add_argument(
         "-V",

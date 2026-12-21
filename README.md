@@ -1,8 +1,8 @@
-# xFermat (`v2.2.17`) — Run a 35B AI on an 8 GB Mac. Your files never leave.
+# xFermat (`v2.2.18`) — Run a 35B AI on an 8 GB Mac. Your files never leave.
 
-**5.5–6.1 tok/s public `xfermat serve` decode · 145.6 tok/s `4K` prefill (`6.89×` faster) · 3.59 s Turn-2 reuse · 2.20 GB peak GPU (`2.41 GB` at `8K`) · live Anthropic XML `tool_use` — 100% Apache-2.0 reproducible.**
+**6.91 tok/s `Qwen3.5-35B` `4K` A/B (`7.19` HTTP r2, `8.37` `1.2K`) · `398.6×` `48K` zero-pickle restart (`1.36 s` @ `1.90 GB`) · `16K` `Qwen3-4B` `19.8 tok/s` (`2.45 GB`, where `mlx-lm` FP16 swap-aborts) · live 4-step coding-agent tool loops — 100% Apache-2.0.**
 
-**xFermat Open Runtime** (`pip install "xfermat[llm]"`, `Apache-2.0`) combines compressed KIVI KV caching, exact multi-turn/prefix reuse, and NVMe-to-Metal `.fermat-moe` expert streaming in pure-source Python and runtime-compiled Metal kernels — with zero opaque binaries, zero `pickle`, and zero telemetry.
+**xFermat Open Runtime** (`pip install "xfermat[llm]"`, `Apache-2.0`) combines compressed KIVI KV caching, exact multi-turn/prefix reuse, zero-pickle `.safetensors` doc-cache persistence, and NVMe-to-Metal `.fermat-moe` expert streaming in pure-source Python and runtime-compiled Metal kernels — with zero opaque binaries, zero `pickle`, and zero telemetry.
 
 ---
 
@@ -17,11 +17,11 @@ xfermat --version
 # 2. Start the OpenAI + Anthropic compatible local server (dense HF repo OR .fermat-moe bundle dir)
 xfermat serve mlx-community/Qwen2.5-1.5B-Instruct-4bit --port 8421
 
-#    Tip for 4B dense models on memory-contended 8 GB Macs: lower chunk size to 128
-#    xfermat serve mlx-community/Qwen3-4B-4bit --port 8421 --prefill-chunk-size 128
+#    Dense 4B on 8 GB Macs auto-caps prefill_chunk_size=128 (zero manual flag needed):
+#    xfermat serve mlx-community/Qwen3-4B-4bit --port 8421 --kv-preset ultra_1_85b
 
-#    Or serve a packed .fermat-moe bundle directory (auto-resolves moe_streaming_config.json)
-#    xfermat serve ~/.fermat/models/Qwen4-35B-A3B-rrd-2.125bit-moe --port 8421 --moe-cache-mb 512
+#    Packed .fermat-moe bundle dir (auto-sizes moe_cache=896 MB for <=1400 MB pinned MoEs, 512 MB else):
+#    xfermat serve ~/.fermat/models/Qwen3.5-35B-A3B-rrd-2.125bit-moe --port 8421 --kv-preset ultra_1_85b
 ```
 
 Connect coding agents and local tools immediately:
@@ -44,21 +44,21 @@ For packing and serving your own `.fermat-moe` archives using only Apache-2.0 AP
 
 ---
 
-## Verified Public Benchmarks (`v2.2.17`, 100% Apache-2.0 Path)
+## Verified Public Benchmarks (`v2.2.18`, 100% Apache-2.0 Path)
 
-All headline MoE numbers below were captured on a base **8 GB Apple M2** (`mlx 0.32.4`, `512 MB` hot expert cache, `9.2–11.3 GB` host swap active, `max_peak_gpu_gb = 2.4133 GB < 2.50 GB`) directly via `xfermat serve` — no proprietary extensions. Raw JSON logs and full protocols live in [`WHITEPAPER.md`](https://github.com/xFermat/xFermat/blob/main/WHITEPAPER.md) and [`benchmarks/`](https://github.com/xFermat/xFermat/tree/main/benchmarks).
+All headline MoE and dense numbers below were captured on a base **8 GB Apple M2** (`mlx 0.32.4`, `9–12 GB` host swap active, all strictly `< 2.45 GB` peak GPU) directly via `xfermat serve` — no proprietary extensions. Raw JSON logs and full protocols live in [`WHITEPAPER.md`](https://github.com/xFermat/xFermat/blob/main/WHITEPAPER.md) and [`benchmarks/`](https://github.com/xFermat/xFermat/tree/main/benchmarks).
 
 | Workload (`8 GB` Apple M2) | Baseline | **xFermat Apache-2.0 `xfermat serve`** | Result |
 | :--- | :--- | :--- | :--- |
-| **`Qwen4-35B-A3B` `4K` cold** (`2.125-bit`, `9.10 GB`, `n=3`) | Chunked-512: `21.15 tok/s` (`194.06 s` TTFT, `4.91 tok/s` dec) | **`145.64 ± 14.12 tok/s`** prefill (**`28.17 ± 3.01 s`** TTFT), **`5.52 ± 1.07 tok/s`** decode, `167.80 MB` KV, **`2.200 GB`** GPU | **`6.89×` faster `4K` prefill** |
-| **`Qwen4-35B-A3B` `4K` Turn-2 reuse** (`n=3`, `4,106` cached) | Cold `4K` (`28.17 s`) / chunked-512 (`194.06 s`) | **`3.59 ± 0.17 s`** TTFT, **`6.09 ± 0.26 tok/s`** decode, **`2.218 GB`** GPU | **`7.85×` vs cold** (`54×` vs baseline) |
-| **`Qwen4-35B-A3B` `8K` cold / Turn-2** (`n=2`, `8,047` tok) | — | Cold **`123.24 tok/s`** (`66.27 s`, `4.41 tok/s`, **`2.4133 GB`** GPU); Turn-2 **`4.10 s`** (`5.31 tok/s`) | **Fits `8K` 35B MoE `< 2.42 GB`** |
-| **`Qwen3.5-35B-A3B` `4K` cold / Turn-2** (`2.5-bit`, `10.59 GB`, `n=2`) | — | Cold **`95.35 tok/s`** (`45.71 s`, **`2.57 tok/s`** decode, **`79.31 MB`** KIVI KV, `1.986 GB`); Turn-2 **`1.55 s`** | **`10` KIVI layers · `tool_use` HTTP `200`** |
+| **`Qwen3.5-35B-A3B` `4K`** (`R-RD 2.125b`, `8.95 GiB`, auto-`896 MB`) | `v2.2.10` `2.5b` blind prefetch (`3.28 tok/s`); `512 MB` (`6.16 t/s`, `183 MB/tok`) | **`6.910 ± 2.654 tok/s`** `n=3` A/B (`7.19` HTTP r2; `8.37` @ `1.2K`), `148.53 MB/tok` SSD, `0.48–0.51` decode hit rate, **`2.275 GB`** peak | **`2.1×` faster since `v2.2.10` (`-18.8%` SSD vs `512 MB`)** |
+| **`Qwen3.5-35B-A3B` `32K` & `48K` Restart** (`ultra_1_85b`, zero `.pkl`) | Cold `32K` (`317 s`); cold `48K` (`540.45 s` @ `2.410 GB`) | `32K`: **`3.30` cold / `3.98` T2 tok/s** (`4.23 s`, `1.869 GB`); `48K` restart: **`1.356 s`** (`210.4 MB` `.safetensors`, `0` `.pkl`, **`1.902 GB`**) | **`398.58×` faster `48K` restart** |
+| **Live 4-Step Coding-Agent Loop** (`Qwen3.5-35B` subprocess) | — | OpenAI SSE `list_files → read_file → edit_file → stop` (`6.54/6.36/5.19/5.08 t/s`, **`≤ 2.247 GB`**, `0` XML leaks, `SIGTERM rc=0`) | **Verified real CLI + Anthropic 6-event SSE** |
+| **`Qwen4-35B-A3B` `4K / 8K / 16K`** (`R-RD 2.125b`, `9.10 GB`, `512 MB`) | Chunked-512 `4K`: `21.15 tok/s` (`194.06 s` TTFT) | `4K` **`145.64 t/s`** (`6.08 t/s` dec, `2.31 GB`); `8K` **`6.11/6.30 t/s`** (`2.235 GB`); `16K` **`3.83/6.06 t/s`** (`2.409 GB`, `0` wasted HC) | **`6.89×` `4K` prefill · `0` wasted HC** |
+| **`Qwen3-4B-4bit` `8K & 16K`** (`ultra_1_85b`, auto-`chunk=128`) | `mlx-lm` FP16 `8K`: `3.62 GB`, `1,152 MB` KV; `16K`: **swap-abort** (`28.8 s`, `+3.89 GB` swap) | `8K` **`20.56 tok/s`** (`139.8 MB` KV, `2.335 GB`, `852 ms` T2); `16K` **`19.79 tok/s`** (`276.2 MB` KV, **`2.445 GB`**, **`736 ms`** T2, HIT) | **`8.03×` leaner `8K` KV · survives `16K`** |
 | **Dense `xfermat serve` (`v2.2.0`, `n=3`)** | Cold prefill (`1.5B 4K` `21.17 s`; `0.5B 2K` `2.63 s`) | `1.5B 4K` Turn-2 **`438.1 ms`** (`1.13 GB` GPU, `/v1/messages` `425.0 ms`); `0.5B 2K` **`151.2 ms`** (`0.44 GB`) | **`48.32×` / `17.41×` prefix reuse** |
-| **`OLMoE-1B-7B` Streaming (`v2.0`, `640 MB` cache)** | Sync lookahead: `4.651 tok/s` | **`7.877 ± 1.309 tok/s`** (`0.930 GiB` GPU, `44.7%` hit rate) | **`+69.4%` decode under `0.95 GiB`** |
 | **Radix Prefix Tree & `doc_cache` (`16K–32K`)** | Cold FP16 (`LFM2.5 32K` `83.96 s`; `1.5B 32K` `188.82 s`) | `LFM2.5 32K` **`1.68 s`** (`50.03×`); `1.5B 32K` **`4.13 s`** (`45.72×`, `19.44×` KV); `doc_cache` **`4.5–56.8 ms`** | **`21.6×–50.0×` branch switches** |
 
-*(Anthropic `/v1/messages` `tool_use` verified live HTTP `200`, `stop_reason: "tool_use"` on both `Qwen4-35B-A3B` JSON+SSE and `Qwen3.5-35B-A3B` JSON.)*
+*(OpenAI `role: "developer"` + `tool_calls` + `response_format: json_object` + `stream_options.include_usage` and Anthropic `/v1/messages` 6-event SSE `tool_use → tool_result` verified live via real `xfermat serve` subprocess.)*
 
 ---
 
@@ -66,12 +66,12 @@ All headline MoE numbers below were captured on a base **8 GB Apple M2** (`mlx 0
 
 | Topic | Exact Status & Guidance |
 | :--- | :--- |
-| **`Qwen3.5-35B-A3B` public decode speed** | **`2.57 tok/s`** on `8 GB` M2 (vs `5.52–6.09 tok/s` on `Qwen4-35B-A3B`) because its `2.5-bit` archive is larger (`10.59 GB` vs `9.10 GB`) and lacks `hot_experts_by_layer` prewarm metadata. |
+| **`Qwen3.5-35B-A3B` decode & NVMe ceiling** | Reaches **`6.91 tok/s`** (`4K` A/B, **`8.37 tok/s`** at `1.2K`, **`3.30–3.98 tok/s`** at `32K`) on `8 GB` M2, bounded by `~148.5 MB/tok` SSD reads at `~2.7 GB/s`. `1024 MB` cache approaches `2.40 GB` and `1152 MB` hits `2.518 GB`, so auto-expansion caps cleanly at `896 MB`. |
 | **`Qwen4` `compressed_layers` reporting** | Honestly reports **`0`** on `Qwen4`'s native `CacheList` (main + sparse indexer KV caches), whereas `Qwen3.5` reports **`10`** KIVI `balanced_3_16b` layers. |
-| **`16 GB+` Apple Silicon Macs** | All MoE numbers above were captured on an **`8 GB` M2** under `~9–11 GB` host swap, so decode is bound by NVMe cold-expert bandwidth. `16 GB+` unified-memory Macs keep more experts resident without swap and will run natively faster — we do **not** publish unmeasured `16 GB+` `tok/s` claims here until benchmarked directly. |
-| **Dense `4B` models on contended `8 GB` Macs** | `Qwen3-4B-4bit` with `prefill_chunk_size=512` peaked at `2.5988 GiB` under swap (`v2.2.0`); pass **`--prefill-chunk-size 128`**. |
+| **`16 GB+` Apple Silicon Macs** | All MoE numbers above were captured on an **`8 GB` M2** under `~9–12 GB` host swap. `16 GB+` unified-memory Macs keep more experts resident without swap and will run natively faster — we do **not** publish unmeasured `16 GB+` `tok/s` claims here until benchmarked directly. |
+| **Dense `4B` models on `8 GB` Macs** | Automatically caps `prefill_chunk_size=128` on `<= 6 GB` working-set Macs since `v2.2.3` (`Qwen3-4B 16K` peaks at `2.445 GB` with `ultra_1_85b`). |
 | **Installation (`--no-deps`)** | `fermat/__init__.py` eagerly imports `mlx`, `numpy`, and `scipy`; always install with `pip install "xfermat[llm]"` (not `--no-deps`). |
-| **When plain `mlx-lm` / `ollama` is enough** | If a 1.5B–3B model with short prompts already fits comfortably in RAM, stock runtimes work well. xFermat helps when you stream 35B MoEs on `8 GB`, run long `16K–32K` KIVI contexts, or loop on shared coding-agent prefixes. |
+| **When plain `mlx-lm` / `ollama` is enough** | If a 1.5B–3B model with short prompts already fits comfortably in RAM, stock runtimes work well. xFermat helps when you stream 35B MoEs on `8 GB`, run long `16K–48K` KIVI contexts, or loop on shared coding-agent prefixes. |
 
 ---
 

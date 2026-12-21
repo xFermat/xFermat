@@ -4,6 +4,24 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.18` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.18` updates the public GitHub `README.md` from stale `v2.2.1` numbers (`2.57 tok/s`) to current verified `v2.2.11`–`v2.2.18` metrics and adds end-to-end real subprocess `xfermat serve` CLI + `Qwen3-4B` `8K/16K` regression proof (`benchmarks/v2218_public_subprocess_cli_and_qwen3_regression_results.json`) — **with zero `src/` changes, zero new public APIs, and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_45_gb: true`, `max_peak = 2.4452 GB`)
+- **Real Subprocess `python -m fermat serve` Proof (`Qwen3.5-RRD-2.125b`, default auto-`896 MB`):**
+  - Booted in `4.993 s` (`moe_cache=896 MB`, `ultra_1_85b`). Ran a **4-step realistic OpenAI SSE coding-agent loop** (`role: "developer"`, `include_usage: true`: `list_files` → `read_file` → `edit_file` → final answer `"The file \`config.py\` was edited to set \`TIMEOUT\` to 30."`): **`6.54 / 6.36 / 5.19 / 5.08 tok/s`**, **`<= 2.2473 GB` peak GPU**, `0` XML leaks, `usage` chunks + `2` `X-Fermat-*` headers on all 4 steps.
+  - Anthropic `/v1/messages` multi-turn SSE (`tool_use` → `tool_result`): exact 6-event order, `0` XML leaks, recalled `"19C, clear"`, `cache_read_input_tokens: 264`. Graceful `SIGTERM` (`rc=0`, `0` tracebacks).
+- **Dense `Qwen3-4B-4bit` Subprocess Regression (`ultra_1_85b`, auto-`chunk=128`, `SIGTERM rc=0`):**
+  - `8K` (`'492817'` HIT): **`20.56 tok/s`** cold (`139.8 MB` KV, `2.3352 GB`) → T2 **`852.40 ms`** (`13.77 t/s`, `2.2964 GB`).
+  - `16K` (`'673519'` HIT): **`19.79 tok/s`** cold (`276.2 MB` KV, **`2.4452 GB`**, `+0.6 MB` vs `v2.2.6`) → T2 **`735.57 ms`** (`17.83 t/s`, `2.4131 GB`).
+- **Refreshed Public GitHub `README.md`:** Replaced stale `v2.2.1` table (`2.57 tok/s`) with verified `v2.2.11`–`v2.2.18` metrics, removed obsolete `--prefill-chunk-size 128` / `--moe-cache-mb 512` quickstart flags, and added `48K` `398.6×` restart + `Qwen3-4B 16K` parity vs `mlx-lm`.
+
+### Honest Boundaries
+- Anthropic Turn-2 hit `max_tokens=48` (`stop_reason="max_tokens"`) while narrating reasoning before the concise answer (still recalled `"19C, clear"` cleanly). `16K` `Qwen3-4B` cold reused `3,979` shared prefix tokens from the `8K` document.
+
+---
+
 ## `v2.2.17` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.17` adds reproducible long-context safety and speed proof (`benchmarks/v2217_public_auto896_longctx_and_warm_ids_results.json`) for `v2.2.16`'s `moe_cache_auto=True` (`32K` `Qwen3.5-RRD` + standalone `Qwen4-35B` `8K`/`16K`) and records an honest negative A/B declining eager `hot_ids.json` prewarm — **with zero `src/` changes, zero new public APIs, and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).

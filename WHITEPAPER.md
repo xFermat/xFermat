@@ -1,9 +1,9 @@
-# xFermat Technical White Paper (`v2.2.17`)
+# xFermat Technical White Paper (`v2.2.18`)
 
 **Hardened OpenAI/Anthropic Local Server (`xfermat serve`) with Dense `4B` Auto-Cap, `8 GB` `macro=4096` `35B` MoE Streaming, Leak-Free SSE `tool_use`, TinyLFU-Lite Warm-Start, Zero-Materialization `32K` Metal KIVI Gather, Multi-Level `RadixPrefixKVTree`, Hybrid & Sparse MoE `mlx-lm` Plugin, and Hardware-Aware Dispatch on Apple Silicon & Pure-MLX CUDA Backends**
 
-- **Document ID:** `XF-WP-2026-2217`
-- **Version:** `v2.2.17` (December 2026 — Patch Release: **`32K` Auto-`896 MB` Safety & Speed (`+29.4%` Cold / `+35.4%` T2 → `3.98 t/s`, `<= 2.231 GB`), `Qwen4 8K/16K` (`0` Wasted, `<= 2.409 GB`), & Declined Eager Warm-ID A/B**; preserves `v2.2.0`–`v2.2.16` & **20** papers)
+- **Document ID:** `XF-WP-2026-2218`
+- **Version:** `v2.2.18` (December 2026 — Patch Release: **Real Subprocess 4-Step Agent Loop (`<= 2.247 GB`, `SIGTERM rc=0`), `Qwen3-4B 8K/16K` Regression (`20.6/19.8 t/s`, `<= 2.445 GB`), & Public `README.md` Refresh**; preserves `v2.2.0`–`v2.2.17` & **20** papers)
 - **Hardware Reference:** `Apple Silicon Unified GPU (applegpu_g14g, 8 GB)` (`5.33 GB` max recommended working set, `mlx 0.32.4`, `mlx-lm 0.32.2`) + Cross-Backend `Tesla T4 15.36 GB` (`mlx[cuda] 0.32.5`) + Verification `NVIDIA A100-SXM4-80GB` (`v20_35b_moe_colab.json`, `v21_qwen4_spec_colab.json`, `v22_r3_leap_colab.json`, `v22_r4_frontier_colab.json`)
 - **Verification Suite:** Automated Core unit and integration suites (`tests/test_*.py`), streamed $16,384 > D_{\text{max}}$ calibration tokens ($D_{\text{max}} \in [4864, 11008]$), full $301,680$-token `WikiText-2` test set (`0.5B`) + $65,504$-token test set (`1.1B`, `1.5B`, `3B`), 40-layer `Qwen3.5-35B-A3B` / `Qwen4-35B-A3B` & 48-layer `Qwen3-30B-A3B` `8,176`-token WT2 & `32K` Passkey (`A100`), real 40-layer `Qwen4-35B-A3B` (`9.13 tok/s` adaptive turbo / `32K` `100%` Passkey inside `2.244 GB` peak GPU) & `xfermat serve` HTTP streaming prefix reuse (`< 2.28 GB` max peak GPU), and core public benchmark artifacts ([`benchmarks/v220_rigorous_results.json`](benchmarks/v220_rigorous_results.json), [`benchmarks/v22_m12_results.json`](benchmarks/v22_m12_results.json), [`benchmarks/v22_m8_results.json`](benchmarks/v22_m8_results.json), [`benchmarks/v22_m9_results.json`](benchmarks/v22_m9_results.json), [`benchmarks/v22_m10_results.json`](benchmarks/v22_m10_results.json), [`benchmarks/v22_m11_results.json`](benchmarks/v22_m11_results.json), [`benchmarks/colab/v22_r3_leap_colab.json`](benchmarks/v22_r3_leap_colab.json), [`benchmarks/colab/v22_r4_frontier_colab.json`](benchmarks/v22_r4_frontier_colab.json), [`benchmarks/v21_m4_10tps_results.json`](benchmarks/v21_m4_10tps_results.json), [`benchmarks/v21_m3_layer_major_results.json`](benchmarks/v21_m3_layer_major_results.json), [`benchmarks/v20_m2_moe_e2e_results.json`](benchmarks/v20_m2_moe_e2e_results.json), [`benchmarks/v110_m1_radix_32k_results.json`](benchmarks/v110_m1_radix_32k_results.json), [`benchmarks/v150_head2head_mac.json`](benchmarks/v150_head2head_mac.json)). Per-version release history and historical artifacts are archived in [`CHANGELOG.md`](CHANGELOG.md) and git release tags.
 
@@ -457,7 +457,7 @@ xFermat establishes clear boundaries where specific optimizations do **not** pro
 
 ---
 
-## 6. Deployment Guide & CLI Usage (`v2.2.17`)
+## 6. Deployment Guide & CLI Usage (`v2.2.18`)
 
 xFermat Open Inference Runtime (`v2.2.0+`) is distributed on PyPI (`xfermat`) under **Apache License 2.0** alongside `xFermat Studio Pro` & `Private Document Appliance`:
 
