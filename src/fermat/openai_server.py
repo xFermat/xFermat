@@ -765,6 +765,7 @@ class ServerConfig:
     wrap_linear: bool = False
     moe_archive: Optional[str] = None
     moe_cache_mb: float = 512.0
+    moe_cache_auto: bool = True
 
 
 @dataclass
@@ -803,6 +804,7 @@ class FermatOpenAIEngine:
         self._eos_ids: set[int] = set()
         self._plugin_report: Any = None
         self._moe_handle: Any = None
+        self._effective_moe_cache_mb: float = float(config.moe_cache_mb)
         self._model_param_mb: float = 0.0
         self._working_set_mb: float = _metal_working_set_mb()
         self._kv_enabled: bool = not (config.kv_preset in (None, "", "none") or int(config.kv_bits) == 0)
@@ -892,7 +894,7 @@ class FermatOpenAIEngine:
 
     def _memory_budget_summary(self) -> str:
         kv_label = "none" if not self._kv_enabled else str(self.config.kv_preset or f"kivi_{self.config.kv_bits}b")
-        moe_mb = float(self.config.moe_cache_mb) if self._moe_handle is not None else 0.0
+        moe_mb = float(self._effective_moe_cache_mb) if self._moe_handle is not None else 0.0
         return (
             f"params={self._model_param_mb:.1f} MB, "
             f"effective_chunk={self._effective_prefill_chunk_size()}, "
@@ -900,6 +902,44 @@ class FermatOpenAIEngine:
             f"moe_cache={moe_mb:.0f} MB, "
             f"kv_preset={kv_label}"
         )
+
+    def _auto_expand_low_pinned_moe_cache(self, handle: Any) -> Optional[float]:
+        """Auto-size default 512 MB expert cache to 896 MB for low-pinned (<=1400 MB) MoEs on 8 GB Macs.
+
+        Matches Qwen3.5-35B (1315 MB pinned, KIVI KV) while leaving Qwen4-35B (1546.7 MB pinned,
+        native CacheList KV) at 512 MB. Both prefill (<=512 MB; <=128 MB at >=40K) and steady-state
+        decode (``_dynamic_decode_moe_cache_cap_mb`` 2240 MB budget) remain strictly bounded <2.40 GB.
+        """
+        if not bool(self.config.moe_cache_auto) or float(self.config.moe_cache_mb) != 512.0:
+            return None
+        if not (0.0 < float(self._working_set_mb) <= 6000.0):
+            return None
+        pinned_mb = float(getattr(handle, "pinned_bytes", 0)) / float(1024**2)
+        if not (0.0 < pinned_mb <= 1400.0):
+            return None
+        prev_handle = self._moe_handle
+        self._moe_handle = handle
+        try:
+            cache_obj = self._find_moe_cache_obj()
+        finally:
+            self._moe_handle = prev_handle
+        if cache_obj is None:
+            return None
+        target_mb = 896.0
+        target_bytes = int(round(target_mb * float(1024**2)))
+        with cache_obj._lock:
+            cur_max = int(cache_obj.max_bytes)
+            if cur_max >= target_bytes:
+                return None
+            cache_obj.max_bytes = target_bytes
+        self._effective_moe_cache_mb = target_mb
+        logging.getLogger("fermat.openai_server").info(
+            "Auto-expanded low-pinned MoE cache %.0f -> %.0f MB (pinned=%.1f MB, prefill capped <=512 MB).",
+            cur_max / float(1024**2),
+            target_mb,
+            pinned_mb,
+        )
+        return target_mb
 
     def _find_moe_cache_obj(self) -> Any:
         pf = getattr(self._moe_handle, "prefetcher", None) if self._moe_handle is not None else None
@@ -1043,6 +1083,7 @@ class FermatOpenAIEngine:
                 if callable(hooks_fn):
                     hooks_fn(last_token_logits_only=True, hot_only_mode=False)
                 self._moe_handle = handle
+                self._auto_expand_low_pinned_moe_cache(handle)
                 return handle.model, handle.tokenizer
 
             from fermat.persistence import load_compressed_model

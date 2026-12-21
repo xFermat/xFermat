@@ -1045,9 +1045,11 @@ def _validate_serve_args(args: argparse.Namespace) -> Optional[str]:
     if max_tokens < 1:
         return f"ERROR: --max-tokens must be >= 1, got {max_tokens}."
 
-    moe_cache_mb = float(getattr(args, "moe_cache_mb", 512.0))
-    if not math.isfinite(moe_cache_mb) or moe_cache_mb <= 0.0:
-        return f"ERROR: --moe-cache-mb must be a positive finite number, got {moe_cache_mb!r}."
+    moe_cache_raw = getattr(args, "moe_cache_mb", None)
+    if moe_cache_raw is not None:
+        moe_cache_mb = float(moe_cache_raw)
+        if not math.isfinite(moe_cache_mb) or moe_cache_mb <= 0.0:
+            return f"ERROR: --moe-cache-mb must be a positive finite number, got {moe_cache_mb!r}."
 
     doc_cache_dir = getattr(args, "doc_cache_dir", None)
     if doc_cache_dir:
@@ -1128,7 +1130,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         default_max_tokens=max(1, int(args.max_tokens)),
         wrap_linear=bool(args.wrap_linear),
         moe_archive=args.moe_archive,
-        moe_cache_mb=max(16.0, float(args.moe_cache_mb)),
+        moe_cache_mb=(512.0 if args.moe_cache_mb is None else max(16.0, float(args.moe_cache_mb))),
+        moe_cache_auto=(args.moe_cache_mb is None),
     )
     return serve_openai(cfg)
 
@@ -1136,7 +1139,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="xfermat",
-        description="xFermat v2.2.15 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
+        description="xFermat v2.2.16 Open Runtime: Apple Silicon Metal GPU kernels, KIVI KV-cache & compressed model runner.",
     )
     parser.add_argument(
         "-V",
@@ -1349,7 +1352,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument("--served-model-name", default=None, help="Override model ID advertised by /v1/models.")
     serve_p.add_argument("--wrap-linear", action="store_true", help="Wrap dense linear projections with Fermat runtime kernels.")
     serve_p.add_argument("--moe-archive", default=None, help="Optional .fermat-moe expert archive for public MoE SSD streaming.")
-    serve_p.add_argument("--moe-cache-mb", type=float, default=512.0, help="Resident expert cache budget in MB when streaming .fermat-moe (default: 512.0).")
+    serve_p.add_argument(
+        "--moe-cache-mb",
+        type=float,
+        default=None,
+        help="Resident expert cache budget in MB when streaming .fermat-moe (default: auto; 896 MB for <=1400 MB pinned MoE models on 8 GB Macs, else 512 MB).",
+    )
 
     comp_p = sub.add_parser("compress", help="Offline Weight Surgery & VPTQ compiler (xFermat Pro / Enterprise).")
     comp_p.add_argument("extra", nargs=argparse.REMAINDER, help="Passed arguments (Pro/Enterprise CLI only).")

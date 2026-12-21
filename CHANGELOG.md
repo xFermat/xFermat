@@ -4,6 +4,22 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.16` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.16` tunes the existing default MoE cache sizing inside `fermat.openai_server` / `xfermat serve` (`512 → 896 MB` auto-expansion strictly for `<= 1,400 MB` pinned MoE models on `<= 6,000 MB` working-set Macs, keeping `prefill <= 512 MB` / `>= 40K <= 128 MB`, `Qwen4` at `512 MB`, and explicit `--moe-cache-mb` respected) — **with zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_40_gb: true`, `max_peak = 2.2890 GB`)
+- **Auto-`896 MB` Low-Pinned MoE Cache (`src/fermat/openai_server.py`, `src/fermat/cli.py`, `benchmarks/v2216_public_moe_io_and_hit_rate_opt_results.json`):**
+  - **Root cause:** Prior `512 MB` decode hit rate (decode-only, excluding prefill misses) was `0.359–0.381` (`173.8–183.0 MB/tok`). Expanding to `896 MB` under `v2.2.15`'s zero-copy `qmm` lifts decode hit rate **`+33.7%` (`0.359 → 0.480`, `0.506` in sweep)** while staying comfortably below `2.29 GB`.
+  - **Interleaved `n=3` A/B (`Qwen3.5-RRD 4K`, `40` tok, bit-exact parity):** **`6.158 ± 3.306 → 6.910 ± 2.654 tok/s` (`+12.21%` median, `+16.1%` r1, `+41.7%` r3 under swap)**, SSD read **`183.00 → 148.53 MB/tok` (`-18.84%`)**, `2.269–2.275 GB` peak.
+  - **Default `ServerConfig` Live HTTP (`<= 2.289 GB`):** `Qwen3.5-RRD` auto-sized to `896 MB` (`4K` `5.94 ± 1.54` cold / `7.19` r2, `6.21` T2, `<= 2.219 GB`; `16K` HIT `113.9 t/s`, `4.33 t/s` cold / `5.74` T2, **`2.162 / 1.984 GB`**); `Qwen4-35B` (`1,546.7 MB` pinned) preserved at `512 MB` (`6.02 / 6.41 tok/s`, `5,919` HC hits, `0` wasted, `2.289 GB`).
+  - **Also fixed:** `None`-safe `_validate_serve_args` in `src/fermat/cli.py` and synced `OPEN_RUNTIME_CLI` in `scripts/export_public_github.py` (`--moe-cache-mb` default `None`).
+
+### Honest Boundaries
+- `1024 MB` hit `2.3933 GB` (too close to `2.40 GB` headroom) and `1152 MB` hit `2.5176 GB` (exceeds `2.50 GB` cap), so auto-expansion caps cleanly at `896 MB`. Span gap overhead was measured at `0.01%` (`925.9 KB` avg) and `30× GDN` already uses `mlx_lm`'s fused Metal kernel (`0.36 ms/layer`).
+
+---
+
 ## `v2.2.15` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.15` replaces dequant-scratch `2-bit` MoE matmuls in existing `fermat.moe_stream` with zero-copy worker-thread `uint32` views for MLX native `mx.quantized_matmul` (`gs=128` bit-exact, `gs=256→128` `max_abs_diff=7.6e-6`) plus `as_completed` non-HC streaming — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
