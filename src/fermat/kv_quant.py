@@ -7873,7 +7873,10 @@ def chunked_prefill_with_cache(
             eff_chunk = min(eff_chunk, 128)
             if eff_layer_step is None and can_hybrid_layer_step:
                 eff_layer_step = 4
-        elif total_len > 2048 and active_mem >= int(1.85 * (1024**3)):
+        elif (
+            total_len > 2048
+            or (first_kivi is not None and int(getattr(first_kivi, "offset", 0)) >= 2048)
+        ) and active_mem >= int(1.85 * (1024**3)):
             eff_chunk = min(eff_chunk, 128)
             if eff_layer_step is None and can_layer_step and len(inner.layers) >= 24:
                 eff_layer_step = 4
@@ -7890,6 +7893,7 @@ def chunked_prefill_with_cache(
             create_mask_fn = None
             create_ssm_mask_fn = None
 
+    base_kivi_offset = int(getattr(first_kivi, "offset", 0)) if first_kivi is not None else 0
     last_logits: Optional[mx.array] = None
     step_idx = 0
     start = 0
@@ -7913,11 +7917,12 @@ def chunked_prefill_with_cache(
             del logits
         elif use_inner:
             cur_lstep = eff_layer_step
-            if cur_lstep is None and can_layer_step and first_kivi is not None and start >= 8192 and len(inner.layers) >= 24:
+            eff_pos = base_kivi_offset + start
+            if cur_lstep is None and can_layer_step and first_kivi is not None and eff_pos >= 8192 and len(inner.layers) >= 24:
                 if first_kivi._n_kv_heads <= 2 and eff_chunk >= 64:
-                    cur_lstep = 1 if start >= 24576 else 2
+                    cur_lstep = 1 if eff_pos >= 24576 else 2
                 elif first_kivi.v_bits == 3:
-                    cur_lstep = 6 if start >= 24576 else (12 if (eff_chunk >= 512 and start >= 16384) else 18)
+                    cur_lstep = 6 if eff_pos >= 24576 else (12 if (eff_chunk >= 512 and eff_pos >= 16384) else 18)
             used_layer_step = bool(cur_lstep is not None and 0 < cur_lstep < len(inner.layers) and any_layer_step)
             if used_layer_step:
                 h = inner.embed_tokens(chunk)

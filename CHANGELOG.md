@@ -4,6 +4,30 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.5` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.5` fixes the dense `8K` Turn-2 `layer_step` peak-memory bug in `fermat.kv_quant` (`offset >= 2048`), caps Metal cache retention (`128 MB`) + inter-request `mx.clear_cache()` for dense `>= 1.5 GB` models in `fermat.openai_server`, and adds reproducible live `16K` Passkey HTTP and `mlx-lm` FP16 head-to-head parity proofs — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path)
+- **Dense `8K` Turn-2 Spike Fix (`-125.6 MB`, `benchmarks/v225_public_qwen3_16k_and_parity_results.json`):**
+  - Triggers `eff_layer_step = 4` whenever `total_len > 2048 or first_kivi.offset >= 2048` and tracks `eff_pos = base_kivi_offset + start` across `8K`/`16K`/`24K` tiers, plus `128 MB` cache cap and inter-request `mx.clear_cache()`.
+  - **`Qwen3-4B-4bit 8K balanced_3_16b` (`n=2`, `all_trials_under_2_50_gb: true`):** Turn-2 drops **`2.5141 → 2.3885–2.4188 GB`** (`-125.6 MB`!), cold `2.4216–2.4233 GB`, prefill `105.88 tok/s`, decode `15.51 / 15.60 tok/s`, Turn-2 TTFT `1,209.7 ms`, KV `232.47 MB`.
+  - **`Qwen3-4B-4bit 8K ultra_1_85b` (`n=2`, `all_trials_under_2_50_gb: true`):** cold **`2.3345–2.3352 GB`** (`21.24 tok/s`), Turn-2 **`2.3072–2.3257 GB`** (`20.06 tok/s`, `947.9 ms`), KV **`143.45 MB`**.
+- **Head-to-Head vs `mlx-lm` Plain FP16 KV (`Qwen3-4B-4bit 8K`, Identical Tokens, `chunk=128`):**
+  - `mlx-lm` FP16 baseline: **`1,152.0 MB` KV**, **`3.604–3.624 GB` peak GPU** (`3.304 GB` Turn-2), `108.76 tok/s` prefill, `18.98 tok/s` cold / `16.36 tok/s` Turn-2 decode, `445.7 ms` Turn-2 TTFT.
+  - **`xFermat ultra_1_85b`:** **`8.03×` leaner KV** (`143.45` vs `1,152 MB`), **`-1.29 GB` (`-35.6%`) lower peak GPU**, and **`+11.9%` faster cold decode** (`21.24` vs `18.98 tok/s`; `+22.6%` Turn-2 `20.06` vs `16.36 tok/s`).
+  - **`xFermat balanced_3_16b`:** **`4.95×` leaner KV** (`232.47` vs `1,152 MB`), **`-1.20 GB` (`-33.1%`) lower peak GPU**.
+- **Live `16K` (`16,076` tok) Passkey Recall via HTTP (`Qwen3-4B-4bit ultra_1_85b`):**
+  - **`3/3` (`100%`) exact recall** across `15%`, `50%`, `85%` depths inside **`276.21 MB` KV** (`~8.34×` leaner vs `~2,304 MB` FP16), Turn-2 **`1,089.76 ms`** (`peak=2.4303 GB`).
+- **`Qwen3.5-35B` Cold-vs-Warm Variance Cleared:**
+  - Confirmed `v2.2.4`'s `2.38 tok/s` dip was host swap pressure: warm-start (`716.78 MB`) delivered **`3.54` vs `3.19 tok/s` (`+11.0%`)**, `hit_rate` `0.2347` vs `0.2021` (`+3.26%`), and **`-456` sync loads** (`2.2934 GB`).
+
+### Honest Boundaries
+- **`Qwen3-4B 16K` Cold `50%`/`85%` Peak (`2.5060–2.5061 GB`):** Exceeded `2.50 GB` by `+6.1 MB` under heavy swap (`8.6 → 12.6 GB`); tightening `eff_pos >= 12288` layer-step/chunk in `v2.2.6`.
+- **Turn-2 TTFT Tradeoff vs FP16:** `xFermat` Turn-2 `8K` TTFT (`948 ms` ultra / `1,210 ms` balanced) trails uncompressed `mlx-lm` FP16 (`446 ms`) due to KIVI quantize/dequantize overhead in exchange for `4.95×–8.03×` leaner KV and `1.20–1.29 GB` lower peak RAM.
+
+---
+
 ## `v2.2.4` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.4` replaces the hardcoded `32.0 MB` MoE prefill cache cap with `_dynamic_prefill_cache_cap_mb` and adds a single-line `_memory_budget_summary` boot/health string inside existing `fermat.openai_server` (`xfermat serve`), plus verifies live `Qwen3-4B-4bit` `8K` serving (`ultra_1_85b` vs `balanced_3_16b`) — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).

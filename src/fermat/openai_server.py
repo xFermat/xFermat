@@ -986,6 +986,13 @@ class FermatOpenAIEngine:
             if self._injected_model is None and hasattr(self.model, "parameters") and callable(self.model.parameters):
                 mx.eval(self.model.parameters())
             self._model_param_mb = _estimate_model_param_mb(self.model)
+            if (
+                self._moe_handle is None
+                and 0.0 < float(self._working_set_mb) <= 6000.0
+                and float(self._model_param_mb) >= 1500.0
+                and hasattr(mx, "set_cache_limit")
+            ):
+                mx.set_cache_limit(128 * 1024 * 1024)
             self._eos_ids = _extract_eos_ids(self.tokenizer)
             if self._moe_handle is not None and getattr(self._moe_handle, "kv_report", None) is not None:
                 self._plugin_report = self._moe_handle.kv_report
@@ -1119,7 +1126,9 @@ class FermatOpenAIEngine:
         finally:
             if callable(hooks_fn):
                 hooks_fn(cancel_event=None, last_token_logits_only=True, hot_only_mode=False)
-            if self._moe_handle is not None and hasattr(mx, "clear_cache"):
+            if hasattr(mx, "clear_cache") and (
+                self._moe_handle is not None or float(self._model_param_mb) >= 1500.0
+            ):
                 mx.clear_cache()
 
         with self._lock:
