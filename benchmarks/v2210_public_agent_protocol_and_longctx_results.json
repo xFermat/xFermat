@@ -1,0 +1,101 @@
+{
+  "benchmark": "v2210_public_agent_protocol_and_longctx_m2_8gb",
+  "timestamp_iso": "2026-12-21T05:27:09+0100",
+  "hardware": "Apple Silicon M2 Unified Memory (8 GB, mlx 0.32.4)",
+  "vm_swap_used_before_mb": 8799.75,
+  "optional_qwen35_rrd_2125_check": {
+    "hf_snapshot_cached": true,
+    "mac_plan_json_present": false,
+    "action": "skipped (benchmarks/colab/qwen35_v23_mac_plan.json not present in workspace)"
+  },
+  "live_coding_agent_tool_loops": {
+    "model": "Qwen3-4B-4bit",
+    "boot_s": 2.784,
+    "swap_before_mb": 8799.75,
+    "swap_after_mb": 10015.38,
+    "openai_tool_loop": {
+      "turn1_emitted_tool_calls": true,
+      "turn1_finish_reason": "tool_calls",
+      "turn1_headers_present": true,
+      "turn1_peak_gpu_gb": 2.3954,
+      "turn2_reply": "The weather in Athens is 21\u00b0C and sunny.",
+      "turn2_contains_21": true,
+      "turn2_peak_gpu_gb": 2.2291,
+      "turn2_prefix_hit": true
+    },
+    "anthropic_tool_loop": {
+      "turn1_emitted_tool_use": true,
+      "turn1_stop_reason": "tool_use",
+      "turn1_peak_gpu_gb": 2.3954,
+      "turn2_sse_events": [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop"
+      ],
+      "turn2_sse_order_ok": true,
+      "turn2_reply": "The current temperature in Berlin is 14 C, and the weather is clear.",
+      "turn2_contains_14": true,
+      "turn2_peak_gpu_gb": 2.2901
+    },
+    "response_format_json_object": {
+      "reply": "{\"answer\": 42}",
+      "valid_json_answer_42": true,
+      "peak_gpu_gb": 2.3165
+    },
+    "max_peak_gpu_gb": 2.3954,
+    "all_under_2_45_gb": true,
+    "all_under_2_50_gb": true
+  },
+  "qwen35_35b_48k_ultra_1_85b_probe": {
+    "status": "completed",
+    "kv_preset": "ultra_1_85b",
+    "boot_s": 3.313,
+    "swap_before_mb": 9991.38,
+    "swap_after_mb": 9768.56,
+    "cold_48k": {
+      "ttft_ms": 512279.96,
+      "wall_ms": 514799.53,
+      "prefill_ms": 512155.22,
+      "prefill_tok_s": 93.9,
+      "prompt_tokens": 48093,
+      "cached_tokens": 0,
+      "completion_tokens": 6,
+      "server_decode_tok_s": 2.37,
+      "client_decode_tok_s": 2.36,
+      "kv_mb": 209.549,
+      "peak_gpu_gb": 2.4773,
+      "prefix_hit": false,
+      "doc_cache_hit": false,
+      "reply": "904217",
+      "passkey_hit": true
+    },
+    "turn2_48k": {
+      "ttft_ms": 5197.52,
+      "wall_ms": 7778.77,
+      "prefill_ms": 4965.84,
+      "prefill_tok_s": 5.84,
+      "prompt_tokens": 48118,
+      "cached_tokens": 48089,
+      "completion_tokens": 6,
+      "server_decode_tok_s": 2.32,
+      "client_decode_tok_s": 2.32,
+      "kv_mb": 210.037,
+      "peak_gpu_gb": 1.9721,
+      "prefix_hit": true,
+      "doc_cache_hit": false,
+      "reply": "904217",
+      "passkey_hit": true
+    },
+    "max_peak_gpu_gb": 2.4773,
+    "all_under_2_45_gb": false,
+    "all_under_2_50_gb": true
+  },
+  "elapsed_s": 536.29,
+  "vm_swap_used_after_mb": 9696.56,
+  "fermat_max_peak_gpu_gb": 2.4773,
+  "all_under_2_45_gb": false,
+  "all_under_2_50_gb": true
+}

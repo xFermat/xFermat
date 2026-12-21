@@ -487,17 +487,129 @@ def _format_tools_instruction(tools: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def _normalize_tool_calls_for_template(tool_calls: Sequence[Any]) -> list[dict[str, Any]]:
+    """Convert OpenAI JSON-string tool_call arguments to dicts expected by HF chat templates."""
+    out: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        if not isinstance(tc, Mapping):
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, Mapping):
+            raw_args = fn.get("arguments", {})
+            parsed_args: Any = raw_args
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                except Exception:
+                    parsed_args = raw_args
+            out.append(
+                {
+                    **({"id": str(tc["id"])} if tc.get("id") else {}),
+                    "type": str(tc.get("type", "function") or "function"),
+                    "function": {
+                        "name": str(fn.get("name", "")),
+                        "arguments": parsed_args,
+                    },
+                }
+            )
+    return out
+
+
+def _normalize_anthropic_messages_for_chat(messages: Sequence[Any]) -> list[dict[str, Any]]:
+    """Convert Anthropic ``tool_use`` / ``tool_result`` blocks into canonical chat-template messages."""
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if not isinstance(m, Mapping):
+            continue
+        role = str(m.get("role", "user") or "user")
+        content = m.get("content", "")
+        if not isinstance(content, list):
+            out.append({"role": role, "content": _extract_text_content(content)})
+            continue
+        text_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        tool_results: list[dict[str, Any]] = []
+        for blk in content:
+            if isinstance(blk, str):
+                if blk:
+                    text_parts.append(blk)
+                continue
+            if not isinstance(blk, Mapping):
+                continue
+            btype = str(blk.get("type", "") or "")
+            if btype == "text" and blk.get("text") is not None:
+                text_parts.append(str(blk["text"]))
+            elif btype == "tool_use":
+                inp = blk.get("input", {})
+                args_str = inp if isinstance(inp, str) else json.dumps(inp if isinstance(inp, Mapping) else {}, ensure_ascii=False)
+                tool_calls.append(
+                    {
+                        "id": str(blk.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+                        "type": "function",
+                        "function": {"name": str(blk.get("name", "")), "arguments": args_str},
+                    }
+                )
+            elif btype == "tool_result":
+                res_txt = _extract_text_content(blk.get("content", ""))
+                if blk.get("is_error") and res_txt and not res_txt.startswith("[error]"):
+                    res_txt = f"[error] {res_txt}"
+                tool_results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(blk.get("tool_use_id", "")),
+                        "content": res_txt,
+                    }
+                )
+        if tool_calls:
+            entry: dict[str, Any] = {"role": role, "content": "".join(text_parts), "tool_calls": tool_calls}
+            out.append(entry)
+        if tool_results:
+            out.extend(tool_results)
+            if text_parts:
+                out.append({"role": role, "content": "".join(text_parts)})
+        elif not tool_calls:
+            out.append({"role": role, "content": "".join(text_parts)})
+    return out
+
+
+def _format_response_format_instruction(response_format: Any) -> str:
+    """Return a concise system instruction for OpenAI ``response_format`` JSON/schema requests."""
+    if not isinstance(response_format, Mapping):
+        return ""
+    rf_type = str(response_format.get("type", "") or "")
+    if rf_type == "json_object":
+        return "Respond with a single valid JSON object only (no markdown code fences or extra prose)."
+    if rf_type == "json_schema":
+        spec = response_format.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, Mapping) else None
+        if schema is not None:
+            return (
+                "Respond with a single valid JSON object matching this JSON Schema only "
+                "(no markdown code fences or extra prose):\n"
+                + json.dumps(schema, ensure_ascii=False)
+            )
+        return "Respond with a single valid JSON object only (no markdown code fences or extra prose)."
+    return ""
+
+
 def _format_chat_prompt(
     tokenizer: Any,
     messages: Sequence[Mapping[str, Any]],
     *,
     tools: Optional[Sequence[Mapping[str, Any]]] = None,
     chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+    response_format: Any = None,
 ) -> str:
     """Apply tokenizer chat template cleanly with graceful fallback for plain/custom tokenizers."""
     normalized: list[dict[str, Any]] = []
+    rf_note = _format_response_format_instruction(response_format)
+    if rf_note:
+        normalized.append({"role": "system", "content": rf_note})
     for msg in messages:
         role = str(msg.get("role", "user") or "user")
+        if role == "developer":
+            # Codex CLI / OpenAI reasoning clients send role="developer"; map cleanly to system.
+            role = "system"
         content_text = _extract_text_content(msg.get("content", ""))
         entry: dict[str, Any] = {
             "role": role,
@@ -516,7 +628,7 @@ def _format_chat_prompt(
         if msg.get("tool_call_id"):
             entry["tool_call_id"] = str(msg["tool_call_id"])
         if msg.get("tool_calls"):
-            entry["tool_calls"] = list(msg["tool_calls"])
+            entry["tool_calls"] = _normalize_tool_calls_for_template(msg["tool_calls"])
         normalized.append(entry)
 
     tpl_kw: dict[str, Any] = dict(chat_template_kwargs) if isinstance(chat_template_kwargs, Mapping) else {}
@@ -557,7 +669,16 @@ def _format_chat_prompt(
         if tool_note:
             lines.append(f"system: {tool_note}")
     for item in normalized:
-        lines.append(f"{item['role']}: {item['content']}")
+        role_lbl = item["role"]
+        if role_lbl == "tool":
+            tcid = item.get("tool_call_id") or item.get("name") or "tool"
+            lines.append(f"tool[{tcid}]: {item['content']}")
+        elif item.get("tool_calls"):
+            tc_json = json.dumps(item["tool_calls"], ensure_ascii=False)
+            prefix = f"{item['content']}\n" if item["content"] else ""
+            lines.append(f"assistant: {prefix}<tool_call>{tc_json}</tool_call>")
+        else:
+            lines.append(f"{role_lbl}: {item['content']}")
     lines.append("assistant: ")
     return "\n".join(lines)
 
@@ -1556,14 +1677,42 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, X-API-Key, anthropic-version",
+            "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta",
+        )
+        self.send_header(
+            "Access-Control-Expose-Headers",
+            "X-Fermat-AirGap, X-Fermat-Version, X-Fermat-KV-MB, X-Fermat-Prefix-Hit, "
+            "X-Fermat-Doc-Hit, X-Fermat-Cached-Tokens, X-Fermat-Prefill-Ms, "
+            "X-Fermat-Decode-Tok-S, X-Fermat-Peak-GPU-GB",
         )
         self.send_header("X-Fermat-AirGap", "100%-on-device")
+        self.send_header("X-Fermat-Version", _runtime_version())
 
-    def _send_json(self, code: int, payload: Mapping[str, Any]) -> None:
+    @staticmethod
+    def _fermat_headers(done_meta: Mapping[str, Any]) -> dict[str, str]:
+        return {
+            "X-Fermat-KV-MB": str(done_meta["kv_mb"]),
+            "X-Fermat-Prefix-Hit": "true" if done_meta["prefix_hit"] else "false",
+            "X-Fermat-Doc-Hit": "true" if done_meta["doc_hit"] else "false",
+            "X-Fermat-Cached-Tokens": str(int(done_meta["cached_tokens"])),
+            "X-Fermat-Prefill-Ms": str(done_meta["prefill_ms"]),
+            "X-Fermat-Decode-Tok-S": str(done_meta["decode_tok_s"]),
+            "X-Fermat-Peak-GPU-GB": str(done_meta["peak_gpu_gb"]),
+        }
+
+    def _send_json(
+        self,
+        code: int,
+        payload: Mapping[str, Any],
+        *,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self._send_cors_headers()
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, hv)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -1732,6 +1881,9 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
         if not isinstance(messages, list) or not messages:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "`messages` must be a non-empty list.")
             return
+        if body.get("n") is not None and int(body["n"]) != 1:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "Only `n=1` is supported by this local runtime.")
+            return
         tools = body.get("tools")
         tpl_kw = body.get("chat_template_kwargs")
         prompt = _format_chat_prompt(
@@ -1739,6 +1891,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
             messages,
             tools=tools if isinstance(tools, Sequence) else None,
             chat_template_kwargs=tpl_kw if isinstance(tpl_kw, Mapping) else None,
+            response_format=body.get("response_format"),
         )
         max_tokens, temperature, top_p, stop, stream = self._resolve_gen_params(body)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
@@ -1790,6 +1943,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     "usage": self._usage_payload(done_meta),
                     "x_fermat": self._fermat_ext(done_meta),
                 },
+                extra_headers=self._fermat_headers(done_meta),
             )
             return
 
@@ -1922,6 +2076,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     "usage": self._usage_payload(done_meta),
                     "x_fermat": self._fermat_ext(done_meta),
                 },
+                extra_headers=self._fermat_headers(done_meta),
             )
             return
 
@@ -1976,9 +2131,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
         sys_txt = _extract_text_content(body.get("system"))
         if sys_txt:
             chat_msgs.append({"role": "system", "content": sys_txt})
-        for m in messages:
-            if isinstance(m, Mapping):
-                chat_msgs.append({"role": str(m.get("role", "user")), "content": m.get("content", "")})
+        chat_msgs.extend(_normalize_anthropic_messages_for_chat(messages))
         tools = body.get("tools")
         tools_active = isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)) and len(tools) > 0
         tpl_kw = body.get("chat_template_kwargs")
@@ -2039,6 +2192,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     },
                     "x_fermat": self._fermat_ext(done_meta),
                 },
+                extra_headers=self._fermat_headers(done_meta),
             )
             return
 
@@ -2152,16 +2306,20 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                 self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
                 stop_reason = "max_tokens" if (done_meta and done_meta["finish_reason"] == "length") else "end_turn"
             out_tok = int(done_meta["completion_tokens"]) if done_meta else 0
-            self._write_sse(
-                json.dumps(
-                    {
-                        "type": "message_delta",
-                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                        "usage": {"output_tokens": out_tok},
-                    }
-                ),
-                event="message_delta",
-            )
+            in_tok = int(done_meta["prompt_tokens"]) if done_meta else 0
+            cached_tok = int(done_meta["cached_tokens"]) if done_meta else 0
+            delta_evt: dict[str, Any] = {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "cache_read_input_tokens": cached_tok,
+                },
+            }
+            if done_meta is not None:
+                delta_evt["x_fermat"] = self._fermat_ext(done_meta)
+            self._write_sse(json.dumps(delta_evt), event="message_delta")
             self._write_sse(json.dumps({"type": "message_stop"}), event="message_stop")
         except (BrokenPipeError, ConnectionResetError):
             return

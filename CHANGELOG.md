@@ -4,6 +4,23 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.10` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.10` fixes real coding-agent wire-protocol defects inside existing `fermat.openai_server` (`xfermat serve`) — Anthropic `tool_use`/`tool_result` preservation, OpenAI `tool_calls` JSON-string→dict normalization, `role: "developer"`, `response_format` JSON guidance, `n != 1` validation, `X-Fermat-*` / `anthropic-beta` CORS headers, and Anthropic SSE `message_delta` usage — and adds a live `Qwen3.5-35B 48K` boundary probe — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_50_gb: true`)
+- **Coding-Agent Multi-Turn Tool Loops Fixed (`benchmarks/v2210_public_agent_protocol_and_longctx_results.json`, `max_peak = 2.3954 GB`):**
+  - **Anthropic `/v1/messages` (`_normalize_anthropic_messages_for_chat`):** Previously `_extract_text_content()` silently dropped `tool_use` and `tool_result` blocks! Now round-trips `tool_use` → `tool_calls` and `tool_result` → `role: "tool"` with `tool_call_id` + `is_error`, exact 6-event SSE ordering, and `input_tokens` / `cache_read_input_tokens` / `x_fermat` in `message_delta`. Live `Qwen3-4B`: `"The current temperature in Berlin is 14 C, and the weather is clear."` (`2.2901 GB`).
+  - **OpenAI `/v1/chat/completions`:** Normalizes JSON-string `function.arguments` → dict for HF Qwen Jinja templates, maps `role: "developer"` → `"system"`, injects strict-JSON guidance for `response_format` (`json_object` → `"{\"answer\": 42}"`, `2.3165 GB`), rejects `n != 1` with HTTP `400`, exposes `anthropic-beta` in CORS `Allow-Headers`, and attaches `X-Fermat-*` telemetry headers on JSON responses. Live `Qwen3-4B`: `"The weather in Athens is 21°C and sunny."` (`prefix_hit: true`, `2.2291 GB`).
+- **Live `Qwen3.5-35B 48K` (`48,093` tok) Boundary Probe (`ultra_1_85b`, `kv = 209.55 MB`):**
+  - **Cold `48K` (`50%`, `'904217'`):** **HIT**, `93.90 tok/s`, `512.28 s` (`8.54 min`), `2.36 tok/s`, **`peak = 2.4773 GB`** (`< 2.50 GB`).
+  - **Turn-2 `48K`:** **HIT**, **`prefix_hit: true`, `cached = 48,089`, `ttft = 5,197.52 ms` (`98.6×` faster!)**, `2.32 tok/s`, **`peak = 1.9721 GB`**.
+
+### Honest Boundaries
+- **`Qwen3.5 48K` Cold Peak (`2.4773 GB`):** `+27.3 MB` above `2.45 GB` (strictly `< 2.50 GB`, Turn-2 `1.9721 GB`) because `kv_est_mb` capped at `320 MB` left `265 MB` prefill cache; tightening `>= 40K` prefill cap queued for `v2.2.11`. `64K` was not run due to `8.54 min` cold prefill time at `48K`.
+
+---
+
 ## `v2.2.9` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.9` tightens the existing `_dynamic_decode_moe_cache_cap_mb` budget (`2280.0 → 2240.0 MB`) in `fermat.openai_server` so all three `Qwen4-35B 16K` depths fit strictly below `2.45 GB`, and proves live `32K` (`32,085` tok) zero-pickle hybrid `--doc-cache` restart on `Qwen3.5-35B` inside `1.81–2.24 GB` — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
