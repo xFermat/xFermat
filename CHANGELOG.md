@@ -4,6 +4,24 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.12` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.12` adds reproducible live `35B` MoE end-to-end verification and `48K` `< 2.45 GB` benchmark proof (`benchmarks/v2212_public_qwen35_rrd_agent_and_48k_results.json`) for the `>= 40K` prefill cache cap tightened in `v2.2.11` and the coding-agent wire protocol fixed in `v2.2.10` — **with zero code changes, zero new public APIs, and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_45_gb: true`, `max_peak = 2.4101 GB`)
+- **Live `35B` MoE Multi-Turn Coding-Agent Tool Loops (`Qwen3.5-35B-A3B-rrd-2.125bit-moe`, `max_peak = 1.9629 GB`):**
+  - **OpenAI `/v1/chat/completions` (`role: "developer"` + `tool_calls` → `role: "tool"`):** Turn-1 emitted `get_weather({"city": "Athens"})` (`finish_reason="tool_calls"`, `X-Fermat-*` headers, `4.24 tok/s`, **`1.9629 GB`**); Turn-2 replied `"The weather in Athens is currently sunny with a temperature of 21°C."` (`4.34 tok/s`, **`1.9302 GB`**).
+  - **Anthropic `/v1/messages` (`tool_use` → `tool_result` SSE):** Turn-1 emitted `tool_use` (`get_weather({"city": "Berlin"})`, `stop_reason="tool_use"`, `4.83 tok/s`, **`1.9533 GB`**); Turn-2 streamed exact 6-event SSE order (`message_start → content_block_start → content_block_delta → content_block_stop → message_delta → message_stop`), returning `"The current weather in Berlin is 14°C and clear."` (**`1.9431 GB`**).
+  - **`response_format: {"type": "json_object"}`:** returned exact `{"answer": 42}` (`4.43 tok/s`, **`1.9250 GB`**).
+- **`Qwen3.5-RRD-2.125b` `48K` (`48,093` tok, `ultra_1_85b`, `cap <= 128 MB`, `209.55 MB` KV):**
+  - **Cold `48K` (`50%`, `'904217'`):** **HIT**, **`95.27 tok/s`** (`504,975 ms`, `-7.3 s` vs `2.5-bit`), **`2.52 tok/s`** (`+6.8%` vs `2.5-bit`'s `2.36`), **`2.4101 GB`** (**`-67.2 MB`** vs `v2.2.10`'s `2.4773 GB`, **`39.9 MB` under `2.45 GB`**).
+  - **Turn-2 `48K`:** **HIT (`cached=48,089`)**, **`4,711.98 ms` (`107.17×` faster!)**, **`2.93 tok/s`** (`+26.3%` vs `2.5-bit`'s `2.32`), **`2.0083 GB`**.
+
+### Honest Boundaries
+- Optional `64K` was skipped cleanly per the safety/latency gate (`cold_peak=2.4101 GB > 2.30 GB`, `prefill_s=504.8 s > 450 s`); projected `64K` prefill exceeds `11.5 min` and would likely require `cap <= 64 MB` on `8 GB` Macs.
+
+---
+
 ## `v2.2.11` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.11` tightens the `>= 40K` prefill cache cap (`kv_est_mb <= 512 MB`, `prefill_cache_cap_mb <= 128 MB`) in existing `fermat.openai_server` and adds reproducible head-to-head benchmarks for the pure Apache-2.0 `Qwen3.5-35B-A3B-rrd-2.125bit-moe` (`8.946 GiB` / `9.606 GB`) packing format already shipped in `fermat.moe_stream` — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
