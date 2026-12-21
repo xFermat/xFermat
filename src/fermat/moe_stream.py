@@ -21,7 +21,7 @@ experts, 8 active) and Qwen3-30B-A3B without macOS swap thrashing:
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 import copy
 from dataclasses import asdict, dataclass, field
 import fcntl
@@ -1214,6 +1214,82 @@ def _get_moe_dequant_rot_kernel(bits_mode: int, group_size: int) -> Any:
     return kernel
 
 
+def _build_qmm_args(
+    hi_mx: Any,
+    scales_mx: Any,
+    mins_mx: Any,
+    shape: tuple[int, int],
+    bits: float,
+    group_size: int,
+    *,
+    scales_np: Optional[np.ndarray] = None,
+    mins_np: Optional[np.ndarray] = None,
+    allow_views: bool = True,
+) -> Optional[tuple[Any, Any, Any, int, int]]:
+    """Build zero-copy MLX ``quantized_matmul`` args for 2/3/4-bit ``MetalPackedMatrix`` (incl. gs=256->128).
+
+    When ``allow_views=False`` (worker I/O threads), avoids creating lazy MLX view/reshape nodes tied
+    to a worker thread's GPU stream; ``_unpack_qmm_args`` creates the zero-copy views on the caller thread.
+    """
+    import mlx.core as mx
+
+    bf = float(bits)
+    if bf not in (2.0, 3.0, 4.0):
+        return None
+    b_int = int(bf)
+    gs = int(group_size)
+    if gs in (32, 64, 128):
+        eff_gs = gs
+        repeat_k = 1
+    elif gs == 256:
+        eff_gs = 128
+        repeat_k = 2
+    else:
+        return None
+    out_d, in_d = int(shape[0]), int(shape[1])
+    if out_d <= 0 or in_d <= 0 or (in_d % gs) != 0 or (in_d * b_int) % 32 != 0:
+        return None
+    if getattr(hi_mx, "dtype", None) != mx.uint8 or int(getattr(hi_mx, "nbytes", -1)) != out_d * ((in_d * b_int) // 8):
+        return None
+    if getattr(scales_mx, "dtype", None) != getattr(mins_mx, "dtype", None):
+        return None
+    try:
+        wq_u32 = hi_mx.view(mx.uint32).reshape(out_d, (in_d * b_int) // 32) if allow_views else None
+        if repeat_k == 1:
+            sc_2d = scales_mx.reshape(out_d, in_d // eff_gs) if allow_views else None
+            bi_2d = mins_mx.reshape(out_d, in_d // eff_gs) if allow_views else None
+        elif scales_np is not None and mins_np is not None:
+            sc_2d = mx.array(np.repeat(scales_np.reshape(out_d, in_d // gs), 2, axis=-1))
+            bi_2d = mx.array(np.repeat(mins_np.reshape(out_d, in_d // gs), 2, axis=-1))
+        elif allow_views:
+            sc_2d = mx.repeat(scales_mx.reshape(out_d, in_d // gs), 2, axis=-1)
+            bi_2d = mx.repeat(mins_mx.reshape(out_d, in_d // gs), 2, axis=-1)
+        else:
+            return None
+    except Exception:
+        return None
+    return (wq_u32, sc_2d, bi_2d, eff_gs, b_int)
+
+
+def _unpack_qmm_args(m_mat: MetalPackedMatrix) -> Optional[tuple[Any, Any, Any, int, int]]:
+    qa = m_mat.qmm_args
+    if qa is None:
+        return None
+    wq_u32, sc_2d, bi_2d, eff_gs, b_int = qa
+    if wq_u32 is not None and sc_2d is not None and bi_2d is not None:
+        return qa
+    import mlx.core as mx
+
+    out_d, in_d = int(m_mat.shape[0]), int(m_mat.shape[1])
+    if wq_u32 is None:
+        wq_u32 = m_mat.hi_packed.view(mx.uint32).reshape(out_d, (in_d * int(b_int)) // 32)
+    if sc_2d is None:
+        sc_2d = m_mat.scales.reshape(out_d, in_d // int(eff_gs))
+    if bi_2d is None:
+        bi_2d = m_mat.mins.reshape(out_d, in_d // int(eff_gs))
+    return (wq_u32, sc_2d, bi_2d, int(eff_gs), int(b_int))
+
+
 @dataclass(frozen=True)
 class MetalPackedMatrix:
     """Compact Metal GPU representation of ``PackedHadamardMatrix`` (~2.63-3.25 bpw)."""
@@ -1231,13 +1307,17 @@ class MetalPackedMatrix:
     hi_mask_u32: Any  # mx.array uint32
     prefix_hi: Any  # mx.array uint32
     signs: Any  # mx.array float32 (shared across experts via _METAL_SIGN_CACHE)
+    qmm_args: Optional[tuple[Any, Any, Any, int, int]] = None  # (wq_u32, sc_2d, bi_2d, eff_gs, bits_int)
 
     @property
     def nbytes(self) -> int:
-        # Mirror exact payload size (excluding shared cached sign vector)
+        # Mirror exact payload size (excluding shared cached sign vector and zero-copy uint32 views)
         total = int(self.scales.nbytes) + int(self.mins.nbytes) + int(self.hi_packed.nbytes)
         if self.bits == 2.5:
             total += int(self.lo_packed.nbytes) + int(self.hi_mask_u32.nbytes) + int(self.prefix_hi.nbytes)
+        if self.qmm_args is not None and int(self.qmm_args[3]) != int(self.group_size):
+            if self.qmm_args[1] is not None and self.qmm_args[2] is not None:
+                total += int(self.qmm_args[1].nbytes) + int(self.qmm_args[2].nbytes)
         return total
 
     @classmethod
@@ -1245,8 +1325,10 @@ class MetalPackedMatrix:
         import mlx.core as mx
 
         z_u8, z_u32 = _get_zero_buffers()
-        scales_mx = mx.array(p.scales.astype(np.float16, copy=False))
-        mins_mx = mx.array(p.mins.astype(np.float16, copy=False))
+        scales_np = p.scales.astype(np.float16, copy=False)
+        mins_np = p.mins.astype(np.float16, copy=False)
+        scales_mx = mx.array(scales_np)
+        mins_mx = mx.array(mins_np)
         hi_np = np.frombuffer(p.hi_packed, dtype=np.uint8)
         hi_mx = mx.array(hi_np) if hi_np.size > 0 else z_u8
 
@@ -1268,9 +1350,23 @@ class MetalPackedMatrix:
             mask_mx = z_u32
             pref_mx = z_u32
 
+        qmm_args = _build_qmm_args(
+            hi_mx,
+            scales_mx,
+            mins_mx,
+            p.shape,
+            p.bits,
+            p.group_size,
+            scales_np=scales_np,
+            mins_np=mins_np,
+        )
         signs_mx = _get_rht_signs_mlx(p.shape[1], p.seed)
         if sync:
-            mx.eval(scales_mx, mins_mx, hi_mx, lo_mx, mask_mx, pref_mx)
+            to_sync = [scales_mx, mins_mx, hi_mx, lo_mx, mask_mx, pref_mx]
+            if qmm_args is not None and int(qmm_args[3]) != int(p.group_size):
+                if qmm_args[1] is not None and qmm_args[2] is not None:
+                    to_sync.extend([qmm_args[1], qmm_args[2]])
+            mx.eval(*to_sync)
         return cls(
             shape=p.shape,
             bits=p.bits,
@@ -1285,6 +1381,7 @@ class MetalPackedMatrix:
             hi_mask_u32=mask_mx,
             prefix_hi=pref_mx,
             signs=signs_mx,
+            qmm_args=qmm_args,
         )
 
 
@@ -1420,7 +1517,19 @@ def forward_hadamard_linear_mlx(
 
     x_rot = x_flat if x_is_rotated else _apply_rht_mlx(x_flat, m_mat.signs, m_mat.block_dim)
 
-    if _use_metal_kernels() and 1 <= m_rows <= 8:
+    qmm_ok = _use_metal_kernels() and m_mat.qmm_args is not None and (m_rows > 8 or float(m_mat.bits) == 2.0)
+    if qmm_ok:
+        wq_u32, sc_2d, bi_2d, eff_gs, b_int = _unpack_qmm_args(m_mat)  # type: ignore[misc]
+        y_flat = mx.quantized_matmul(
+            x_rot,
+            wq_u32,
+            sc_2d,
+            bi_2d,
+            transpose=True,
+            group_size=eff_gs,
+            bits=b_int,
+        )
+    elif _use_metal_kernels() and 1 <= m_rows <= 8:
         bits_mode = _bits_mode_int(m_mat.bits)
         kernel = _get_moe_packed_gemv_kernel(bits_mode, m_mat.group_size, m_rows)
         sh = _get_metal_shape3(m_rows, out_dim, in_dim)
@@ -1499,11 +1608,28 @@ def forward_swiglu_mlx(
     x_flat = xw.reshape(-1, int(xw.shape[-1]))
     m_rows = int(x_flat.shape[0])
 
+    use_qmm_gu = (
+        _use_metal_kernels()
+        and gate_m.qmm_args is not None
+        and up_m.qmm_args is not None
+        and (m_rows > 8 or (float(gate_m.bits) == 2.0 and float(up_m.bits) == 2.0))
+    )
+    use_qmm_dn = (
+        _use_metal_kernels()
+        and down_m.qmm_args is not None
+        and (m_rows > 8 or float(down_m.bits) == 2.0)
+    )
+
     if gate_m.seed == up_m.seed and gate_m.block_dim == up_m.block_dim:
         x_rot = x_rot_shared if x_rot_shared is not None else _apply_rht_mlx(x_flat, gate_m.signs, gate_m.block_dim)
         if x_rot.dtype != work_dtype:
             x_rot = x_rot.astype(work_dtype)
-        if (
+        if use_qmm_gu:
+            wq_g, sc_g, bi_g, gs_g, b_g = _unpack_qmm_args(gate_m)  # type: ignore[misc]
+            wq_u, sc_u, bi_u, gs_u, b_u = _unpack_qmm_args(up_m)  # type: ignore[misc]
+            gate_out = mx.quantized_matmul(x_rot, wq_g, sc_g, bi_g, transpose=True, group_size=gs_g, bits=b_g)
+            up_out = mx.quantized_matmul(x_rot, wq_u, sc_u, bi_u, transpose=True, group_size=gs_u, bits=b_u)
+        elif (
             _use_metal_kernels()
             and 1 <= m_rows <= 8
             and gate_m.bits == up_m.bits
@@ -1546,7 +1672,10 @@ def forward_swiglu_mlx(
     ):
         _, swiglu_rht_raw = _get_structured_fast_fns()
         act_rot = swiglu_rht_raw(gate_out, up_out, down_m.signs, down_m.block_dim)
-        if m_rows == 1:
+        if use_qmm_dn:
+            wq_d, sc_d, bi_d, gs_d, b_d = _unpack_qmm_args(down_m)  # type: ignore[misc]
+            out_flat = mx.quantized_matmul(act_rot, wq_d, sc_d, bi_d, transpose=True, group_size=gs_d, bits=b_d)
+        elif m_rows == 1:
             out_dim_dn, in_dim_dn = down_m.shape
             sh_dn = _get_metal_shape3(1, out_dim_dn, in_dim_dn)
             k_dn = _get_moe_packed_gemv_kernel(_bits_mode_int(down_m.bits), down_m.group_size, 1)
@@ -2143,9 +2272,11 @@ class FermatMoEReader:
                     ppos = _PACKED_BIN_STRUCT.size
                     hi_bitmask = bytes(pmv[ppos : ppos + bm_len]) if bm_len > 0 else b""
                     ppos += bm_len
-                    scales_mx = mx.array(np.frombuffer(pmv[ppos : ppos + 2 * n_grp], dtype="<f2"))
+                    scales_np = np.frombuffer(pmv[ppos : ppos + 2 * n_grp], dtype="<f2")
+                    scales_mx = mx.array(scales_np)
                     ppos += 2 * n_grp
-                    mins_mx = mx.array(np.frombuffer(pmv[ppos : ppos + 2 * n_grp], dtype="<f2"))
+                    mins_np = np.frombuffer(pmv[ppos : ppos + 2 * n_grp], dtype="<f2")
+                    mins_mx = mx.array(mins_np)
                     ppos += 2 * n_grp
                     hi_mx = (
                         mx.array(np.frombuffer(pmv[ppos : ppos + hi_len], dtype=np.uint8))
@@ -2171,6 +2302,17 @@ class FermatMoEReader:
                         lo_mx = z_u8
                         mask_mx = z_u32
                         pref_mx = z_u32
+                    qmm_args = _build_qmm_args(
+                        hi_mx,
+                        scales_mx,
+                        mins_mx,
+                        (int(out_d), int(in_d)),
+                        bits_val,
+                        int(gs),
+                        scales_np=scales_np,
+                        mins_np=mins_np,
+                        allow_views=False,
+                    )
                     signs_mx = _get_rht_signs_mlx(in_d, seed_u32)
                     projs[name] = MetalPackedMatrix(
                         shape=(int(out_d), int(in_d)),
@@ -2186,6 +2328,7 @@ class FermatMoEReader:
                         hi_mask_u32=mask_mx,
                         prefix_hi=pref_mx,
                         signs=signs_mx,
+                        qmm_args=qmm_args,
                     )
                 if legacy_fallback:
                     payloads.append(deserialize_expert_payload(lyr, int(eid), rmv, unpack=False))
@@ -3426,13 +3569,21 @@ class StreamingSwitchGLU:
                 hot_outputs = {eid: forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0] for eid, pl in hot_map.items()}
                 if hot_outputs and (pending_single or span_futs) and hasattr(mx, "async_eval"):
                     mx.async_eval(*hot_outputs.values())
-                cold_map = (
-                    self.prefetcher.finish_cold_loads(pending_single, span_futs, claimed)
-                    if (pending_single or span_futs)
-                    else {}
-                )
-                for eid, pl in cold_map.items():
-                    hot_outputs[eid] = forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0]
+                if pending_single or span_futs:
+                    all_futs = list(pending_single.values()) + list(span_futs)
+                    try:
+                        for fut in as_completed(all_futs):
+                            res = fut.result()
+                            pls = res if isinstance(res, list) else [res]
+                            for raw_pl in pls:
+                                pl = self.prefetcher.cache.admit_or_prepare(raw_pl)
+                                eid_i = int(pl.expert_idx)
+                                hot_outputs[eid_i] = forward_swiglu_mlx(flat_x, pl, x_rot_shared=_shared_xrot(pl))[0]
+                    finally:
+                        if claimed:
+                            with self.prefetcher._lock:
+                                for key in claimed:
+                                    self.prefetcher._inflight.pop(key, None)
             if len(kept_slots) == self.top_k:
                 ys_1d = mx.stack([hot_outputs[eid] for eid in eids_1d], axis=0)
             else:

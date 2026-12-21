@@ -4,6 +4,22 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.15` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.15` replaces dequant-scratch `2-bit` MoE matmuls in existing `fermat.moe_stream` with zero-copy worker-thread `uint32` views for MLX native `mx.quantized_matmul` (`gs=128` bit-exact, `gs=256→128` `max_abs_diff=7.6e-6`) plus `as_completed` non-HC streaming — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `all_under_2_40_gb: true`, `max_peak = 2.2998 GB`)
+- **Zero-Copy `mx.quantized_matmul` Fast Path (`src/fermat/moe_stream.py`, `benchmarks/v2215_public_moe_compute_overlap_opt_results.json`):**
+  - **Isolated `64`-distinct `2-bit` kernel speedup:** `Qwen3.5` (`gs=128`, `0.0` `max_abs_diff`) **`51.68 → 19.32 ms` / `26.42 → 17.12 ms` (`2.68× / 1.54×` faster)**; `Qwen4` (`gs=256→128`, `7.6e-6`) **`29.10 → 11.23 ms` / `16.33 → 11.74 ms` (`2.59× / 1.39×` faster)**.
+  - **`1.2K` low-swap (`30/30` exact tokens):** `512 MB` **`6.28 → 7.27 tok/s` (`+15.8%`)** / **`6.55 → 7.22 tok/s` (`+10.2%`)**, **`-33 to -46 MB` peak (`2.043–2.050 GB`)**; `896 MB` opt-in **`7.78–8.37 tok/s` (`2.244–2.249 GB`)**.
+  - **Live HTTP `16K` (`Qwen3.5-RRD 512 MB`, `'846273'` HIT):** Cold **`2.1744 GB` (`-103 MB` vs `v2.2.14`)**, Turn-2 **`6.59 tok/s` (`+23.9%` vs `v2.2.14`'s `5.32`), `4,099.72 ms`, `1.9843 GB` (`-103 MB`)**. `896 MB` opt-in: `4K` **`6.40 tok/s` (`2.1999 GB`)**, `16K` **`2.0942 GB`**.
+  - **`Qwen4-35B` HC preserved:** `prefetch_hits=11,702`, `prefetch_wasted=0`, `max_peak=2.2964 GB`, `0.4 MB` post-close GPU.
+
+### Honest Boundaries
+- At `4K` `512 MB` (`hit_rate=0.181`, host swap `9.16 → 11.92 GB`), interleaved `n=3` A/B median was flat (`6.275 ± 0.277 → 6.292 ± 0.431 tok/s`, `+0.27%`, exact parity) because **`186 MB/tok ÷ ~2.7 GB/s` NVMe ceiling** (`70.31 ms/tok` `os.pread`) dominates over GPU compute when hit rate is low.
+
+---
+
 ## `v2.2.14` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.14` fixes a real performance defect inside existing `fermat.openai_server` (`_disable_non_hc_blind_prefetch`): non-Hyper-Connection MoE models (`Qwen3.5-35B-A3B`) previously ran blind next-layer prefetch guessing that wasted `~95%` of prefetches and nearly doubled NVMe read traffic — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
