@@ -17,6 +17,7 @@ import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -624,8 +625,36 @@ class FermatOpenAIEngine:
             "doc_cache": bool(self.config.doc_cache),
             "moe_streaming": bool(self._moe_handle is not None),
             "effective_prefill_chunk_size": self._effective_prefill_chunk_size(),
+            "memory_budget_summary": self._memory_budget_summary(),
             "stats": stats_snap,
         }
+
+    def _memory_budget_summary(self) -> str:
+        kv_label = "none" if not self._kv_enabled else str(self.config.kv_preset or f"kivi_{self.config.kv_bits}b")
+        moe_mb = float(self.config.moe_cache_mb) if self._moe_handle is not None else 0.0
+        return (
+            f"params={self._model_param_mb:.1f} MB, "
+            f"effective_chunk={self._effective_prefill_chunk_size()}, "
+            f"working_set={self._working_set_mb:.1f} MB, "
+            f"moe_cache={moe_mb:.0f} MB, "
+            f"kv_preset={kv_label}"
+        )
+
+    def _dynamic_prefill_cache_cap_mb(self, n_suffix_tokens: int) -> Optional[float]:
+        if float(self._working_set_mb) > 6000.0 and float(self.config.moe_cache_mb) > 1024.0:
+            return None
+        pinned_mb = (
+            float(getattr(self._moe_handle, "pinned_bytes", 0)) / float(1024**2)
+            if self._moe_handle is not None
+            else float(self._model_param_mb)
+        )
+        if pinned_mb <= 0.0:
+            return float(min(256.0, float(self.config.moe_cache_mb)))
+        n_total = len(self._cached_ids) + int(n_suffix_tokens)
+        kv_est_mb = min(320.0, float(n_total) * 0.032)
+        act_est_mb = 420.0 if int(n_suffix_tokens) >= 1024 else 256.0
+        headroom_mb = 2320.0 - pinned_mb - kv_est_mb - act_est_mb
+        return float(max(32.0, min(float(self.config.moe_cache_mb), 512.0, round(headroom_mb, 1))))
 
     def _effective_prefill_chunk_size(self) -> int:
         cfg_chunk = max(16, int(self.config.prefill_chunk_size))
@@ -866,7 +895,7 @@ class FermatOpenAIEngine:
                     attn_chunk,
                     4096 if (0.0 < float(self._working_set_mb) <= 6000.0 or float(self.config.moe_cache_mb) <= 1024.0) else 8192,
                 )
-                prefill_cap_mb: Optional[float] = 32.0 if float(self.config.moe_cache_mb) <= 1024.0 else None
+                prefill_cap_mb = self._dynamic_prefill_cache_cap_mb(len(suffix_ids))
                 try:
                     used_layer_major = bool(
                         prefill_moe_layer_major(
@@ -971,6 +1000,9 @@ class FermatOpenAIEngine:
             self._ready.set()
             return
         self._ready.set()
+        logging.getLogger("fermat.openai_server").info(
+            "FermatOpenAIEngine ready (%s)", self._memory_budget_summary()
+        )
 
         while not self._stop_event.is_set():
             job = self._jobs.get()
@@ -1294,6 +1326,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     "doc_cache": meta["doc_cache"],
                     "moe_streaming": meta["moe_streaming"],
                     "effective_prefill_chunk_size": meta["effective_prefill_chunk_size"],
+                    "memory_budget_summary": meta["memory_budget_summary"],
                     "stats": meta["stats"],
                 },
             )
@@ -1844,6 +1877,7 @@ def serve_openai(
     meta = server.engine.metadata()
 
     print(f"xFermat Open Runtime Server v{_runtime_version()} (100% on-device · zero telemetry)")
+    print(f"  Memory Budget       : {meta['memory_budget_summary']}")
     print(f"  Model               : {meta['id']} ({meta['compressed_layers']}/{meta['total_layers']} KIVI layers, preset={meta['kv_preset']})")
     print(f"  OpenAI Base URL     : {base_url}/v1   (Antigravity / Codex / Cursor / Open WebUI)")
     print(f"  Anthropic Base URL  : {base_url}      (Claude Code: ANTHROPIC_BASE_URL={base_url})")

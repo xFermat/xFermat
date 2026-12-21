@@ -4,6 +4,27 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.4` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.4` replaces the hardcoded `32.0 MB` MoE prefill cache cap with `_dynamic_prefill_cache_cap_mb` and adds a single-line `_memory_budget_summary` boot/health string inside existing `fermat.openai_server` (`xfermat serve`), plus verifies live `Qwen3-4B-4bit` `8K` serving (`ultra_1_85b` vs `balanced_3_16b`) — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, All MoE Trials `<= 2.3191 GB`)
+- **Dynamic MoE Prefill Cache Cap (`benchmarks/v224_public_warm_and_8k_results.json`):**
+  - Replaces hardcoded `32.0 MB` with `2320.0 - pinned_mb - kv_est_mb - act_est_mb` (clamped `[32.0, min(moe_cache_mb, 512.0)]`).
+  - **`Qwen3.5-35B-A3B-2.5bit-moe` (`896 MB` cache, `454.4 MB` prefill cap):** Warm-vs-cold eviction gap cut **`-61%`** (`+777 → +301`, `evictions 2,155 → 2,001`), **`+337` hits** (`+1.71%` hit rate), **`-405` sync loads**, peak **`2.2934 GB`**.
+  - **`Qwen4-35B-A3B-rrd-2.125bit-moe` (`512 MB` cache, `222.7 MB` `4K` / `95.8 MB` `8K` cap):** `8K` cold prefill **`95.91 tok/s`** (`+9.9%` vs `v2.2.3`), `8K` Turn-2 decode **`6.52 tok/s`** client (`6.47` server, **`+18.8%`** vs `5.49`), peak **`2.3162 GB`** (`4K` Turn-2 `6.24 tok/s`, peak `2.3191 GB` cold / `2.2247 GB` Turn-2).
+- **Dense `Qwen3-4B-4bit` `8K` Live HTTP Proof (`chunk=128` auto-cap, `36` KIVI layers):**
+  - **`ultra_1_85b` (`n=2`):** **`143.45 MB`** KIVI KV (`-89 MB` vs `balanced_3_16b`), cold **`16.10 tok/s`** (`70.42 tok/s` prefill, **`2.3345–2.3352 GB`**), Turn-2 **`1,675.58 ms`** (`12.78 tok/s`, **`2.3768–2.4263 GB`** — strictly `< 2.50 GB` across all trials).
+  - **`balanced_3_16b` (`n=2`):** `232.47 MB` KIVI KV, cold **`14.32 tok/s`** (`72.47 tok/s` prefill, `2.4216–2.4233 GB`), Turn-2 **`1,317.10 ms`** (`14.33 tok/s`, `2.4488 GB` / **`2.5141 GB`**).
+- **Startup Memory Budget Summary (`_memory_budget_summary`):**
+  - Logs and prints a single-line budget summary (`params`, `effective_chunk`, `working_set`, `moe_cache`, `kv_preset`) on boot and exposes it on `metadata()` / `GET /health`.
+
+### Honest Boundaries
+- **`Qwen3-4B` `8K` `balanced_3_16b` Turn-2 Trial 2 (`2.5141 GB`):** Exceeded `2.50 GB` by `+14.1 MB` under elevated swap (`9.8 → 11.2 GB`). Recommend `--kv-preset ultra_1_85b` for strict `< 2.50 GB` `8K+` dense `4B` serving until `v2.2.5` fixes Turn-2 peak retention.
+- **`Qwen3.5` Warm Cold-Pass Decode Variance:** `session2_warm` cold 4K decode dipped to `2.38 tok/s` (`3.26` cold session, `3.65` Turn-2 warm vs `3.89` Turn-2 cold) under host swap pressure; under investigation in `v2.2.5`.
+
+---
+
 ## `v2.2.3` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.3` hardens existing `fermat.openai_server` (`xfermat serve`) memory safety defaults for `8 GB` Macs (`dense 4B+ chunk=128` auto-cap, `MoE macro_chunk_size=4096`) and fixes split-token XML leakage in streaming `tool_use` SSE via `_ToolStreamFilter` — **with zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
