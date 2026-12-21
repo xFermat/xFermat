@@ -4,6 +4,25 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.3` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.3` hardens existing `fermat.openai_server` (`xfermat serve`) memory safety defaults for `8 GB` Macs (`dense 4B+ chunk=128` auto-cap, `MoE macro_chunk_size=4096`) and fixes split-token XML leakage in streaming `tool_use` SSE via `_ToolStreamFilter` — **with zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, Hardened Configs `<= 2.3334 GB < 2.50 GB`)
+- **Dense `4B+` `prefill_chunk_size=128` Auto-Cap (`benchmarks/v223_public_serve_hardening_results.json`):**
+  - **`mlx-community/Qwen3-4B-4bit` (`36` KIVI `balanced_3_16b` layers, auto-capped `512 → 128`):** **`-285 MB`** peak GPU vs `v2.2.0`'s `2.5988 GiB` swap spike → **`2.3138 GB`** peak (`4K` prefill **`150.87 tok/s`**, Turn-2 reuse **`686.58 ms`** = `39.7×`, **`20.97 tok/s`** decode, `119.83 MB` KIVI KV).
+- **`8 GB` MoE `macro_chunk_size=4096` Default (`Qwen4-35B-A3B-rrd-2.125bit-moe` `8K`):**
+  - Cuts `8K` peak GPU by **`-123.2 MB`** (`2.4143 → 2.2910 GB`) while improving prefill (`76.47 → 87.23 tok/s`) and decode (`5.23 → 5.49 tok/s`) due to lower host swap pressure.
+- **Leak-Free Streaming `tool_use` (`_ToolStreamFilter`):**
+  - Fixes raw `<tool_call>` / `<function=...>` XML leaking into OpenAI `/v1/chat/completions` SSE `delta.content` across split token boundaries (verified 1-char-per-token on both OpenAI & Anthropic SSE, preserving prose `<`).
+- **`Qwen3.5-35B` Restart Warm-Start Proof (`896 MB` cache):**
+  - Fresh restart auto-loaded **`716.8 MB`** hot experts (`+7.8%` prefill `85.06 → 91.68 tok/s`, `+3.3%` decode `3.32 → 3.43 tok/s`, `-4.8%` Turn-2 TTFT `906.9 → 863.3 ms`, `-224` sync loads, `2.2917 GB` peak).
+
+### Honest Boundaries
+- **`Qwen3.5` Warm-Start Prefill Evictions:** `prefill_cache_cap_mb=32.0` evicted ~700 warm entries before the 4K prefill pass (`evictions 1,378 → 2,155` despite `-224` sync loads and faster TTFT/decode); addressed next in `v2.2.4`.
+
+---
+
 ## `v2.2.2` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.2` removes shape-cache GPU pipeline stalls in `fermat.structured`, cuts wasted non-HC MoE prefetches by `-85%`, adds TinyLFU-lite admission + persistent hot-expert warm-start in `fermat.moe_stream`, adds `xfermat --version`/`-V` + `serve` pre-flight validation in `fermat.cli`, and ships the rewritten plain-English Apache-2.0 `README.md` + `docs/PUBLIC_MODEL_ARCHIVE_GUIDE.md` — **with zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).

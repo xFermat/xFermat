@@ -42,6 +42,92 @@ _TOOL_XML_FN_RE = re.compile(
     re.DOTALL,
 )
 _TOOL_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.DOTALL)
+_TOOL_OPEN_TAGS = ("<tool_call", "<function=")
+_TOOL_CLOSE_TAGS = ("</tool_call>", "</function>")
+
+
+class _ToolStreamFilter:
+    """Suppress raw `<tool_call>` / `<function=...>` XML across arbitrarily split SSE token boundaries."""
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_tag: Optional[str] = None  # "tool_call" | "function" | None
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            if self._in_tag is not None:
+                close_tok = "</tool_call>" if self._in_tag == "tool_call" else "</function>"
+                end_idx = self._buf.find(close_tok)
+                if end_idx == -1:
+                    # Wait for closing tag; retain only tail if partial closer is split.
+                    return "".join(out)
+                self._buf = self._buf[end_idx + len(close_tok) :]
+                self._in_tag = None
+                continue
+
+            lt_idx = self._buf.find("<")
+            if lt_idx == -1:
+                out.append(self._buf)
+                self._buf = ""
+                break
+            if lt_idx > 0:
+                out.append(self._buf[:lt_idx])
+                self._buf = self._buf[lt_idx:]
+
+            matched_open: Optional[str] = None
+            could_prefix = False
+            for tag in _TOOL_OPEN_TAGS:
+                if self._buf.startswith(tag):
+                    matched_open = tag
+                    break
+                if tag.startswith(self._buf):
+                    could_prefix = True
+            if matched_open is not None:
+                self._in_tag = "tool_call" if matched_open == "<tool_call" else "function"
+                self._buf = self._buf[len(matched_open) :]
+                continue
+            if could_prefix:
+                # Hold incomplete `<`, `<t`, `<tool_`, `<func`, etc. until next delta arrives.
+                break
+            # Regular prose '<' (e.g. "a < b" or "<b>") — emit immediately.
+            out.append(self._buf[0])
+            self._buf = self._buf[1:]
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_tag is not None:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
+
+
+def _estimate_model_param_mb(model: Any) -> float:
+    if model is None or not hasattr(model, "parameters") or not callable(model.parameters):
+        return 0.0
+    try:
+        from mlx.utils import tree_flatten
+
+        total_bytes = sum(int(getattr(v, "nbytes", 0)) for _, v in tree_flatten(model.parameters()))
+        return round(float(total_bytes) / float(1024**2), 2)
+    except Exception:
+        return 0.0
+
+
+def _metal_working_set_mb() -> float:
+    try:
+        import mlx.core as mx
+
+        info = mx.device_info() if hasattr(mx, "device_info") else {}
+        ws = int(info.get("max_recommended_working_set_size") or 0)
+        return round(float(ws) / float(1024**2), 1)
+    except Exception:
+        return 0.0
 
 
 def _resolve_moe_bundle(
@@ -456,6 +542,8 @@ class FermatOpenAIEngine:
         self._eos_ids: set[int] = set()
         self._plugin_report: Any = None
         self._moe_handle: Any = None
+        self._model_param_mb: float = 0.0
+        self._working_set_mb: float = _metal_working_set_mb()
         self._kv_enabled: bool = not (config.kv_preset in (None, "", "none") or int(config.kv_bits) == 0)
 
         self._prompt_cache: Any = None
@@ -535,8 +623,21 @@ class FermatOpenAIEngine:
             "prefix_cache": True,
             "doc_cache": bool(self.config.doc_cache),
             "moe_streaming": bool(self._moe_handle is not None),
+            "effective_prefill_chunk_size": self._effective_prefill_chunk_size(),
             "stats": stats_snap,
         }
+
+    def _effective_prefill_chunk_size(self) -> int:
+        cfg_chunk = max(16, int(self.config.prefill_chunk_size))
+        if (
+            self._moe_handle is None
+            and cfg_chunk > 128
+            and 0.0 < float(self._working_set_mb) <= 6000.0
+            and float(self._model_param_mb) >= 1500.0
+        ):
+            # Auto-cap dense 4B+ models on 8 GB Unified Memory Macs to prevent >2.5 GB prefill spikes.
+            return 128
+        return cfg_chunk
 
     def close(self) -> None:
         if not self._stop_event.is_set():
@@ -759,9 +860,12 @@ class FermatOpenAIEngine:
             ):
                 from fermat.moe_stream import prefill_moe_layer_major
 
-                cfg_chunk = max(16, int(self.config.prefill_chunk_size))
+                cfg_chunk = self._effective_prefill_chunk_size()
                 attn_chunk = min(cfg_chunk, 256, max(16, len(head) - 1)) if len(head) > 16 else max(1, len(head) - 1)
-                macro_chunk = max(attn_chunk, 8192)
+                macro_chunk = max(
+                    attn_chunk,
+                    4096 if (0.0 < float(self._working_set_mb) <= 6000.0 or float(self.config.moe_cache_mb) <= 1024.0) else 8192,
+                )
                 prefill_cap_mb: Optional[float] = 32.0 if float(self.config.moe_cache_mb) <= 1024.0 else None
                 try:
                     used_layer_major = bool(
@@ -792,7 +896,7 @@ class FermatOpenAIEngine:
                         self.model,
                         arr,
                         cache=self._prompt_cache,
-                        chunk_size=max(16, int(self.config.prefill_chunk_size)),
+                        chunk_size=self._effective_prefill_chunk_size(),
                     )
                     self._prompt_cache = next_cache
                 except Exception:
@@ -852,6 +956,7 @@ class FermatOpenAIEngine:
             self.model, self.tokenizer = self._load_model_and_tokenizer()
             if self._injected_model is None and hasattr(self.model, "parameters") and callable(self.model.parameters):
                 mx.eval(self.model.parameters())
+            self._model_param_mb = _estimate_model_param_mb(self.model)
             self._eos_ids = _extract_eos_ids(self.tokenizer)
             if self._moe_handle is not None and getattr(self._moe_handle, "kv_report", None) is not None:
                 self._plugin_report = self._moe_handle.kv_report
@@ -1188,6 +1293,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     "prefix_cache": True,
                     "doc_cache": meta["doc_cache"],
                     "moe_streaming": meta["moe_streaming"],
+                    "effective_prefill_chunk_size": meta["effective_prefill_chunk_size"],
                     "stats": meta["stats"],
                 },
             )
@@ -1352,6 +1458,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                 )
             )
             done_meta = None
+            tool_filter = _ToolStreamFilter() if tools else None
             for kind, payload in self.server.engine.stream(
                 prompt,
                 max_tokens=max_tokens,
@@ -1360,6 +1467,25 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                 stop=stop,
             ):
                 if kind == "delta":
+                    out_piece = tool_filter.feed(str(payload)) if tool_filter is not None else payload
+                    if out_piece:
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{"index": 0, "delta": {"content": out_piece}, "finish_reason": None}],
+                                }
+                            )
+                        )
+                elif kind == "done":
+                    done_meta = payload
+
+            if tool_filter is not None:
+                rem = tool_filter.flush()
+                if rem:
                     self._write_sse(
                         json.dumps(
                             {
@@ -1367,12 +1493,10 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_id,
-                                "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
+                                "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": None}],
                             }
                         )
                     )
-                elif kind == "done":
-                    done_meta = payload
 
             if done_meta is not None:
                 _, tool_calls = _parse_tool_calls(str(done_meta["text"])) if tools else ("", [])
