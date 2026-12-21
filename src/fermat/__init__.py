@@ -1,4 +1,4 @@
-"""xFermat Open Runtime (`v2.2.12`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
+"""xFermat Open Runtime (`v2.2.13`): Apple Silicon Metal Kernels, KIVI KV Cache & Safetensors Inference.
 
 Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE): free for personal,
 academic, and internal corporate evaluation and use.
@@ -146,7 +146,7 @@ from fermat.structured import (
 )
 from fermat.ternary import OzakiHadamardTernaryLinear
 
-__version__ = "2.2.12"
+__version__ = "2.2.13"
 
 __all__ = [
     "CRTModularGEMM",

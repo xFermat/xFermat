@@ -4,6 +4,21 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.13` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.13` fixes a deterministic EOS test flake in `tests/test_openai_server.py`, empirically calibrates the `8 GB` `moe_cache_mb` default (confirming `512 MB` optimal vs `896`/`1024`/`1152 MB`), and proves zero-pickle `48K` `--doc-cache` cold-process restart (`398.58×` faster!) on `Qwen3.5-35B-A3B-rrd-2.125bit-moe` (`benchmarks/v2213_public_qwen35_rrd_cache_tuning_and_48k_restart_results.json`) — **with zero runtime API changes and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, Zero Pickle)
+- **`48K` (`48,093` tok) Zero-Pickle `--doc-cache` Cold-Process Restart (`ultra_1_85b`, `cap <= 128 MB`, `all_48k_restart_under_2_45_gb: true`):**
+  - **Session 1 cold `48K` (`50%`, `'904217'`):** **HIT**, `89.02 tok/s` (`540,451.26 ms` / `9.01 min`), `2.69 tok/s`, `209.549 MB` KV, **`2.4097 GB` peak**, saved **`1` `.safetensors` (`210.42 MB`, `0` `.pkl`)**. Post-`close()` active GPU: **`0.4 MB`**.
+  - **Session 2 full restart `48K`:** **`doc_cache_hit=True` (`cached=48,089`)**, **`1,355.93 ms` (`398.58×` faster!)**, `2.57 tok/s`, `209.549 MB` KV, **`1.9021 GB` peak**, `'904217'` **HIT**.
+- **`8 GB` `moe_cache_mb` Sweet-Spot Calibration (`512`–`1408 MB`):**
+  - **`512 MB` (kept default):** `164.57 ± 15.02 tok/s` prefill, **`3.925 ± 0.765` cold / `4.290 ± 0.300` T2 tok/s**, `5,252.8 ± 34.1 ms` T2 TTFT, **`2.2605 GB` peak** (`408.8 MB` implied scratch vs `420.0 MB` configured).
+  - `896 MB` raised hit rate (`0.1563 → 0.2133`) and cut SSD read `-5.0%` at `2.3031 GB`, but slowed prefill (`151.0 tok/s`) and T2 TTFT (`5,913.9 ms`); `1024 MB` swap-regressed (`3.28 / 3.87 tok/s`); `1152 MB` hit `2.5175 GB` and was aborted (`1408 MB` skipped).
+- **Deterministic Test Fix (`tests/test_openai_server.py`):** Seeded `mx.random.seed(42)` + sentinel `eos_token_id = 64` eliminates intermittent random-init EOS on token 1 (`5/5` consecutive passes).
+
+---
+
 ## `v2.2.12` — 2026-12-21
 
 **SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.12` adds reproducible live `35B` MoE end-to-end verification and `48K` `< 2.45 GB` benchmark proof (`benchmarks/v2212_public_qwen35_rrd_agent_and_48k_results.json`) for the `>= 40K` prefill cache cap tightened in `v2.2.11` and the coding-agent wire protocol fixed in `v2.2.10` — **with zero code changes, zero new public APIs, and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
