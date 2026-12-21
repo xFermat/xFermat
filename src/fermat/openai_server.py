@@ -18,6 +18,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import queue
 import re
 import signal
@@ -36,6 +37,85 @@ __all__ = [
 ]
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_TOOL_XML_FN_RE = re.compile(
+    r"(?:<tool_call>\s*)?<function=([^>\s]+)>(.*?)</function>(?:\s*</tool_call>)?",
+    re.DOTALL,
+)
+_TOOL_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.DOTALL)
+
+
+def _resolve_moe_bundle(
+    model_ref: str,
+    explicit_archive: Optional[str],
+) -> tuple[str, Optional[str], dict[str, Any]]:
+    """Resolve a ``.fermat-moe`` bundle dir (via ``moe_streaming_config.json``) or auto-detect archive."""
+    model_path = Path(model_ref)
+    if model_path.is_dir():
+        cfg_path = model_path / "moe_streaming_config.json"
+        if cfg_path.is_file() and not (model_path / "config.json").is_file():
+            try:
+                loaded_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                moe_cfg: dict[str, Any] = loaded_cfg if isinstance(loaded_cfg, dict) else {}
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"Failed to read {cfg_path}: {exc}") from exc
+            if explicit_archive:
+                arch_p = Path(explicit_archive).expanduser()
+            else:
+                arch_name = str(moe_cfg.get("archive_file") or "experts.fermat-moe").strip()
+                if not arch_name or "/" in arch_name or "\\" in arch_name or arch_name in (".", ".."):
+                    raise ValueError(f"Invalid archive_file in moe_streaming_config.json: {arch_name!r}")
+                raw_arch = model_path / arch_name
+                if raw_arch.is_symlink() or not raw_arch.is_file():
+                    raise FileNotFoundError(f".fermat-moe archive not found: {raw_arch}")
+                arch_p = raw_arch.resolve()
+            src_raw = str(moe_cfg.get("source_model_dir") or "").strip()
+            if not src_raw:
+                raise ValueError(f"{cfg_path} missing source_model_dir")
+            raw_src = Path(src_raw).expanduser()
+            if not raw_src.is_dir() or not (raw_src / "config.json").is_file():
+                raise FileNotFoundError(f"MoE source model directory with config.json not found: {raw_src}")
+            return str(raw_src.resolve()), str(arch_p), moe_cfg
+        if not explicit_archive:
+            default_arch = model_path / "experts.fermat-moe"
+            if default_arch.is_file():
+                return model_ref, str(default_arch), {}
+            found_archives = sorted(model_path.glob("*.fermat-moe"))
+            if found_archives:
+                return model_ref, str(found_archives[0]), {}
+    return model_ref, explicit_archive, {}
+
+
+def _materialize_prompt_cache(cache: Any) -> None:
+    if not isinstance(cache, list):
+        return
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return
+    to_eval: list[Any] = []
+    for entry in cache:
+        if entry is None:
+            continue
+        state = getattr(entry, "state", None)
+        if state is not None:
+            if isinstance(state, (list, tuple)):
+                to_eval.extend(x for x in state if x is not None)
+            else:
+                to_eval.append(state)
+            continue
+        caches = getattr(entry, "caches", None)
+        if isinstance(caches, (list, tuple)):
+            for sub in caches:
+                sub_state = getattr(sub, "state", None)
+                if isinstance(sub_state, (list, tuple)):
+                    to_eval.extend(x for x in sub_state if x is not None)
+                elif sub_state is not None:
+                    to_eval.append(sub_state)
+    if to_eval:
+        try:
+            mx.eval(*to_eval)
+        except Exception:
+            pass
 
 
 def _runtime_version() -> str:
@@ -44,7 +124,7 @@ def _runtime_version() -> str:
 
         return str(__version__)
     except Exception:
-        return "2.1.0"
+        return "2.2.0"
 
 
 def _extract_text_content(content: Any) -> str:
@@ -64,6 +144,14 @@ def _extract_text_content(content: Any) -> str:
                     parts.append(str(item.get("text", item.get("content", ""))))
                 elif kind == "tool_result":
                     parts.append(_extract_text_content(item.get("content", "")))
+                elif kind == "tool_use":
+                    name = str(item.get("name", ""))
+                    if name:
+                        parts.append(
+                            "<tool_call>"
+                            + json.dumps({"name": name, "arguments": item.get("input", {})}, ensure_ascii=False)
+                            + "</tool_call>"
+                        )
         return "\n".join(p for p in parts if p)
     if isinstance(content, Mapping):
         if "text" in content:
@@ -84,12 +172,10 @@ def _normalize_stop(stop: Any) -> list[str]:
 
 
 def _parse_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """Extract ``<tool_call>{...}</tool_call>`` JSON payloads into OpenAI tool_calls format."""
-    matches = list(_TOOL_CALL_RE.finditer(text))
-    if not matches:
-        return text, []
+    """Extract JSON ``<tool_call>{...}</tool_call>`` or Qwen XML ``<function=name>...</function>`` tool calls."""
     calls: list[dict[str, Any]] = []
-    for match in matches:
+    json_matches = list(_TOOL_CALL_RE.finditer(text))
+    for match in json_matches:
         try:
             payload = json.loads(match.group(1))
         except json.JSONDecodeError:
@@ -108,10 +194,72 @@ def _parse_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
                 },
             }
         )
+    if calls:
+        cleaned = _TOOL_CALL_RE.sub("", text).strip()
+        return cleaned, calls
+
+    xml_matches = list(_TOOL_XML_FN_RE.finditer(text))
+    if not xml_matches:
+        return text, []
+    for match in xml_matches:
+        fn_name = match.group(1).strip()
+        if not fn_name:
+            continue
+        body_xml = match.group(2)
+        params: dict[str, Any] = {}
+        for pm in _TOOL_XML_PARAM_RE.finditer(body_xml):
+            pkey = pm.group(1).strip()
+            pval_raw = pm.group(2).strip()
+            if not pkey:
+                continue
+            try:
+                params[pkey] = json.loads(pval_raw)
+            except (json.JSONDecodeError, ValueError):
+                params[pkey] = pval_raw
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": json.dumps(params, ensure_ascii=False),
+                },
+            }
+        )
     if not calls:
         return text, []
-    cleaned = _TOOL_CALL_RE.sub("", text).strip()
+    cleaned = _TOOL_XML_FN_RE.sub("", text).strip()
     return cleaned, calls
+
+
+def _openai_calls_to_anthropic_blocks(calls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI-formatted tool calls into Anthropic ``tool_use`` content blocks."""
+    blocks: list[dict[str, Any]] = []
+    for c in calls:
+        fn = c.get("function") if isinstance(c, Mapping) else None
+        if not isinstance(fn, Mapping):
+            continue
+        raw_args = fn.get("arguments", "{}")
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                parsed = {"raw": raw_args}
+        elif isinstance(raw_args, Mapping):
+            parsed = dict(raw_args)
+        else:
+            parsed = {}
+        raw_id = str(c.get("id") or f"toolu_{uuid.uuid4().hex[:12]}")
+        tool_id = raw_id.replace("call_", "toolu_", 1) if raw_id.startswith("call_") else raw_id
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": tool_id,
+                "name": str(fn.get("name", "")),
+                "input": parsed if isinstance(parsed, dict) else {"value": parsed},
+            }
+        )
+    return blocks
 
 
 def _format_tools_instruction(tools: Sequence[Mapping[str, Any]]) -> str:
@@ -147,15 +295,25 @@ def _format_chat_prompt(
     messages: Sequence[Mapping[str, Any]],
     *,
     tools: Optional[Sequence[Mapping[str, Any]]] = None,
+    chat_template_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Apply tokenizer chat template cleanly with graceful fallback for plain/custom tokenizers."""
     normalized: list[dict[str, Any]] = []
     for msg in messages:
         role = str(msg.get("role", "user") or "user")
+        content_text = _extract_text_content(msg.get("content", ""))
         entry: dict[str, Any] = {
             "role": role,
-            "content": _extract_text_content(msg.get("content", "")),
+            "content": content_text,
         }
+        if msg.get("reasoning_content") is not None:
+            entry["reasoning_content"] = str(msg["reasoning_content"])
+        elif role == "assistant" and "</think>" in content_text:
+            thought_part, answer_part = content_text.split("</think>", 1)
+            if thought_part.startswith("<think>"):
+                thought_part = thought_part[len("<think>") :]
+            entry["reasoning_content"] = thought_part
+            entry["content"] = answer_part
         if msg.get("name"):
             entry["name"] = str(msg["name"])
         if msg.get("tool_call_id"):
@@ -164,31 +322,37 @@ def _format_chat_prompt(
             entry["tool_calls"] = list(msg["tool_calls"])
         normalized.append(entry)
 
+    tpl_kw: dict[str, Any] = dict(chat_template_kwargs) if isinstance(chat_template_kwargs, Mapping) else {}
     apply_fn = getattr(tokenizer, "apply_chat_template", None)
     if callable(apply_fn):
         if tools:
+            for extra in (tpl_kw, {}):
+                try:
+                    out = apply_fn(
+                        normalized,
+                        tools=list(tools),
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        **extra,
+                    )
+                    if isinstance(out, str):
+                        return out
+                except Exception:
+                    if not extra:
+                        break
+        enriched = normalized
+        if tools:
+            tool_note = _format_tools_instruction(tools)
+            if tool_note:
+                enriched = [{"role": "system", "content": tool_note}, *normalized]
+        for extra in (tpl_kw, {}):
             try:
-                out = apply_fn(
-                    normalized,
-                    tools=list(tools),
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
+                out = apply_fn(enriched, tokenize=False, add_generation_prompt=True, **extra)
                 if isinstance(out, str):
                     return out
             except Exception:
-                pass
-        try:
-            enriched = normalized
-            if tools:
-                tool_note = _format_tools_instruction(tools)
-                if tool_note:
-                    enriched = [{"role": "system", "content": tool_note}, *normalized]
-            out = apply_fn(enriched, tokenize=False, add_generation_prompt=True)
-            if isinstance(out, str):
-                return out
-        except Exception:
-            pass
+                if not extra:
+                    break
 
     lines: list[str] = []
     if tools:
@@ -252,6 +416,8 @@ class ServerConfig:
     served_model_name: Optional[str] = None
     default_max_tokens: int = 512
     wrap_linear: bool = False
+    moe_archive: Optional[str] = None
+    moe_cache_mb: float = 512.0
 
 
 @dataclass
@@ -289,6 +455,7 @@ class FermatOpenAIEngine:
         self.tokenizer: Any = None
         self._eos_ids: set[int] = set()
         self._plugin_report: Any = None
+        self._moe_handle: Any = None
         self._kv_enabled: bool = not (config.kv_preset in (None, "", "none") or int(config.kv_bits) == 0)
 
         self._prompt_cache: Any = None
@@ -311,6 +478,7 @@ class FermatOpenAIEngine:
             "requests": 0,
             "prefix_hits": 0,
             "doc_cache_hits": 0,
+            "layer_major_prefills": 0,
             "total_prompt_tokens": 0,
             "total_cached_tokens": 0,
             "total_completion_tokens": 0,
@@ -338,6 +506,21 @@ class FermatOpenAIEngine:
         with self._lock:
             stats_snap = dict(self.stats)
         report = self._plugin_report
+        is_report_dict = isinstance(report, Mapping)
+        compressed_layers = 0 if is_report_dict else (int(getattr(report, "n_fermat_kv", 0)) if report is not None else 0)
+        total_layers = (
+            int(report.get("layers", 0))
+            if is_report_dict
+            else (int(getattr(report, "n_layers", 0)) if report is not None else 0)
+        )
+        arch = (
+            str(report.get("mode", "unknown"))
+            if is_report_dict
+            else (str(getattr(report, "architecture", "unknown")) if report is not None else "unknown")
+        )
+        fused_decode = False if is_report_dict else any(
+            bool(getattr(lp, "fused_decode", False)) for lp in (getattr(report, "layers", None) or [])
+        )
         return {
             "id": self.served_model_id,
             "source_model": self.config.model,
@@ -345,12 +528,13 @@ class FermatOpenAIEngine:
             "kv_enabled": self._kv_enabled,
             "kv_preset": None if not self._kv_enabled else self.config.kv_preset,
             "kv_bits": int(self.config.kv_bits),
-            "compressed_layers": int(getattr(report, "n_fermat_kv", 0)) if report is not None else 0,
-            "total_layers": int(getattr(report, "n_layers", 0)) if report is not None else 0,
-            "architecture": str(getattr(report, "architecture", "unknown")) if report is not None else "unknown",
-            "fused_decode": any(bool(getattr(lp, "fused_decode", False)) for lp in (getattr(report, "layers", None) or [])),
+            "compressed_layers": compressed_layers,
+            "total_layers": total_layers,
+            "architecture": arch,
+            "fused_decode": fused_decode,
             "prefix_cache": True,
             "doc_cache": bool(self.config.doc_cache),
+            "moe_streaming": bool(self._moe_handle is not None),
             "stats": stats_snap,
         }
 
@@ -359,12 +543,50 @@ class FermatOpenAIEngine:
             self._stop_event.set()
             self._jobs.put(None)
             self._worker.join(timeout=5.0)
+        if self._moe_handle is not None:
+            close_fn = getattr(self._moe_handle, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._moe_handle = None
 
     def _load_model_and_tokenizer(self) -> tuple[Any, Any]:
         if self._injected_model is not None and self._injected_tokenizer is not None:
             model = self._injected_model
             tokenizer = self._injected_tokenizer
         else:
+            moe_model_ref, resolved_archive, moe_cfg = _resolve_moe_bundle(
+                self.config.model,
+                self.config.moe_archive,
+            )
+            if resolved_archive:
+                from fermat.moe_stream import convert_and_attach_moe_streaming
+
+                moe_kw: dict[str, Any] = {
+                    "archive_path": resolved_archive,
+                    "max_expert_cache_mb": float(self.config.moe_cache_mb),
+                    "kv_preset": (self.config.kv_preset if self._kv_enabled else None),
+                    "kv_bits": (int(self.config.kv_bits) if self._kv_enabled else None),
+                    "prefetch_ahead": True,
+                    "admission_policy": "freq",
+                    "prewarm_hot": True,
+                    "verify_crc": False,
+                    "decode_page_cache": False,
+                    "nocache": True,
+                }
+                if moe_cfg.get("bits") is not None:
+                    moe_kw["bits"] = float(moe_cfg["bits"])
+                if moe_cfg.get("group_size") is not None:
+                    moe_kw["group_size"] = int(moe_cfg["group_size"])
+                handle = convert_and_attach_moe_streaming(moe_model_ref, **moe_kw)
+                hooks_fn = getattr(handle, "set_runtime_hooks", None)
+                if callable(hooks_fn):
+                    hooks_fn(last_token_logits_only=True, hot_only_mode=False)
+                self._moe_handle = handle
+                return handle.model, handle.tokenizer
+
             from fermat.persistence import load_compressed_model
 
             try:
@@ -388,6 +610,12 @@ class FermatOpenAIEngine:
 
     def _build_fresh_cache(self) -> tuple[Any, Any]:
         model = self.model
+        if self._moe_handle is not None and hasattr(model, "make_cache") and callable(model.make_cache):
+            native_cache = model.make_cache()
+            if bool(native_cache) and any(type(c).__name__ == "CacheList" for c in native_cache):
+                return list(native_cache), {"mode": "native_cachelist", "layers": len(native_cache)}
+            if not self._kv_enabled:
+                return list(native_cache), None
         if not self._kv_enabled:
             if hasattr(model, "make_cache") and callable(model.make_cache):
                 return model.make_cache(), None
@@ -513,25 +741,63 @@ class FermatOpenAIEngine:
             return logits
         return self.model(tokens_arr, cache=self._prompt_cache)
 
-    def _prefill_suffix(self, suffix_ids: list[int]) -> Any:
+    def _prefill_suffix(
+        self,
+        suffix_ids: list[int],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[Any, bool]:
         import mlx.core as mx
 
+        used_layer_major = False
         if len(suffix_ids) > 1:
             head = suffix_ids[:-1]
-            arr = mx.array(head, dtype=mx.int32)[None, :]
-            try:
-                from fermat.kv_quant import chunked_prefill_with_cache
+            if (
+                self._moe_handle is not None
+                and len(suffix_ids) >= 32
+                and self._prompt_cache is not None
+            ):
+                from fermat.moe_stream import prefill_moe_layer_major
 
-                _, next_cache = chunked_prefill_with_cache(
-                    self.model,
-                    arr,
-                    cache=self._prompt_cache,
-                    chunk_size=max(16, int(self.config.prefill_chunk_size)),
-                )
-                self._prompt_cache = next_cache
-            except Exception:
-                out = self._forward_model(arr)
-                mx.eval(out)
+                cfg_chunk = max(16, int(self.config.prefill_chunk_size))
+                attn_chunk = min(cfg_chunk, 256, max(16, len(head) - 1)) if len(head) > 16 else max(1, len(head) - 1)
+                macro_chunk = max(attn_chunk, 8192)
+                prefill_cap_mb: Optional[float] = 32.0 if float(self.config.moe_cache_mb) <= 768.0 else None
+                try:
+                    used_layer_major = bool(
+                        prefill_moe_layer_major(
+                            self.model,
+                            head,
+                            self._prompt_cache,
+                            attn_chunk_size=attn_chunk,
+                            macro_chunk_size=macro_chunk,
+                            prefill_cache_cap_mb=prefill_cap_mb,
+                            cancel_event=cancel_event,
+                        )
+                    )
+                    if used_layer_major:
+                        _materialize_prompt_cache(self._prompt_cache)
+                except Exception as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise
+                    if type(exc).__name__ == "MoEStreamingCancelled":
+                        raise
+                    used_layer_major = False
+            if not used_layer_major:
+                arr = mx.array(head, dtype=mx.int32)[None, :]
+                try:
+                    from fermat.kv_quant import chunked_prefill_with_cache
+
+                    _, next_cache = chunked_prefill_with_cache(
+                        self.model,
+                        arr,
+                        cache=self._prompt_cache,
+                        chunk_size=max(16, int(self.config.prefill_chunk_size)),
+                    )
+                    self._prompt_cache = next_cache
+                except Exception:
+                    out = self._forward_model(arr)
+                    mx.eval(out)
             self._cached_ids.extend(head)
             if self.config.doc_cache and len(self._cached_ids) >= 256:
                 self._save_doc_cache(self._cached_ids, self._prompt_cache)
@@ -540,7 +806,7 @@ class FermatOpenAIEngine:
         logits = self._forward_model(last_arr)
         mx.eval(logits)
         self._cached_ids.append(suffix_ids[-1])
-        return logits
+        return logits, used_layer_major
 
     def _sample_next(self, logits: Any, *, temperature: float, top_p: float) -> int:
         import mlx.core as mx
@@ -587,9 +853,14 @@ class FermatOpenAIEngine:
             if self._injected_model is None and hasattr(self.model, "parameters") and callable(self.model.parameters):
                 mx.eval(self.model.parameters())
             self._eos_ids = _extract_eos_ids(self.tokenizer)
-            _, report = self._build_fresh_cache()
-            self._plugin_report = report
-            self._prompt_cache = None
+            if self._moe_handle is not None and getattr(self._moe_handle, "kv_report", None) is not None:
+                self._plugin_report = self._moe_handle.kv_report
+                self._prompt_cache = getattr(self._moe_handle, "kv_cache", None)
+                self._cached_ids = []
+            else:
+                _, report = self._build_fresh_cache()
+                self._plugin_report = report
+                self._prompt_cache = None
         except BaseException as exc:
             self._init_error = exc
             self._ready.set()
@@ -611,98 +882,108 @@ class FermatOpenAIEngine:
         if hasattr(mx, "reset_peak_memory"):
             mx.reset_peak_memory()
 
-        prompt_ids = _encode_text(self.tokenizer, job.prompt)
-        if not prompt_ids:
-            prompt_ids = [0]
+        hooks_fn = getattr(self._moe_handle, "set_runtime_hooks", None) if self._moe_handle is not None else None
+        if callable(hooks_fn):
+            hooks_fn(cancel_event=job.cancel_event, last_token_logits_only=True, hot_only_mode=False)
 
-        t0 = time.perf_counter()
-        suffix_ids, cached_tokens, prefix_hit, doc_hit = self._prepare_cache_for_prompt(prompt_ids)
-        logits = self._prefill_suffix(suffix_ids)
-        prefill_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            prompt_ids = _encode_text(self.tokenizer, job.prompt)
+            if not prompt_ids:
+                prompt_ids = [0]
 
-        max_tokens = max(1, int(job.max_tokens))
-        stop_seqs = job.stop
-        max_stop_len = max((len(s) for s in stop_seqs), default=0)
+            t0 = time.perf_counter()
+            suffix_ids, cached_tokens, prefix_hit, doc_hit = self._prepare_cache_for_prompt(prompt_ids)
+            logits, used_layer_major = self._prefill_suffix(suffix_ids, cancel_event=job.cancel_event)
+            prefill_ms = (time.perf_counter() - t0) * 1000.0
 
-        generated_ids: list[int] = []
-        raw_text = ""
-        emitted_len = 0
-        finish_reason = "length"
-        t_dec_start = time.perf_counter()
+            max_tokens = max(1, int(job.max_tokens))
+            stop_seqs = job.stop
+            max_stop_len = max((len(s) for s in stop_seqs), default=0)
 
-        for step in range(max_tokens):
-            if job.cancel_event.is_set() or self._stop_event.is_set():
-                finish_reason = "stop"
-                break
+            generated_ids: list[int] = []
+            raw_text = ""
+            emitted_len = 0
+            finish_reason = "length"
+            t_dec_start = time.perf_counter()
 
-            next_id = self._sample_next(
-                logits,
-                temperature=job.temperature,
-                top_p=job.top_p,
-            )
-            if next_id in self._eos_ids:
-                finish_reason = "stop"
-                break
-
-            generated_ids.append(next_id)
-            decoded = _decode_ids(self.tokenizer, generated_ids)
-            if "\ufffd" in decoded[emitted_len:]:
-                # Hold incomplete multi-byte UTF-8 boundary until the following token arrives.
-                safe_end = decoded.find("\ufffd", emitted_len)
-            elif max_stop_len > 1:
-                safe_end = max(emitted_len, len(decoded) - (max_stop_len - 1))
-            else:
-                safe_end = len(decoded)
-
-            raw_text = decoded
-            if stop_seqs:
-                cut_idx: Optional[int] = None
-                search_from = max(0, emitted_len - max_stop_len)
-                for s in stop_seqs:
-                    idx = raw_text.find(s, search_from)
-                    if idx != -1 and (cut_idx is None or idx < cut_idx):
-                        cut_idx = idx
-                if cut_idx is not None:
-                    raw_text = raw_text[:cut_idx]
-                    safe_end = min(safe_end, cut_idx)
-                    if cut_idx > emitted_len:
-                        chunk = raw_text[emitted_len:cut_idx]
-                        emitted_len = cut_idx
-                        if chunk:
-                            job.out_queue.put(("delta", chunk))
+            for step in range(max_tokens):
+                if job.cancel_event.is_set() or self._stop_event.is_set():
                     finish_reason = "stop"
                     break
 
-            if safe_end > emitted_len:
-                chunk = raw_text[emitted_len:safe_end]
-                emitted_len = safe_end
-                if chunk:
-                    job.out_queue.put(("delta", chunk))
+                next_id = self._sample_next(
+                    logits,
+                    temperature=job.temperature,
+                    top_p=job.top_p,
+                )
+                if next_id in self._eos_ids:
+                    finish_reason = "stop"
+                    break
 
-            if step + 1 >= max_tokens:
-                finish_reason = "length"
-                break
+                generated_ids.append(next_id)
+                decoded = _decode_ids(self.tokenizer, generated_ids)
+                if "\ufffd" in decoded[emitted_len:]:
+                    # Hold incomplete multi-byte UTF-8 boundary until the following token arrives.
+                    safe_end = decoded.find("\ufffd", emitted_len)
+                elif max_stop_len > 1:
+                    safe_end = max(emitted_len, len(decoded) - (max_stop_len - 1))
+                else:
+                    safe_end = len(decoded)
 
-            step_arr = mx.array([[next_id]], dtype=mx.int32)
-            logits = self._forward_model(step_arr)
-            mx.eval(logits)
-            self._cached_ids.append(next_id)
+                raw_text = decoded
+                if stop_seqs:
+                    cut_idx: Optional[int] = None
+                    search_from = max(0, emitted_len - max_stop_len)
+                    for s in stop_seqs:
+                        idx = raw_text.find(s, search_from)
+                        if idx != -1 and (cut_idx is None or idx < cut_idx):
+                            cut_idx = idx
+                    if cut_idx is not None:
+                        raw_text = raw_text[:cut_idx]
+                        safe_end = min(safe_end, cut_idx)
+                        if cut_idx > emitted_len:
+                            chunk = raw_text[emitted_len:cut_idx]
+                            emitted_len = cut_idx
+                            if chunk:
+                                job.out_queue.put(("delta", chunk))
+                        finish_reason = "stop"
+                        break
 
-        if finish_reason != "stop" or emitted_len < len(raw_text):
-            tail = raw_text[emitted_len:]
-            if tail:
-                emitted_len = len(raw_text)
-                job.out_queue.put(("delta", tail))
+                if safe_end > emitted_len:
+                    chunk = raw_text[emitted_len:safe_end]
+                    emitted_len = safe_end
+                    if chunk:
+                        job.out_queue.put(("delta", chunk))
 
-        dec_s = max(time.perf_counter() - t_dec_start, 1e-6)
-        n_gen = len(generated_ids)
-        decode_tok_s = round(float(n_gen) / dec_s, 2) if n_gen > 0 else 0.0
-        kv_mb = self._measure_kv_mb()
-        peak_gb = (
-            round(float(mx.get_peak_memory()) / float(1024**3), 4)
-            if hasattr(mx, "get_peak_memory")
-            else 0.0
-        )
+                if step + 1 >= max_tokens:
+                    finish_reason = "length"
+                    break
+
+                step_arr = mx.array([[next_id]], dtype=mx.int32)
+                logits = self._forward_model(step_arr)
+                mx.eval(logits)
+                self._cached_ids.append(next_id)
+
+            if finish_reason != "stop" or emitted_len < len(raw_text):
+                tail = raw_text[emitted_len:]
+                if tail:
+                    emitted_len = len(raw_text)
+                    job.out_queue.put(("delta", tail))
+
+            dec_s = max(time.perf_counter() - t_dec_start, 1e-6)
+            n_gen = len(generated_ids)
+            decode_tok_s = round(float(n_gen) / dec_s, 2) if n_gen > 0 else 0.0
+            kv_mb = self._measure_kv_mb()
+            peak_gb = (
+                round(float(mx.get_peak_memory()) / float(1024**3), 4)
+                if hasattr(mx, "get_peak_memory")
+                else 0.0
+            )
+        finally:
+            if callable(hooks_fn):
+                hooks_fn(cancel_event=None, last_token_logits_only=True, hot_only_mode=False)
+            if self._moe_handle is not None and hasattr(mx, "clear_cache"):
+                mx.clear_cache()
 
         with self._lock:
             self.stats["requests"] += 1
@@ -710,6 +991,8 @@ class FermatOpenAIEngine:
                 self.stats["prefix_hits"] += 1
             if doc_hit:
                 self.stats["doc_cache_hits"] += 1
+            if used_layer_major:
+                self.stats["layer_major_prefills"] += 1
             self.stats["total_prompt_tokens"] += len(prompt_ids)
             self.stats["total_cached_tokens"] += cached_tokens
             self.stats["total_completion_tokens"] += n_gen
@@ -730,6 +1013,7 @@ class FermatOpenAIEngine:
                     "total_tokens": len(prompt_ids) + n_gen,
                     "prefix_hit": prefix_hit,
                     "doc_hit": doc_hit,
+                    "moe_layer_major_prefill": used_layer_major,
                     "kv_mb": kv_mb,
                     "prefill_ms": round(prefill_ms, 2),
                     "decode_tok_s": decode_tok_s,
@@ -903,6 +1187,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     "compressed_layers": meta["compressed_layers"],
                     "prefix_cache": True,
                     "doc_cache": meta["doc_cache"],
+                    "moe_streaming": meta["moe_streaming"],
                     "stats": meta["stats"],
                 },
             )
@@ -924,6 +1209,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                                 "kv_bits": meta["kv_bits"],
                                 "prefix_cache": True,
                                 "doc_cache": meta["doc_cache"],
+                                "moe_streaming": meta["moe_streaming"],
                             },
                         }
                     ],
@@ -977,6 +1263,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
             "kv_mb": done_meta["kv_mb"],
             "prefix_hit": bool(done_meta["prefix_hit"]),
             "doc_hit": bool(done_meta["doc_hit"]),
+            "moe_layer_major_prefill": bool(done_meta.get("moe_layer_major_prefill", False)),
             "cached_tokens": int(done_meta["cached_tokens"]),
             "prefill_ms": done_meta["prefill_ms"],
             "decode_tok_s": done_meta["decode_tok_s"],
@@ -989,10 +1276,12 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "`messages` must be a non-empty list.")
             return
         tools = body.get("tools")
+        tpl_kw = body.get("chat_template_kwargs")
         prompt = _format_chat_prompt(
             self.server.engine.tokenizer,
             messages,
             tools=tools if isinstance(tools, Sequence) else None,
+            chat_template_kwargs=tpl_kw if isinstance(tpl_kw, Mapping) else None,
         )
         max_tokens, temperature, top_p, stop, stream = self._resolve_gen_params(body)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
@@ -1216,10 +1505,13 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
             if isinstance(m, Mapping):
                 chat_msgs.append({"role": str(m.get("role", "user")), "content": m.get("content", "")})
         tools = body.get("tools")
+        tools_active = isinstance(tools, Sequence) and not isinstance(tools, (str, bytes)) and len(tools) > 0
+        tpl_kw = body.get("chat_template_kwargs")
         prompt = _format_chat_prompt(
             self.server.engine.tokenizer,
             chat_msgs,
-            tools=tools if isinstance(tools, Sequence) else None,
+            tools=tools if tools_active else None,
+            chat_template_kwargs=tpl_kw if isinstance(tpl_kw, Mapping) else None,
         )
         max_tokens, temperature, top_p, stop, stream = self._resolve_gen_params(body)
         req_id = f"msg_{uuid.uuid4().hex[:16]}"
@@ -1242,7 +1534,19 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "server_error")
                 return
 
-            stop_reason = "max_tokens" if done_meta["finish_reason"] == "length" else "end_turn"
+            cleaned_text, calls = _parse_tool_calls(done_meta["text"])
+            tool_blocks = _openai_calls_to_anthropic_blocks(calls)
+            content_blocks: list[dict[str, Any]] = []
+            if cleaned_text:
+                content_blocks.append({"type": "text", "text": cleaned_text})
+            content_blocks.extend(tool_blocks)
+            if not content_blocks:
+                content_blocks.append({"type": "text", "text": ""})
+            stop_reason = (
+                "tool_use"
+                if tool_blocks
+                else ("max_tokens" if done_meta["finish_reason"] == "length" else "end_turn")
+            )
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -1250,7 +1554,7 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                     "type": "message",
                     "role": "assistant",
                     "model": model_id,
-                    "content": [{"type": "text", "text": done_meta["text"]}],
+                    "content": content_blocks,
                     "stop_reason": stop_reason,
                     "stop_sequence": None,
                     "usage": {
@@ -1281,33 +1585,97 @@ class _OpenAIRequestHandler(BaseHTTPRequestHandler):
                 ),
                 event="message_start",
             )
-            self._write_sse(
-                json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-                event="content_block_start",
-            )
             done_meta = None
-            for kind, payload in self.server.engine.stream(
-                prompt,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-            ):
-                if kind == "delta":
+            if tools_active:
+                collected: list[str] = []
+                for kind, payload in self.server.engine.stream(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                ):
+                    if kind == "delta":
+                        collected.append(str(payload))
+                    elif kind == "done":
+                        done_meta = payload
+                raw_text = done_meta["text"] if done_meta is not None else "".join(collected)
+                cleaned_text, calls = _parse_tool_calls(raw_text)
+                tool_blocks = _openai_calls_to_anthropic_blocks(calls)
+                next_idx = 0
+                if cleaned_text or not tool_blocks:
+                    self._write_sse(
+                        json.dumps({"type": "content_block_start", "index": next_idx, "content_block": {"type": "text", "text": ""}}),
+                        event="content_block_start",
+                    )
+                    if cleaned_text:
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": next_idx,
+                                    "delta": {"type": "text_delta", "text": cleaned_text},
+                                }
+                            ),
+                            event="content_block_delta",
+                        )
+                    self._write_sse(json.dumps({"type": "content_block_stop", "index": next_idx}), event="content_block_stop")
+                    next_idx += 1
+                for tb in tool_blocks:
+                    self._write_sse(
+                        json.dumps(
+                            {
+                                "type": "content_block_start",
+                                "index": next_idx,
+                                "content_block": {"type": "tool_use", "id": tb["id"], "name": tb["name"], "input": {}},
+                            }
+                        ),
+                        event="content_block_start",
+                    )
                     self._write_sse(
                         json.dumps(
                             {
                                 "type": "content_block_delta",
-                                "index": 0,
-                                "delta": {"type": "text_delta", "text": payload},
+                                "index": next_idx,
+                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(tb["input"], ensure_ascii=False)},
                             }
                         ),
                         event="content_block_delta",
                     )
-                elif kind == "done":
-                    done_meta = payload
-            self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
-            stop_reason = "max_tokens" if (done_meta and done_meta["finish_reason"] == "length") else "end_turn"
+                    self._write_sse(json.dumps({"type": "content_block_stop", "index": next_idx}), event="content_block_stop")
+                    next_idx += 1
+                stop_reason = (
+                    "tool_use"
+                    if tool_blocks
+                    else ("max_tokens" if (done_meta and done_meta["finish_reason"] == "length") else "end_turn")
+                )
+            else:
+                self._write_sse(
+                    json.dumps({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    event="content_block_start",
+                )
+                for kind, payload in self.server.engine.stream(
+                    prompt,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                ):
+                    if kind == "delta":
+                        self._write_sse(
+                            json.dumps(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": payload},
+                                }
+                            ),
+                            event="content_block_delta",
+                        )
+                    elif kind == "done":
+                        done_meta = payload
+                self._write_sse(json.dumps({"type": "content_block_stop", "index": 0}), event="content_block_stop")
+                stop_reason = "max_tokens" if (done_meta and done_meta["finish_reason"] == "length") else "end_turn"
             out_tok = int(done_meta["completion_tokens"]) if done_meta else 0
             self._write_sse(
                 json.dumps(

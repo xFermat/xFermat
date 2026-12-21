@@ -4,6 +4,26 @@ Release notes for the **xFermat (`fermat`)** Python package, custom Metal GPU ke
 
 ---
 
+## `v2.2.1` — 2026-12-21
+
+**SemVer Rationale (`PATCH` per `AGENTS.md §2.7` Rule 1 & Rule 4):** `v2.2.1` wires existing public `prefill_moe_layer_major` into existing `xfermat serve` (`fermat.openai_server`), resolves `.fermat-moe` bundle sidecars automatically, extends `prefill_moe_layer_major` to hybrid linear+full-attention MoEs (`Qwen3.5`), and adds native Qwen XML `tool_use` + `</think>` reasoning separation so real 35B MoE tool-calling runs cleanly on the 100% Apache-2.0 open path — **with zero new public APIs and zero new mathematical/research primitives** (preserving **20 foundational publications: 17 peer-reviewed + 3 arXiv preprints**).
+
+### Highlights (`8 GB` Apple M2, 100% Apache-2.0 Public Path, `max_peak_gpu_gb = 2.4133 GB < 2.50 GB`)
+- **Live Public `xfermat serve` 35B MoE Streaming (`benchmarks/v221_public_moe_serve_results.json`):**
+  - **`Qwen4-35B-A3B-rrd-2.125bit-moe` (`512 MB` cache, sidecar auto-resolved via `xfermat serve <bundle_dir>`):**
+    - **`4K` Layer-Major Prefill (`n=3`, ~4,083 tok, `/v1/chat/completions` SSE):** **`145.64 ± 14.12 tok/s`** (`28.17 ± 3.01 s` TTFT) vs `21.15 tok/s` (`194.06 s`) chunked-512 baseline (**`6.89×` speedup**), **`5.52 ± 1.07 tok/s`** decode (`2.200 GB` peak GPU).
+    - **`4K` Turn-2 Rolling Prefix Reuse (`n=3`, `4,106` cached tok):** **`3.59 ± 0.17 s`** TTFT (**`7.85×` vs cold 4K**, **`54×`** vs chunked-512), **`6.09 ± 0.26 tok/s`** decode (`2.218 GB` peak GPU).
+    - **`8K` Layer-Major (`n=2`, 8,047 tok):** **`123.24 tok/s`** prefill (`66.27 s` TTFT, `4.41 tok/s` decode, **`2.4133 GB` peak GPU**), Turn-2 reuse **`4.10 s`** (`5.31 tok/s`).
+    - **Native Qwen XML Anthropic `/v1/messages` `tool_use`:** Verified live HTTP `200` JSON + SSE (`input_json_delta`, `stop_reason: "tool_use"`).
+  - **`Qwen3.5-35B-A3B-2.5bit-moe` (`10` KIVI `balanced_3_16b` layers, hybrid linear+full-attention prefill):**
+    - **`4K` Layer-Major (`n=2`, 4,080 tok):** **`95.35 tok/s`** prefill (`45.71 s` TTFT), **`79.31 MB` KIVI KV**, **`1.9863 GB` peak GPU**, Turn-2 reuse **`1.55 s`**, live Anthropic `tool_use` HTTP `200`.
+
+### Honest Boundaries
+- **`Qwen3.5-35B-A3B-2.5bit-moe` Decode Throughput:** Public decode runs at **`2.57 tok/s`** (vs `5.52–6.09 tok/s` on `Qwen4-35B-A3B-rrd-2.125bit-moe`) because its archive is larger (`10.6 GB` vs `9.1 GB`) and lacks `hot_experts_by_layer` prewarm metadata.
+- **`Qwen4` Sparse `CacheList` Reporting:** `compressed_layers` honestly reports `0` on `Qwen4` native `CacheList` (main + sparse indexer KV caches), whereas `Qwen3.5` reports `10` KIVI `balanced_3_16b` layers.
+
+---
+
 ## `v2.2.0` — 2026-12-16
 
 **SemVer Rationale (`MINOR` per `AGENTS.md §2.7`):** `v2.2.0` adds major new user-facing runtime capabilities while preserving `100%` backward compatibility with `v2.0`–`v2.1` APIs and **20 foundational publications (`17` peer-reviewed + `3` arXiv preprints)**:

@@ -5838,13 +5838,15 @@ def prefill_moe_layer_major(
         return False
 
     inner = getattr(model, "model", model)
-    layers = list(getattr(inner, "layers", []) or [])
-    if not layers or len(prompt_cache) != len(layers) or not hasattr(inner, "embed_tokens"):
+    embed_owner = getattr(inner, "language_model", inner)
+    layers = list(getattr(inner, "layers", []) or getattr(embed_owner, "layers", []) or [])
+    if not layers or len(prompt_cache) != len(layers) or not hasattr(embed_owner, "embed_tokens"):
         return False
 
     is_qwen4_hc = (
         hasattr(inner, "hyper_connection_mixer")
         and hasattr(inner, "hc")
+        and hasattr(inner, "embed_tokens")
         and all(
             hasattr(lyr, "attn_hyper_connection")
             and hasattr(lyr, "mlp_hyper_connection")
@@ -5852,7 +5854,19 @@ def prefill_moe_layer_major(
             for lyr in layers
         )
     )
-    is_standard_prenorm = (not is_qwen4_hc) and all(
+    is_hybrid_linear_prenorm = (
+        (not is_qwen4_hc)
+        and any(hasattr(lyr, "linear_attn") for lyr in layers)
+        and all(
+            hasattr(lyr, "input_layernorm")
+            and hasattr(lyr, "post_attention_layernorm")
+            and hasattr(lyr, "mlp")
+            and getattr(lyr, "ple", None) is None
+            and (hasattr(lyr, "linear_attn") if bool(getattr(lyr, "is_linear", False)) else hasattr(lyr, "self_attn"))
+            for lyr in layers
+        )
+    )
+    is_standard_prenorm = (not is_qwen4_hc) and (not is_hybrid_linear_prenorm) and all(
         hasattr(lyr, "input_layernorm")
         and hasattr(lyr, "self_attn")
         and hasattr(lyr, "post_attention_layernorm")
@@ -5861,7 +5875,7 @@ def prefill_moe_layer_major(
         and not hasattr(lyr, "linear_attn")
         for lyr in layers
     )
-    if not is_qwen4_hc and not is_standard_prenorm:
+    if not is_qwen4_hc and not is_hybrid_linear_prenorm and not is_standard_prenorm:
         return False
 
     try:
@@ -6039,10 +6053,94 @@ def prefill_moe_layer_major(
                     mx.clear_cache()
             return True
 
+        if is_hybrid_linear_prenorm:
+            from mlx_lm.layers.recurrent import create_ssm_mask
+
+            for macro_idx, m0 in enumerate(range(0, n_tok, eff_macro)):
+                m1 = min(n_tok, m0 + eff_macro)
+                ids_macro = mx.array([ids_seq[m0:m1]], dtype=mx.int32)
+                h = embed_owner.embed_tokens(ids_macro)
+                mx.eval(h)
+                macro_len = int(ids_macro.shape[1])
+
+                for lyr_idx, (lyr, c) in enumerate(zip(layers, prompt_cache)):
+                    _check_abort()
+                    h_chunks = []
+                    is_lin = bool(getattr(lyr, "is_linear", hasattr(lyr, "linear_attn") and not hasattr(lyr, "self_attn")))
+                    for s0 in range(0, macro_len, eff_attn_chunk):
+                        _check_abort()
+                        s1 = min(macro_len, s0 + eff_attn_chunk)
+                        h_s = h[:, s0:s1, :]
+                        norm_s = lyr.input_layernorm(h_s)
+                        if is_lin:
+                            mask_s = create_ssm_mask(norm_s, cache=c)
+                            r_s = lyr.linear_attn(norm_s, mask_s, c)
+                        else:
+                            if create_attention_mask is not None:
+                                mask_s = create_attention_mask(norm_s, cache=c)
+                            else:
+                                mask_s = "causal" if (s1 - s0) > 1 else None
+                            r_s = lyr.self_attn(norm_s, mask_s, c)
+                        h_s = h_s + r_s
+                        mx.eval(h_s)
+                        h_chunks.append(h_s)
+                    h_post = h_chunks[0] if len(h_chunks) == 1 else mx.concatenate(h_chunks, axis=1)
+                    del h, h_chunks
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    _emit_prog(macro_idx, m0, macro_len, lyr_idx, 0.4)
+                    _check_abort()
+                    x_m = lyr.post_attention_layernorm(h_post)
+                    mx.eval(x_m)
+                    if (
+                        isinstance(getattr(lyr.mlp, "switch_mlp", None), StreamingSwitchGLU)
+                        and hasattr(lyr.mlp, "gate")
+                        and hasattr(lyr.mlp, "shared_expert")
+                        and hasattr(lyr.mlp, "shared_expert_gate")
+                    ):
+                        _check_abort()
+                        gates = mx.softmax(lyr.mlp.gate(x_m), axis=-1, precise=True)
+                        r_k = int(lyr.mlp.top_k)
+                        r_idx = mx.stop_gradient(mx.argpartition(gates, kth=-r_k, axis=-1)[..., -r_k:])
+                        r_w = mx.take_along_axis(gates, r_idx, axis=-1)
+                        if bool(getattr(lyr.mlp, "norm_topk_prob", False)):
+                            r_w = r_w / mx.sum(r_w, axis=-1, keepdims=True)
+                        mx.eval(r_idx, r_w)
+                        del gates
+                        mlp_out = lyr.mlp.switch_mlp(x_m, r_idx, scores=r_w)
+                        mx.eval(mlp_out)
+                        del r_idx, r_w
+                        sh_parts = []
+                        for s0 in range(0, macro_len, eff_attn_chunk):
+                            _check_abort()
+                            s1 = min(macro_len, s0 + eff_attn_chunk)
+                            xs = x_m[:, s0:s1, :]
+                            sh_s = mx.sigmoid(lyr.mlp.shared_expert_gate(xs)) * lyr.mlp.shared_expert(xs)
+                            mx.eval(sh_s)
+                            sh_parts.append(sh_s)
+                        sh_out = sh_parts[0] if len(sh_parts) == 1 else mx.concatenate(sh_parts, axis=1)
+                        del sh_parts
+                        mlp_out = mlp_out + sh_out
+                        del sh_out
+                    else:
+                        _check_abort()
+                        mlp_out = lyr.mlp(x_m)
+                    h = h_post + mlp_out
+                    mx.eval(h)
+                    del h_post, x_m, mlp_out
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                    _emit_prog(macro_idx, m0, macro_len, lyr_idx, 1.0)
+
+                del h, ids_macro
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+            return True
+
         for macro_idx, m0 in enumerate(range(0, n_tok, eff_macro)):
             m1 = min(n_tok, m0 + eff_macro)
             ids_macro = mx.array([ids_seq[m0:m1]], dtype=mx.int32)
-            h = inner.embed_tokens(ids_macro)
+            h = embed_owner.embed_tokens(ids_macro)
             mx.eval(h)
             macro_len = int(ids_macro.shape[1])
 

@@ -1,4 +1,4 @@
-# xFermat (`v2.2.0`) — Run 35B Models & 32K Contexts on an 8 GB Mac
+# xFermat (`v2.2.1`) — Run 35B Models & 32K Contexts on an 8 GB Mac
 
 **Run larger local models and long documents on an ordinary Mac, and plug them into Google Antigravity, Codex, Cursor, or Claude Code in 10 seconds with `xfermat serve` — with zero bytes leaving your machine.**
 
@@ -66,11 +66,11 @@ pytest -q
 
 ---
 
-## Measured Benchmark Highlights (`v2.2.0`, Apple Silicon M2 8 GB & A100)
+## Measured Benchmark Highlights (`v2.2.1`, Apple Silicon M2 8 GB & A100)
 
 Full reproducible protocols, `median ± IQR` metrics, null-result boundaries, and raw JSON logs live in [`WHITEPAPER.md`](https://github.com/xFermat/xFermat/blob/main/WHITEPAPER.md) and [`benchmarks/`](https://github.com/xFermat/xFermat/tree/main/benchmarks):
 
-| Workload | Strongest Baseline | **xFermat `v2.2.0`** | Verified Advantage |
+| Workload | Strongest Baseline | **xFermat `v2.2.1`** | Verified Advantage |
 | :--- | :--- | :--- | :--- |
 | **10-Second Local Server (`xfermat serve`)** | Cold multi-turn re-prefill (`1.5B` `4K` `21.17 s`; `0.5B` `2K` `2.63 s`) | `1.5B` `4K` SSE Turn-2 **`438.1 ms`** (`1.13 GB` GPU, `/v1/messages` `425.0 ms`); `0.5B` `2K` **`151.2 ms`** (`0.44 GB`, `/v1/messages` `132.8 ms`) | **`48.32×`** (`1.5B 4K`) / **`17.41×`** (`0.5B 2K`) prefill speedup across OpenAI & Claude Code |
 | **`32K` & `16K` Zero-Mat KIVI (`Qwen4-35B`)** | Full-mat `16K` KIVI (`3.74 tok/s`, `16.40 s` Turn-2, `172.0 MB` KV) | `_get_kivi_gather_kv_kernel`: **`16K` `7.084 tok/s`** (`6.39 s` = `50.7×`, `100.8 MB` KV, `2.17 GB`); **`32K` `100%` Passkey** (`201.2 MB`, **`2.244 GB`**, `66.1×–91.7×`) | **`1.89×` faster `16K` decode**, **`100%` `32K` recall under `2.25 GB`**, **`-71.2 MB` KV** |
