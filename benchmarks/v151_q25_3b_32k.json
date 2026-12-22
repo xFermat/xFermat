@@ -1,0 +1,168 @@
+{
+  "version": "1.5.1-colab",
+  "suite": "q25_3b_32k",
+  "gpu": "Tesla T4, 15360 MiB",
+  "mlx": "0.32.5",
+  "passkey": {
+    "qwen25_3b_32k": {
+      "kvtuner_balanced_3_16b": {
+        "hits": 5,
+        "total": 5,
+        "kv_mb": 231.91,
+        "rows": [
+          {
+            "d": 0.1,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 184.797,
+            "kv_mb": 231.91
+          },
+          {
+            "d": 0.3,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.52,
+            "kv_mb": 231.91
+          },
+          {
+            "d": 0.5,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.23,
+            "kv_mb": 231.91
+          },
+          {
+            "d": 0.7,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.332,
+            "kv_mb": 231.91
+          },
+          {
+            "d": 0.9,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.273,
+            "kv_mb": 231.91
+          }
+        ]
+      },
+      "rht_vb3_kor375": {
+        "hits": 5,
+        "total": 5,
+        "kv_mb": 232.74,
+        "rows": [
+          {
+            "d": 0.1,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.416,
+            "kv_mb": 232.74
+          },
+          {
+            "d": 0.3,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.244,
+            "kv_mb": 232.74
+          },
+          {
+            "d": 0.5,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.302,
+            "kv_mb": 232.74
+          },
+          {
+            "d": 0.7,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.357,
+            "kv_mb": 232.74
+          },
+          {
+            "d": 0.9,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 129.328,
+            "kv_mb": 232.74
+          }
+        ]
+      },
+      "affine_vb3_gs128_kor625": {
+        "hits": 5,
+        "total": 5,
+        "kv_mb": 256.32,
+        "rows": [
+          {
+            "d": 0.1,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 126.127,
+            "kv_mb": 256.32
+          },
+          {
+            "d": 0.3,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 125.896,
+            "kv_mb": 256.32
+          },
+          {
+            "d": 0.5,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 125.931,
+            "kv_mb": 256.32
+          },
+          {
+            "d": 0.7,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 125.949,
+            "kv_mb": 256.32
+          },
+          {
+            "d": 0.9,
+            "seed": 0,
+            "ok": true,
+            "out": "82991<|im_end|>",
+            "plen": 32756,
+            "pref_s": 126.055,
+            "kv_mb": 256.32
+          }
+        ]
+      }
+    }
+  },
+  "kld_ppl": {},
+  "elapsed_s": 2073.4
+}

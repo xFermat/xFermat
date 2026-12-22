@@ -1,0 +1,111 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v2.1.0)"
+        required: true
+        type: string
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "Invalid release tag: '$TAG' (expected vX.Y.Z)" >&2; exit 1 ;;
+          esac
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Build distribution archives & release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          uv build --out-dir dist
+          if [ -f WHITEPAPER.md ]; then
+            cp WHITEPAPER.md "dist/xFermat_Whitepaper_${TAG}.md"
+          fi
+          (
+            cd dist
+            sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          section = ""
+          changelog = Path("CHANGELOG.md")
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              m = re.search(
+                  rf"(?ms)^##\s+`?{re.escape(tag)}`?[^\n]*\n(.*?)(?=\n##\s+`?v|\Z)",
+                  text,
+              )
+              if m:
+                  section = m.group(0).strip()
+          if not section:
+              section = f"## xFermat `{tag}` — Apple Silicon Open Inference Runtime\n"
+
+          notes = (
+              f"{section}\n\n"
+              f"### Install\n\n"
+              f"```bash\n"
+              f"pip install \"xfermat[llm]=={ver}\"\n"
+              f"```\n\n"
+              f"Licensed under **Apache-2.0** (`xfermat` Open Inference Runtime). "
+              f"Proprietary `xFermat Studio` and `Private Document Appliance` remain commercial software at https://xfermat.com/pricing.\n"
+          )
+          Path("release_notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          TITLE="xFermat ${TAG} — Apple Silicon Open Inference Runtime"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --latest
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TITLE" --notes-file release_notes.md --latest
+          fi

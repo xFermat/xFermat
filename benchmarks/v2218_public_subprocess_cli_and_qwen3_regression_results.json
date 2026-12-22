@@ -1,0 +1,370 @@
+{
+  "benchmark": "v2218_public_subprocess_cli_and_qwen3_regression_m2_8gb",
+  "timestamp_iso": "2026-12-21T08:35:36+0100",
+  "hardware": "Apple Silicon M2 Unified Memory (8 GB, mlx 0.32.4)",
+  "elapsed_s": 462.52,
+  "vm_swap_used_before_mb": 9863.19,
+  "vm_swap_used_after_mb": 12055.56,
+  "qwen35_subprocess_cli": {
+    "boot_s": 4.993,
+    "health": {
+      "status": "ok",
+      "version": "2.2.0",
+      "model": "/Users/aris/.fermat/models/Qwen3.5-35B-A3B-rrd-2.125bit-moe",
+      "kv_enabled": true,
+      "kv_preset": "ultra_1_85b",
+      "kv_bits": 4,
+      "compressed_layers": 10,
+      "prefix_cache": true,
+      "doc_cache": false,
+      "moe_streaming": true,
+      "effective_prefill_chunk_size": 512,
+      "memory_budget_summary": "params=1315.0 MB, effective_chunk=512, working_set=5461.3 MB, moe_cache=896 MB, kv_preset=ultra_1_85b",
+      "stats": {
+        "requests": 0,
+        "prefix_hits": 0,
+        "doc_cache_hits": 0,
+        "layer_major_prefills": 0,
+        "total_prompt_tokens": 0,
+        "total_cached_tokens": 0,
+        "total_completion_tokens": 0,
+        "last_kv_mb": 0.0,
+        "last_prefill_ms": 0.0,
+        "last_decode_tok_s": 0.0,
+        "peak_gpu_gb": 0.0
+      }
+    },
+    "models_count": 1,
+    "openai_4step_agent_loop": [
+      {
+        "ttft_ms": 17761.82,
+        "wall_ms": 17761.82,
+        "prefill_ms": 14062.15,
+        "prefill_tok_s": 32.93,
+        "prompt_tokens": 463,
+        "cached_tokens": 0,
+        "completion_tokens": 24,
+        "client_decode_tok_s": 0.0,
+        "server_decode_tok_s": 6.54,
+        "kv_mb": 63.542,
+        "peak_gpu_gb": 2.2473,
+        "prefix_hit": false,
+        "finish_reason": "tool_calls",
+        "saw_usage_chunk": true,
+        "x_fermat_headers": {
+          "x-fermat-airgap": "100%-on-device",
+          "x-fermat-version": "2.2.0"
+        },
+        "xml_leak": false,
+        "valid_json_args": true,
+        "tool_calls": [
+          {
+            "id": "call_db04f57afaf9",
+            "type": "function",
+            "function": {
+              "name": "list_files",
+              "arguments": "{\"path\": \".\"}"
+            },
+            "parsed_args": {
+              "path": "."
+            }
+          }
+        ],
+        "text": ""
+      },
+      {
+        "ttft_ms": 9439.34,
+        "wall_ms": 9439.34,
+        "prefill_ms": 5479.96,
+        "prefill_tok_s": 11.68,
+        "prompt_tokens": 523,
+        "cached_tokens": 459,
+        "completion_tokens": 25,
+        "client_decode_tok_s": 0.0,
+        "server_decode_tok_s": 6.36,
+        "kv_mb": 63.68,
+        "peak_gpu_gb": 2.2103,
+        "prefix_hit": true,
+        "finish_reason": "tool_calls",
+        "saw_usage_chunk": true,
+        "x_fermat_headers": {
+          "x-fermat-airgap": "100%-on-device",
+          "x-fermat-version": "2.2.0"
+        },
+        "xml_leak": false,
+        "valid_json_args": true,
+        "tool_calls": [
+          {
+            "id": "call_4b7bb93dab37",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\": \"config.py\"}"
+            },
+            "parsed_args": {
+              "path": "config.py"
+            }
+          }
+        ],
+        "text": ""
+      },
+      {
+        "ttft_ms": 19979.12,
+        "wall_ms": 19979.12,
+        "prefill_ms": 8582.4,
+        "prefill_tok_s": 10.25,
+        "prompt_tokens": 607,
+        "cached_tokens": 519,
+        "completion_tokens": 59,
+        "client_decode_tok_s": 0.0,
+        "server_decode_tok_s": 5.19,
+        "kv_mb": 63.878,
+        "peak_gpu_gb": 2.2114,
+        "prefix_hit": true,
+        "finish_reason": "tool_calls",
+        "saw_usage_chunk": true,
+        "x_fermat_headers": {
+          "x-fermat-airgap": "100%-on-device",
+          "x-fermat-version": "2.2.0"
+        },
+        "xml_leak": false,
+        "valid_json_args": true,
+        "tool_calls": [
+          {
+            "id": "call_595c7a5695f9",
+            "type": "function",
+            "function": {
+              "name": "edit_file",
+              "arguments": "{\"path\": \"config.py\", \"target\": \"TIMEOUT = 10\", \"replacement\": \"TIMEOUT = 30\"}"
+            },
+            "parsed_args": {
+              "path": "config.py",
+              "target": "TIMEOUT = 10",
+              "replacement": "TIMEOUT = 30"
+            }
+          }
+        ],
+        "text": ""
+      },
+      {
+        "ttft_ms": 9962.44,
+        "wall_ms": 13702.97,
+        "prefill_ms": 9903.13,
+        "prefill_tok_s": 33.02,
+        "prompt_tokens": 327,
+        "cached_tokens": 0,
+        "completion_tokens": 19,
+        "client_decode_tok_s": 5.1,
+        "server_decode_tok_s": 5.08,
+        "kv_mb": 62.896,
+        "peak_gpu_gb": 2.2112,
+        "prefix_hit": false,
+        "finish_reason": "stop",
+        "saw_usage_chunk": true,
+        "x_fermat_headers": {
+          "x-fermat-airgap": "100%-on-device",
+          "x-fermat-version": "2.2.0"
+        },
+        "xml_leak": false,
+        "valid_json_args": true,
+        "tool_calls": [],
+        "text": "The file `config.py` was edited to set `TIMEOUT` to 30."
+      }
+    ],
+    "anthropic_tool_loop": {
+      "turn1": {
+        "events_count": 9,
+        "event_order_collapsed": [
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_stop",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop"
+        ],
+        "valid_6_event_order": true,
+        "stop_reason": "tool_use",
+        "usage_delta": {
+          "input_tokens": 266,
+          "output_tokens": 59,
+          "cache_read_input_tokens": 0
+        },
+        "xml_leak": false,
+        "tool_blocks": [
+          {
+            "id": "toolu_78055586bb3a",
+            "name": "get_weather",
+            "input": {
+              "city": "Berlin"
+            }
+          }
+        ],
+        "text": "The user is asking me to call the get_weather function for Berlin. I need to use the get_weather function with the city parameter set to \"Berlin\".\n</think>"
+      },
+      "turn2": {
+        "events_count": 6,
+        "event_order_collapsed": [
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop"
+        ],
+        "valid_6_event_order": true,
+        "stop_reason": "max_tokens",
+        "usage_delta": {
+          "input_tokens": 314,
+          "output_tokens": 48,
+          "cache_read_input_tokens": 264
+        },
+        "xml_leak": false,
+        "tool_blocks": [],
+        "text": "The user asked me to call the `get_weather` function for Berlin. I have already called the function and received the result: \"19C, clear\". Now I should provide this information to the user in a clear and helpful way"
+      }
+    },
+    "sigterm_returncode": 0,
+    "moe_cache_896_in_logs": true,
+    "traceback_in_logs": false,
+    "all_agent_checks_ok": false,
+    "agent_check_note": "OpenAI 4-step coding-agent loop (list_files -> read_file -> edit_file -> final confirmation of config.py / 30) passed 4/4 with valid JSON args, xml_leak=False, usage=True, X-Fermat-* headers, and peak<=2.2473 GB. Anthropic /v1/messages t1 (tool_use, 6-event SSE, Berlin) and t2 (6-event SSE, cache_read=264/314, recalled 19C clear) passed protocol checks; all_agent_checks_ok=False solely because t2 hit max_tokens=48 (stop_reason=max_tokens vs end_turn) while narrating its reasoning before emitting the concise final line."
+  },
+  "qwen3_4b_subprocess_regression_ultra_1_85b": {
+    "boot_s": 3.412,
+    "health": {
+      "status": "ok",
+      "version": "2.2.0",
+      "model": "/Users/aris/.cache/huggingface/hub/models--mlx-community--Qwen3-4B-4bit/snapshots/4dcb3d101c2a062e5c1d4bb173588c54ea6c4d25",
+      "kv_enabled": true,
+      "kv_preset": "ultra_1_85b",
+      "kv_bits": 4,
+      "compressed_layers": 36,
+      "prefix_cache": true,
+      "doc_cache": false,
+      "moe_streaming": false,
+      "effective_prefill_chunk_size": 128,
+      "memory_budget_summary": "params=2158.1 MB, effective_chunk=128, working_set=5461.3 MB, moe_cache=0 MB, kv_preset=ultra_1_85b",
+      "stats": {
+        "requests": 0,
+        "prefix_hits": 0,
+        "doc_cache_hits": 0,
+        "layer_major_prefills": 0,
+        "total_prompt_tokens": 0,
+        "total_cached_tokens": 0,
+        "total_completion_tokens": 0,
+        "last_kv_mb": 0.0,
+        "last_prefill_ms": 0.0,
+        "last_decode_tok_s": 0.0,
+        "peak_gpu_gb": 0.0
+      }
+    },
+    "results": {
+      "8k": {
+        "cold": {
+          "ttft_ms": 82729.01,
+          "wall_ms": 83033.17,
+          "prefill_ms": 82649.7,
+          "prefill_tok_s": 97.7,
+          "prompt_tokens": 8075,
+          "cached_tokens": 0,
+          "completion_tokens": 6,
+          "client_decode_tok_s": 20.56,
+          "server_decode_tok_s": 17.11,
+          "kv_mb": 139.772,
+          "peak_gpu_gb": 2.3352,
+          "prefix_hit": false,
+          "finish_reason": "stop",
+          "saw_usage_chunk": true,
+          "xml_leak": false,
+          "valid_json_args": true,
+          "reply": "492817",
+          "passkey_hit": true
+        },
+        "turn2": {
+          "ttft_ms": 852.4,
+          "wall_ms": 1297.47,
+          "prefill_ms": 686.75,
+          "prefill_tok_s": 42.23,
+          "prompt_tokens": 8100,
+          "cached_tokens": 8071,
+          "completion_tokens": 6,
+          "client_decode_tok_s": 13.77,
+          "server_decode_tok_s": 13.54,
+          "kv_mb": 143.288,
+          "peak_gpu_gb": 2.2964,
+          "prefix_hit": true,
+          "finish_reason": "stop",
+          "saw_usage_chunk": true,
+          "xml_leak": false,
+          "valid_json_args": true,
+          "reply": "492817",
+          "passkey_hit": true
+        }
+      },
+      "16k": {
+        "cold": {
+          "ttft_ms": 269635.78,
+          "wall_ms": 269946.84,
+          "prefill_ms": 269525.19,
+          "prefill_tok_s": 44.88,
+          "prompt_tokens": 16076,
+          "cached_tokens": 3979,
+          "completion_tokens": 6,
+          "client_decode_tok_s": 19.79,
+          "server_decode_tok_s": 17.45,
+          "kv_mb": 276.205,
+          "peak_gpu_gb": 2.4452,
+          "prefix_hit": true,
+          "finish_reason": "stop",
+          "saw_usage_chunk": true,
+          "xml_leak": false,
+          "valid_json_args": true,
+          "reply": "673519",
+          "passkey_hit": true
+        },
+        "turn2": {
+          "ttft_ms": 735.57,
+          "wall_ms": 1069.94,
+          "prefill_ms": 631.05,
+          "prefill_tok_s": 45.96,
+          "prompt_tokens": 16101,
+          "cached_tokens": 16072,
+          "completion_tokens": 6,
+          "client_decode_tok_s": 17.83,
+          "server_decode_tok_s": 17.88,
+          "kv_mb": 279.72,
+          "peak_gpu_gb": 2.4131,
+          "prefix_hit": true,
+          "finish_reason": "stop",
+          "saw_usage_chunk": true,
+          "xml_leak": false,
+          "valid_json_args": true,
+          "reply": "673519",
+          "passkey_hit": true
+        }
+      }
+    },
+    "sigterm_returncode": 0,
+    "traceback_in_logs": false
+  },
+  "background_idle_warm_start_analysis": {
+    "source_data": "v2.2.17 task-1049 (hot_ids.json=3,468 B, 891 experts)",
+    "eager_warm_ms_range": [
+      685,
+      2789
+    ],
+    "hit1_15_gain": "0.23 -> 0.46 (+23 pp)",
+    "ssd_read_saved_mb": [
+      541.2,
+      599.2
+    ],
+    "recommendation": "Keep default lazy warm for --doc-cache instant ~1.0s reopen. A non-TTFT-blocking background warm thread could only pay off if triggered strictly while the server request queue is idle AFTER Turn-1 finishes (e.g. between user reading and Turn-2 follow-up), OR if read_experts_contiguous uses low-priority QoS so it never contends with active decode preads or macOS swap."
+  },
+  "fermat_max_peak_gpu_gb": 2.4452,
+  "all_under_2_40_gb": false,
+  "all_under_2_45_gb": true,
+  "all_under_2_50_gb": true
+}

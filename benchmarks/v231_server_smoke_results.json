@@ -1,0 +1,115 @@
+{
+  "benchmark": "v231_server_subprocess_smoke_m2_8gb",
+  "version": "2.3.1",
+  "boot_s": 4.071,
+  "health_version": "2.3.1",
+  "header_version": "2.3.1",
+  "health_end": {
+    "status": "ok",
+    "version": "2.3.1",
+    "model": "/Users/aris/.fermat/models/Qwen3.5-35B-A3B-rrd-2.375bit-moe-standalone",
+    "kv_enabled": true,
+    "kv_preset": "ultra_1_85b",
+    "kv_bits": 4,
+    "compressed_layers": 10,
+    "prefix_cache": true,
+    "doc_cache": true,
+    "moe_streaming": true,
+    "effective_prefill_chunk_size": 512,
+    "memory_budget_summary": "params=1315.0 MB, effective_chunk=512, working_set=5461.3 MB, moe_cache=512 MB, kv_preset=ultra_1_85b",
+    "stats": {
+      "requests": 7,
+      "prefix_hits": 4,
+      "doc_cache_hits": 0,
+      "layer_major_prefills": 6,
+      "total_prompt_tokens": 2874,
+      "total_cached_tokens": 1685,
+      "total_completion_tokens": 190,
+      "last_kv_mb": 62.642,
+      "last_prefill_ms": 3345.97,
+      "last_decode_tok_s": 7.69,
+      "peak_gpu_gb": 2.3291
+    }
+  },
+  "sigterm_rc": 0,
+  "traceback_seen": false,
+  "vm_swap_used_before_mb": 7142.12,
+  "vm_swap_used_after_mb": 8903.81,
+  "cold_341_l2_l1": {
+    "prompt_tokens": 261,
+    "completion_tokens": 38,
+    "ttft_s": 0.018,
+    "total_s": 11.346,
+    "client_dec_tok_s": 3.27,
+    "leak": false,
+    "text_head": "Distributed storage engines optimize performance by isolating hot metadata from cold immutable data to bound read amplification during rando"
+  },
+  "openai_4step_loop": [
+    {
+      "step": 0,
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "list_files"
+      ],
+      "completion_tokens": 13,
+      "ttft_s": 0.004,
+      "total_s": 8.076,
+      "client_dec_tok_s": 1.49,
+      "leak": false,
+      "text_head": "",
+      "version_header": "2.3.1"
+    },
+    {
+      "step": 1,
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "read_file"
+      ],
+      "completion_tokens": 25,
+      "ttft_s": 0.004,
+      "total_s": 7.882,
+      "client_dec_tok_s": 3.05,
+      "leak": false,
+      "text_head": "",
+      "version_header": "2.3.1"
+    },
+    {
+      "step": 2,
+      "finish_reason": "tool_calls",
+      "tool_names": [
+        "edit_file"
+      ],
+      "completion_tokens": 59,
+      "ttft_s": 0.003,
+      "total_s": 15.035,
+      "client_dec_tok_s": 3.86,
+      "leak": false,
+      "text_head": "",
+      "version_header": "2.3.1"
+    },
+    {
+      "step": 3,
+      "finish_reason": "stop",
+      "tool_names": [],
+      "completion_tokens": 17,
+      "ttft_s": 0.004,
+      "total_s": 8.893,
+      "client_dec_tok_s": 1.8,
+      "leak": false,
+      "text_head": "The TIMEOUT value in config.py was updated from 10 to 30.",
+      "version_header": "2.3.1"
+    }
+  ],
+  "anthropic_2turn": {
+    "t1_stop_reason": "tool_use",
+    "t1_tools": [
+      "get_weather"
+    ],
+    "t1_thinking_seen": false,
+    "t2_stop_reason": "end_turn",
+    "t2_text": "The weather in Berlin is currently 19\u00b0C and clear.",
+    "t2_thinking_seen": false,
+    "t2_leak": false
+  },
+  "all_ok": true
+}

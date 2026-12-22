@@ -1,0 +1,79 @@
+{
+  "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+  "device": "Device(gpu, 0)",
+  "baseline": {
+    "total_weights_mb": 2944.4,
+    "linear_weights_mb": 2499.11,
+    "peak_memory_gb": 3.169,
+    "prompt_tps": 269.0,
+    "generation_tps": 22.6,
+    "answer": "Fermat's principle of least time states that light travels from point A to point B along the path that takes the least time. This principle is a fundamental concept in optics and is used to explain the behavior of light in various phenomena, such as the formation of images and the refraction of light."
+  },
+  "mlx_native_4bit_8b_emb": {
+    "layers_replaced": 197,
+    "surgery_seconds": 0.74,
+    "total_weights_mb": 939.59,
+    "linear_weights_mb": 702.95,
+    "linear_compression_x": 3.56,
+    "total_compression_x": 3.13,
+    "peak_memory_gb": 1.138,
+    "prompt_tps": 339.5,
+    "generation_tps": 64.1,
+    "logit_cos_sim_pct": 98.0,
+    "answer": "Fermat's principle of least time states that light travels along the path that takes the least time between two points. This principle is fundamental in optics and is used to explain phenomena such as the refraction of light."
+  },
+  "xfermat_4bit_8b_emb": {
+    "layers_replaced": 197,
+    "surgery_seconds": 9.48,
+    "total_weights_mb": 939.6,
+    "linear_weights_mb": 702.95,
+    "linear_compression_x": 3.56,
+    "total_compression_x": 3.13,
+    "peak_memory_gb": 1.138,
+    "prompt_tps": 305.8,
+    "generation_tps": 65.4,
+    "logit_cos_sim_pct": 93.22,
+    "answer": "Fermat's principle of least time states that light travels from one point to another in the path that takes the least time, given the conditions of the medium through which it is traveling. This principle is often used to explain the behavior of light in various media, such as air, water, and glass, where it can change direction due to refraction."
+  },
+  "xfermat_4bit_hessian_8b_emb": {
+    "layers_replaced": 197,
+    "surgery_seconds": 325.64,
+    "total_weights_mb": 939.6,
+    "linear_weights_mb": 702.95,
+    "linear_compression_x": 3.56,
+    "total_compression_x": 3.13,
+    "peak_memory_gb": 1.138,
+    "prompt_tps": 316.1,
+    "generation_tps": 63.2,
+    "logit_cos_sim_pct": 97.892,
+    "answer": "Fermat's principle of least time states that light travels from one point to another along the path that takes the least time. This principle is a fundamental concept in optics and is used to explain the behavior of light in various phenomena, such as the refraction of light at an interface between two media.",
+    "calibration_tokens": 1140
+  },
+  "mlx_native_3bit_8b_emb": {
+    "layers_replaced": 197,
+    "surgery_seconds": 1.2,
+    "total_weights_mb": 783.41,
+    "linear_weights_mb": 546.77,
+    "linear_compression_x": 4.57,
+    "total_compression_x": 3.76,
+    "peak_memory_gb": 0.974,
+    "prompt_tps": 219.2,
+    "generation_tps": 38.7,
+    "logit_cos_sim_pct": 82.789,
+    "answer": "Fermat's principle of least time is a fundamental concept in the study of the path of a wave or a signal. It states that a wave or a signal will take the path of least time or least resistance. This means that the wave or signal will choose the path that takes the least amount of time or the least amount of resistance. This is a fundamental principle in the study of the behavior"
+  },
+  "xfermat_3bit_hessian_8b_emb": {
+    "layers_replaced": 197,
+    "surgery_seconds": 332.42,
+    "total_weights_mb": 783.41,
+    "linear_weights_mb": 547.24,
+    "linear_compression_x": 4.57,
+    "total_compression_x": 3.76,
+    "peak_memory_gb": 0.986,
+    "prompt_tps": 305.1,
+    "generation_tps": 55.9,
+    "logit_cos_sim_pct": 87.751,
+    "answer": "Fermat's principle of least time states that the path taken by a light beam or a particle in a medium is the one that minimizes the time taken to travel from one point to another. This principle is fundamental in understanding the behavior of light and is closely related to the concept of the speed of light. In essence, it suggests that light travels in such a way that the time taken to",
+    "calibration_tokens": 1140
+  }
+}
