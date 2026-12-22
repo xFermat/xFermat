@@ -1,0 +1,456 @@
+{
+  "schema": "xfermat_v22_r3_leap_colab_v1",
+  "qwen4_repo": "mlx-community/Qwen4-35B-A3B-4bit-text",
+  "qwen35_repo": "mlx-community/Qwen3.5-35B-A3B-4bit",
+  "started_at": "2026-12-14T15:06:23Z",
+  "stages": {
+    "stage0_export_calib_plan": {
+      "status": "ok",
+      "model_dir": "/root/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-4bit-text/snapshots/a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
+      "wt2_meta": {
+        "source": "/content/wt2_test.parquet",
+        "chunk_len": 512,
+        "n_chunks": 16,
+        "total_tokens": 8192
+      },
+      "calib_meta": {
+        "source": "hf:Salesforce/wikitext:train+arc_train=16384tok",
+        "strict_heldout": true,
+        "chunk_len": 512,
+        "n_chunks": 96,
+        "total_tokens": 49152
+      },
+      "hessian_samples": {
+        "in_tokens": 49152,
+        "down_expert_slots": 393216
+      },
+      "baseline_4bit": {
+        "tokens_evaluated": 8176,
+        "mean_nll": 2.608963,
+        "ppl": 13.585,
+        "eval_s": 307.12,
+        "peak_gpu_gib": 19.445
+      },
+      "arc_baseline_4bit": {
+        "status": "ok",
+        "correct": 22,
+        "total": 40,
+        "acc": 0.55,
+        "elapsed_s": 132.92
+      },
+      "fiedler_spans": {
+        "before": 7.7678,
+        "after": 7.4187,
+        "reduction_pct": 4.49
+      },
+      "hot_counts_by_budget": {
+        "1280": [
+          32,
+          25,
+          28,
+          34,
+          36,
+          35,
+          26,
+          30,
+          28,
+          30,
+          26,
+          30,
+          33,
+          25,
+          21,
+          29,
+          26,
+          30,
+          33,
+          28,
+          31,
+          30,
+          30,
+          31,
+          35,
+          25,
+          35,
+          37,
+          37,
+          30,
+          35,
+          36,
+          37,
+          36,
+          37,
+          35,
+          42,
+          41,
+          32,
+          43
+        ],
+        "2560": [
+          74,
+          73,
+          68,
+          58,
+          75,
+          74,
+          62,
+          64,
+          63,
+          69,
+          59,
+          60,
+          58,
+          54,
+          73,
+          58,
+          54,
+          47,
+          75,
+          64,
+          60,
+          57,
+          61,
+          61,
+          52,
+          53,
+          78,
+          65,
+          68,
+          68,
+          69,
+          62,
+          67,
+          63,
+          65,
+          60,
+          61,
+          61,
+          68,
+          79
+        ],
+        "3200": [
+          93,
+          90,
+          80,
+          68,
+          91,
+          88,
+          85,
+          81,
+          81,
+          86,
+          83,
+          76,
+          79,
+          76,
+          97,
+          81,
+          68,
+          59,
+          93,
+          76,
+          72,
+          79,
+          78,
+          72,
+          68,
+          69,
+          96,
+          77,
+          81,
+          83,
+          85,
+          75,
+          76,
+          81,
+          78,
+          74,
+          75,
+          78,
+          86,
+          86
+        ]
+      },
+      "mac_plan_npz_mb": 0.16
+    },
+    "stage1_adapted_vq4_pareto_frontier": {
+      "status": "ok",
+      "runs": {
+        "vq4_adapted_ldlq_uniform_2_0b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.824178,
+          "ppl": 16.8471,
+          "eval_s": 54.87,
+          "peak_gpu_gib": 31.177,
+          "mean_kl_top128_vs_4bit": 0.586487,
+          "avg_weight_bits": 2.0,
+          "group_size": 128,
+          "meta_bits_per_param": 0.125,
+          "effective_bpw": 2.125,
+          "est_expert_archive_gb": 7.97,
+          "delta_ppl_vs_4bit": 3.2621
+        },
+        "rrd_gptq4b_hot32_adapted_vq4_2_250b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.728616,
+          "ppl": 15.3117,
+          "eval_s": 66.14,
+          "peak_gpu_gib": 33.28,
+          "mean_kl_top128_vs_4bit": 0.402964,
+          "avg_weight_bits": 2.25,
+          "group_size": 128,
+          "meta_bits_per_param": 0.141,
+          "effective_bpw": 2.391,
+          "est_expert_archive_gb": 8.97,
+          "delta_ppl_vs_4bit": 1.7267
+        },
+        "rrd_gptq4b_hot64_adapted_vq4_2_500b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.66232,
+          "ppl": 14.3295,
+          "eval_s": 63.36,
+          "peak_gpu_gib": 34.173,
+          "mean_kl_top128_vs_4bit": 0.31288,
+          "avg_weight_bits": 2.5,
+          "group_size": 128,
+          "meta_bits_per_param": 0.156,
+          "effective_bpw": 2.656,
+          "est_expert_archive_gb": 9.96,
+          "delta_ppl_vs_4bit": 0.7445
+        },
+        "rrd_gptq4b_hot80_adapted_vq4_2_625b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.655076,
+          "ppl": 14.2261,
+          "eval_s": 61.56,
+          "peak_gpu_gib": 34.635,
+          "mean_kl_top128_vs_4bit": 0.283087,
+          "avg_weight_bits": 2.625,
+          "group_size": 128,
+          "meta_bits_per_param": 0.164,
+          "effective_bpw": 2.789,
+          "est_expert_archive_gb": 10.46,
+          "delta_ppl_vs_4bit": 0.6411
+        }
+      }
+    },
+    "stage2_adaptive_topk_and_32k_gate": {
+      "status": "ok",
+      "chosen_config": "rrd_gptq4b_hot80_adapted_vq4_2_625b_gs128",
+      "chosen_metrics": {
+        "tokens_evaluated": 8176,
+        "mean_nll": 2.655076,
+        "ppl": 14.2261,
+        "eval_s": 61.56,
+        "peak_gpu_gib": 34.635,
+        "mean_kl_top128_vs_4bit": 0.283087,
+        "avg_weight_bits": 2.625,
+        "group_size": 128,
+        "meta_bits_per_param": 0.164,
+        "effective_bpw": 2.789,
+        "est_expert_archive_gb": 10.46,
+        "delta_ppl_vs_4bit": 0.6411
+      },
+      "arc_quantized": {
+        "status": "ok",
+        "correct": 23,
+        "total": 40,
+        "acc": 0.575,
+        "elapsed_s": 266.87
+      },
+      "adaptive_sweep": {
+        "exact_top8": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.655076,
+          "ppl": 14.2261,
+          "eval_s": 70.48,
+          "peak_gpu_gib": 34.629,
+          "mean_kl_top128_vs_4bit": 0.283087,
+          "mean_kept_experts": 8.0,
+          "cold_read_savings_pct": 0.0
+        },
+        "adaptive_k4_thr003": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.659269,
+          "ppl": 14.2858,
+          "eval_s": 57.63,
+          "peak_gpu_gib": 32.971,
+          "mean_kl_top128_vs_4bit": 0.284478,
+          "mean_kept_experts": 7.995,
+          "cold_read_savings_pct": 0.06
+        },
+        "adaptive_k4_thr005": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.660026,
+          "ppl": 14.2967,
+          "eval_s": 57.28,
+          "peak_gpu_gib": 32.971,
+          "mean_kl_top128_vs_4bit": 0.286819,
+          "mean_kept_experts": 7.945,
+          "cold_read_savings_pct": 0.69
+        },
+        "adaptive_k4_thr007": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.691345,
+          "ppl": 14.7515,
+          "eval_s": 57.52,
+          "peak_gpu_gib": 32.971,
+          "mean_kl_top128_vs_4bit": 0.313443,
+          "mean_kept_experts": 7.621,
+          "cold_read_savings_pct": 4.74
+        }
+      },
+      "best_adaptive_under_0_30_kl": "adaptive_k4_thr005",
+      "passkey_32k_exact": {
+        "ctx_len": 32768,
+        "passed": 3,
+        "total": 3,
+        "trials": [
+          {
+            "depth": 0.15,
+            "prompt_tokens": 32755,
+            "ok": true,
+            "gen_preview": "\n53194\nRemember this important passkey n",
+            "kv_mb": 867.8,
+            "peak_gib": 35.409,
+            "elapsed_s": 277.87
+          },
+          {
+            "depth": 0.5,
+            "prompt_tokens": 32755,
+            "ok": true,
+            "gen_preview": "\n54428\nRemember this passkey number: 54",
+            "kv_mb": 867.8,
+            "peak_gib": 35.416,
+            "elapsed_s": 271.48
+          },
+          {
+            "depth": 0.85,
+            "prompt_tokens": 32755,
+            "ok": true,
+            "gen_preview": "\n55662\nRemember this passkey number: 55",
+            "kv_mb": 867.8,
+            "peak_gib": 35.416,
+            "elapsed_s": 269.19
+          }
+        ]
+      },
+      "passkey_32k_adaptive": {
+        "config": "adaptive_k4_thr005",
+        "ctx_len": 32768,
+        "passed": 3,
+        "total": 3,
+        "trials": [
+          {
+            "depth": 0.15,
+            "prompt_tokens": 32755,
+            "ok": true,
+            "gen_preview": "\n53194\nWhat is the 5-digit passkey numbe",
+            "kv_mb": 867.8,
+            "peak_gib": 35.409,
+            "elapsed_s": 270.03
+          },
+          {
+            "depth": 0.5,
+            "prompt_tokens": 32755,
+            "ok": true,
+            "gen_preview": "\n54428\nRemember this passkey number: 54",
+            "kv_mb": 867.8,
+            "peak_gib": 35.416,
+            "elapsed_s": 270.35
+          },
+          {
+            "depth": 0.85,
+            "prompt_tokens": 32755,
+            "ok": true,
+            "gen_preview": "\n55662\nRemember this passkey number: 55",
+            "kv_mb": 867.8,
+            "peak_gib": 35.393,
+            "elapsed_s": 269.68
+          }
+        ]
+      }
+    },
+    "stage3_qwen35_35b_vq4_ldlq_transfer": {
+      "status": "ok",
+      "baseline_4bit": {
+        "tokens_evaluated": 8176,
+        "mean_nll": 2.264724,
+        "ppl": 9.6285,
+        "eval_s": 100.5,
+        "peak_gpu_gib": 19.375
+      },
+      "runs": {
+        "qwen35_vq4_ldlq_uniform_2_0b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.42055,
+          "ppl": 11.252,
+          "eval_s": 21.53,
+          "peak_gpu_gib": 31.665,
+          "mean_kl_top128_vs_4bit": 0.138163,
+          "avg_weight_bits": 2.0,
+          "effective_bpw": 2.125,
+          "delta_ppl_vs_4bit": 1.6235
+        },
+        "qwen35_rrd_gptq4b_hot32_vq4_2_250b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.354656,
+          "ppl": 10.5345,
+          "eval_s": 31.83,
+          "peak_gpu_gib": 35.205,
+          "mean_kl_top128_vs_4bit": 0.080011,
+          "avg_weight_bits": 2.25,
+          "effective_bpw": 2.391,
+          "delta_ppl_vs_4bit": 0.906
+        },
+        "qwen35_rrd_gptq4b_hot64_vq4_2_500b_gs128": {
+          "tokens_evaluated": 8176,
+          "mean_nll": 2.329038,
+          "ppl": 10.2681,
+          "eval_s": 29.38,
+          "peak_gpu_gib": 36.02,
+          "mean_kl_top128_vs_4bit": 0.060299,
+          "avg_weight_bits": 2.5,
+          "effective_bpw": 2.656,
+          "delta_ppl_vs_4bit": 0.6396
+        }
+      },
+      "passkey_8k": {
+        "ctx_len": 8192,
+        "passed": 2,
+        "total": 3,
+        "trials": [
+          {
+            "depth": 0.15,
+            "prompt_tokens": 8179,
+            "ok": true,
+            "gen_preview": "\n\n<think>\n\n</think>\n\n53194<|endoftext|><",
+            "kv_mb": 226.41,
+            "peak_gib": 42.429,
+            "elapsed_s": 41.43
+          },
+          {
+            "depth": 0.5,
+            "prompt_tokens": 8179,
+            "ok": true,
+            "gen_preview": "\n\n<think>\n\n</think>\n\n54428<|endoftext|><",
+            "kv_mb": 226.41,
+            "peak_gib": 42.429,
+            "elapsed_s": 41.46
+          },
+          {
+            "depth": 0.85,
+            "prompt_tokens": 8179,
+            "ok": false,
+            "gen_preview": "\n\n<think>\nThinking Process:\n\n1.  **Analy",
+            "kv_mb": 226.41,
+            "peak_gib": 42.429,
+            "elapsed_s": 41.06
+          }
+        ]
+      }
+    }
+  },
+  "updated_at": "2026-12-15T02:43:21Z",
+  "finished_at": "2026-12-15T02:43:21Z"
+}

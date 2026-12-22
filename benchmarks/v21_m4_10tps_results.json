@@ -1,0 +1,709 @@
+{
+  "benchmark": "v2.1-M4 R-RD MoE + Hyper-Connection Lookahead + Worker-Metal + Zero-Replay 0.8B Spec (8 GB M2)",
+  "model": "Qwen4-35B-A3B-rrd-2.125bit-moe",
+  "draft_model": "Qwen3.5-0.8B-4bit",
+  "load_no_lookahead": {
+    "moe_pinned_mb": 1546.7,
+    "moe_cache_cap_mb": 512.0,
+    "moe_hc_lookahead": false,
+    "spec_enabled": false,
+    "moe_speculative_draft": null
+  },
+  "load_default": {
+    "moe_pinned_mb": 1546.7,
+    "moe_cache_cap_mb": 512.0,
+    "moe_hc_lookahead": true,
+    "spec_enabled": false,
+    "moe_speculative_draft": null
+  },
+  "load_spec": {
+    "moe_pinned_mb": 1546.7,
+    "moe_cache_cap_mb": 96.0,
+    "moe_hc_lookahead": true,
+    "spec_enabled": true,
+    "moe_speculative_draft": "Qwen3.5-0.8B-4bit"
+  },
+  "vm_swapusage_before_mb": {
+    "total": 9216.0,
+    "used": 8230.31,
+    "free": 985.69
+  },
+  "vm_swapusage_after_mb": {
+    "total": 11264.0,
+    "used": 9909.75,
+    "free": 1354.25
+  },
+  "vm_swap_used_delta_mb": 1679.44,
+  "max_peak_gpu_gb": 2.486,
+  "under_2_50_gb_budget": true,
+  "lossless_parity_32tok": {
+    "draft_loaded": true,
+    "tokens_checked": 32,
+    "lossless_greedy_match": true,
+    "spec_alpha": 0.1538,
+    "spec_tau": 1.4,
+    "spec_mode": "external_draft",
+    "peak_gb": 2.4425,
+    "mismatch_index": null
+  },
+  "cases": {
+    "rrd_no_lookahead": {
+      "summary": {
+        "n_trials": 3,
+        "decode_tps": {
+          "n": 3,
+          "median": 6.5,
+          "iqr": 0.55,
+          "min": 5.4,
+          "max": 6.5
+        },
+        "prefill_tps": {
+          "n": 3,
+          "median": 12.7,
+          "iqr": 0.75,
+          "min": 11.6,
+          "max": 13.1
+        },
+        "ttft_ms": {
+          "n": 3,
+          "median": 3941.0,
+          "iqr": 240.85,
+          "min": 3838.5,
+          "max": 4320.2
+        },
+        "peak_gb": {
+          "n": 3,
+          "median": 2.282,
+          "iqr": 0.0005,
+          "min": 2.281,
+          "max": 2.282
+        },
+        "cold_sync_loads": {
+          "n": 3,
+          "median": 17928.0,
+          "iqr": 1184.0,
+          "min": 17688.0,
+          "max": 20056.0
+        },
+        "ssd_read_gib": {
+          "n": 3,
+          "median": 17.936,
+          "iqr": 1.0294,
+          "min": 17.7725,
+          "max": 19.8314
+        },
+        "trial_hit_rate": {
+          "n": 3,
+          "median": 0.5212,
+          "iqr": 0.0263,
+          "min": 0.4739,
+          "max": 0.5265
+        },
+        "prefetch_hits": {
+          "n": 3,
+          "median": 0.0,
+          "iqr": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "prefetch_submitted": {
+          "n": 3,
+          "median": 0.0,
+          "iqr": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "lookahead_cold_hit_rate": {
+          "n": 3,
+          "median": 0.0,
+          "iqr": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "bypass_skips": {
+          "n": 3,
+          "median": 12675.0,
+          "iqr": 899.5,
+          "min": 12639.0,
+          "max": 14438.0
+        },
+        "wall_s": {
+          "n": 3,
+          "median": 23.714,
+          "iqr": 2.2195,
+          "min": 23.45,
+          "max": 27.889
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 27.889,
+          "decode_tps": 5.4,
+          "prefill_tps": 11.6,
+          "ttft_ms": 4320.2,
+          "peak_gb": 2.282,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 20056,
+          "ssd_read_gib": 19.8314,
+          "trial_hit_rate": 0.4739,
+          "prefetch_hits": 0,
+          "prefetch_submitted": 0,
+          "lookahead_cold_hit_rate": 0.0,
+          "bypass_skips": 14438,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "**Pascal\u2019s triangle provides the integer coefficients that define both finite difference operators and polynomial interpolation, linking discrete calculus to continuous approximati"
+        },
+        {
+          "trial": 2,
+          "wall_s": 23.45,
+          "decode_tps": 6.5,
+          "prefill_tps": 13.1,
+          "ttft_ms": 3838.5,
+          "peak_gb": 2.281,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 17928,
+          "ssd_read_gib": 17.936,
+          "trial_hit_rate": 0.5212,
+          "prefetch_hits": 0,
+          "prefetch_submitted": 0,
+          "lookahead_cold_hit_rate": 0.0,
+          "bypass_skips": 12675,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "**Pascal's triangle and binomial coefficients are the structural backbone of finite difference calculus because the $n$-th order finite difference operator $\\Delta^n$ applied to a "
+        },
+        {
+          "trial": 3,
+          "wall_s": 23.714,
+          "decode_tps": 6.5,
+          "prefill_tps": 12.7,
+          "ttft_ms": 3941.0,
+          "peak_gb": 2.282,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 17688,
+          "ssd_read_gib": 17.7725,
+          "trial_hit_rate": 0.5265,
+          "prefetch_hits": 0,
+          "prefetch_submitted": 0,
+          "lookahead_cold_hit_rate": 0.0,
+          "bypass_skips": 12639,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "Pascal's triangle entries $C(n,k)$ are the **coefficients in the forward finite difference operator** $\\Delta^k f(x) = \\sum_{j=0}^{k} (-1)^{k-j} C(k,j)\\, f(x+j)$. Each row of Pasca"
+        }
+      ]
+    },
+    "rrd_pipelined_default": {
+      "summary": {
+        "n_trials": 3,
+        "decode_tps": {
+          "n": 3,
+          "median": 6.8,
+          "iqr": 0.05,
+          "min": 6.8,
+          "max": 6.9
+        },
+        "prefill_tps": {
+          "n": 3,
+          "median": 12.8,
+          "iqr": 1.45,
+          "min": 10.5,
+          "max": 13.4
+        },
+        "ttft_ms": {
+          "n": 3,
+          "median": 3912.1,
+          "iqr": 525.45,
+          "min": 3748.2,
+          "max": 4799.1
+        },
+        "peak_gb": {
+          "n": 3,
+          "median": 2.286,
+          "iqr": 0.003,
+          "min": 2.282,
+          "max": 2.288
+        },
+        "cold_sync_loads": {
+          "n": 3,
+          "median": 6108.0,
+          "iqr": 140.0,
+          "min": 6084.0,
+          "max": 6364.0
+        },
+        "ssd_read_gib": {
+          "n": 3,
+          "median": 23.951,
+          "iqr": 1.0383,
+          "min": 23.5938,
+          "max": 25.6704
+        },
+        "trial_hit_rate": {
+          "n": 3,
+          "median": 0.5166,
+          "iqr": 0.0213,
+          "min": 0.4783,
+          "max": 0.521
+        },
+        "prefetch_hits": {
+          "n": 3,
+          "median": 12027.0,
+          "iqr": 822.5,
+          "min": 11849.0,
+          "max": 13494.0
+        },
+        "prefetch_submitted": {
+          "n": 3,
+          "median": 19017.0,
+          "iqr": 960.5,
+          "min": 18647.0,
+          "max": 20568.0
+        },
+        "lookahead_cold_hit_rate": {
+          "n": 3,
+          "median": 0.5523,
+          "iqr": 0.0125,
+          "min": 0.5492,
+          "max": 0.5742
+        },
+        "bypass_skips": {
+          "n": 3,
+          "median": 13005.0,
+          "iqr": 367.5,
+          "min": 12920.0,
+          "max": 13655.0
+        },
+        "wall_s": {
+          "n": 3,
+          "median": 22.632,
+          "iqr": 0.6205,
+          "min": 22.377,
+          "max": 23.618
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 23.618,
+          "decode_tps": 6.8,
+          "prefill_tps": 10.5,
+          "ttft_ms": 4799.1,
+          "peak_gb": 2.286,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 6084,
+          "ssd_read_gib": 23.5938,
+          "trial_hit_rate": 0.521,
+          "prefetch_hits": 11849,
+          "prefetch_submitted": 18647,
+          "lookahead_cold_hit_rate": 0.5492,
+          "bypass_skips": 12920,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "Pascal's triangle encodes the binomial coefficients $\\binom{n}{k}$ that govern discrete differentiation and Newton's form of polynomial interpolation. The connection is this: **the"
+        },
+        {
+          "trial": 2,
+          "wall_s": 22.632,
+          "decode_tps": 6.8,
+          "prefill_tps": 13.4,
+          "ttft_ms": 3748.2,
+          "peak_gb": 2.282,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 6364,
+          "ssd_read_gib": 25.6704,
+          "trial_hit_rate": 0.4783,
+          "prefetch_hits": 13494,
+          "prefetch_submitted": 20568,
+          "lookahead_cold_hit_rate": 0.5742,
+          "bypass_skips": 13655,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "**Pascal\u2019s triangle generates the finite differences needed to construct unique interpolating polynomials through discrete data points.** The connection is algebraic: rows of the t"
+        },
+        {
+          "trial": 3,
+          "wall_s": 22.377,
+          "decode_tps": 6.9,
+          "prefill_tps": 12.8,
+          "ttft_ms": 3912.1,
+          "peak_gb": 2.288,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 6108,
+          "ssd_read_gib": 23.951,
+          "trial_hit_rate": 0.5166,
+          "prefetch_hits": 12027,
+          "prefetch_submitted": 19017,
+          "lookahead_cold_hit_rate": 0.5523,
+          "bypass_skips": 13005,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "**The core link:** Pascal's triangle rows are precisely the coefficient vectors of finite difference operators, and those operators are what enable discrete polynomial interpolatio"
+        }
+      ]
+    },
+    "rrd_sustained_480tok": {
+      "summary": {
+        "n_trials": 1,
+        "decode_tps": {
+          "n": 1,
+          "median": 6.7,
+          "iqr": 0.0,
+          "min": 6.7,
+          "max": 6.7
+        },
+        "prefill_tps": {
+          "n": 1,
+          "median": 15.5,
+          "iqr": 0.0,
+          "min": 15.5,
+          "max": 15.5
+        },
+        "ttft_ms": {
+          "n": 1,
+          "median": 4542.8,
+          "iqr": 0.0,
+          "min": 4542.8,
+          "max": 4542.8
+        },
+        "peak_gb": {
+          "n": 1,
+          "median": 2.295,
+          "iqr": 0.0,
+          "min": 2.295,
+          "max": 2.295
+        },
+        "cold_sync_loads": {
+          "n": 1,
+          "median": 24748.0,
+          "iqr": 0.0,
+          "min": 24748.0,
+          "max": 24748.0
+        },
+        "ssd_read_gib": {
+          "n": 1,
+          "median": 77.8697,
+          "iqr": 0.0,
+          "min": 77.8697,
+          "max": 77.8697
+        },
+        "trial_hit_rate": {
+          "n": 1,
+          "median": 0.5886,
+          "iqr": 0.0,
+          "min": 0.5886,
+          "max": 0.5886
+        },
+        "prefetch_hits": {
+          "n": 1,
+          "median": 36174.0,
+          "iqr": 0.0,
+          "min": 36174.0,
+          "max": 36174.0
+        },
+        "prefetch_submitted": {
+          "n": 1,
+          "median": 65282.0,
+          "iqr": 0.0,
+          "min": 65282.0,
+          "max": 65282.0
+        },
+        "lookahead_cold_hit_rate": {
+          "n": 1,
+          "median": 0.5558,
+          "iqr": 0.0,
+          "min": 0.5558,
+          "max": 0.5558
+        },
+        "bypass_skips": {
+          "n": 1,
+          "median": 44228.0,
+          "iqr": 0.0,
+          "min": 44228.0,
+          "max": 44228.0
+        },
+        "wall_s": {
+          "n": 1,
+          "median": 76.588,
+          "iqr": 0.0,
+          "min": 76.588,
+          "max": 76.588
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 76.588,
+          "decode_tps": 6.7,
+          "prefill_tps": 15.5,
+          "ttft_ms": 4542.8,
+          "peak_gb": 2.295,
+          "prompt_tokens": 70,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 24748,
+          "ssd_read_gib": 77.8697,
+          "trial_hit_rate": 0.5886,
+          "prefetch_hits": 36174,
+          "prefetch_submitted": 65282,
+          "lookahead_cold_hit_rate": 0.5558,
+          "bypass_skips": 44228,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "# Binomial Finite Differences: Derivation, Numerical Examples, and Interpolation Comparison\n\n## 1. The Binomial Finite-Difference Identity\n\n### Definition of the Forward Difference"
+        }
+      ]
+    },
+    "rrd_pdf_3k_pipelined": {
+      "summary": {
+        "n_trials": 1,
+        "decode_tps": {
+          "n": 1,
+          "median": 6.3,
+          "iqr": 0.0,
+          "min": 6.3,
+          "max": 6.3
+        },
+        "prefill_tps": {
+          "n": 1,
+          "median": 153.4,
+          "iqr": 0.0,
+          "min": 153.4,
+          "max": 153.4
+        },
+        "ttft_ms": {
+          "n": 1,
+          "median": 23314.4,
+          "iqr": 0.0,
+          "min": 23314.4,
+          "max": 23314.4
+        },
+        "peak_gb": {
+          "n": 1,
+          "median": 2.356,
+          "iqr": 0.0,
+          "min": 2.356,
+          "max": 2.356
+        },
+        "cold_sync_loads": {
+          "n": 1,
+          "median": 7545.0,
+          "iqr": 0.0,
+          "min": 7545.0,
+          "max": 7545.0
+        },
+        "ssd_read_gib": {
+          "n": 1,
+          "median": 32.6119,
+          "iqr": 0.0,
+          "min": 32.6119,
+          "max": 32.6119
+        },
+        "trial_hit_rate": {
+          "n": 1,
+          "median": 0.3901,
+          "iqr": 0.0,
+          "min": 0.3901,
+          "max": 0.3901
+        },
+        "prefetch_hits": {
+          "n": 1,
+          "median": 14643.0,
+          "iqr": 0.0,
+          "min": 14643.0,
+          "max": 14643.0
+        },
+        "prefetch_submitted": {
+          "n": 1,
+          "median": 23492.0,
+          "iqr": 0.0,
+          "min": 23492.0,
+          "max": 23492.0
+        },
+        "lookahead_cold_hit_rate": {
+          "n": 1,
+          "median": 0.4904,
+          "iqr": 0.0,
+          "min": 0.4904,
+          "max": 0.4904
+        },
+        "bypass_skips": {
+          "n": 1,
+          "median": 14977.0,
+          "iqr": 0.0,
+          "min": 14977.0,
+          "max": 14977.0
+        },
+        "wall_s": {
+          "n": 1,
+          "median": 43.848,
+          "iqr": 0.0,
+          "min": 43.848,
+          "max": 43.848
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 43.848,
+          "decode_tps": 6.3,
+          "prefill_tps": 153.4,
+          "ttft_ms": 23314.4,
+          "peak_gb": 2.356,
+          "prompt_tokens": 3576,
+          "moe_layer_major_prefill": true,
+          "cold_sync_loads": 7545,
+          "ssd_read_gib": 32.6119,
+          "trial_hit_rate": 0.3901,
+          "prefetch_hits": 14643,
+          "prefetch_submitted": 23492,
+          "lookahead_cold_hit_rate": 0.4904,
+          "bypass_skips": 14977,
+          "spec_mode": null,
+          "spec_alpha": null,
+          "spec_tau": null,
+          "text_preview": "**Analysis of the Mathematical Document**\n\nThe text is heavily repetitive and presents the following claims:\n\n**Equation I (the reformulation):** Integer exponentiation is recast a"
+        }
+      ]
+    },
+    "rrd_spec_08b_128tok": {
+      "summary": {
+        "n_trials": 1,
+        "decode_tps": {
+          "n": 1,
+          "median": 3.7,
+          "iqr": 0.0,
+          "min": 3.7,
+          "max": 3.7
+        },
+        "prefill_tps": {
+          "n": 1,
+          "median": 12.0,
+          "iqr": 0.0,
+          "min": 12.0,
+          "max": 12.0
+        },
+        "ttft_ms": {
+          "n": 1,
+          "median": 4168.8,
+          "iqr": 0.0,
+          "min": 4168.8,
+          "max": 4168.8
+        },
+        "peak_gb": {
+          "n": 1,
+          "median": 2.486,
+          "iqr": 0.0,
+          "min": 2.486,
+          "max": 2.486
+        },
+        "cold_sync_loads": {
+          "n": 1,
+          "median": 42490.0,
+          "iqr": 0.0,
+          "min": 42490.0,
+          "max": 42490.0
+        },
+        "ssd_read_gib": {
+          "n": 1,
+          "median": 38.8898,
+          "iqr": 0.0,
+          "min": 38.8898,
+          "max": 38.8898
+        },
+        "trial_hit_rate": {
+          "n": 1,
+          "median": 0.0354,
+          "iqr": 0.0,
+          "min": 0.0354,
+          "max": 0.0354
+        },
+        "prefetch_hits": {
+          "n": 1,
+          "median": 197.0,
+          "iqr": 0.0,
+          "min": 197.0,
+          "max": 197.0
+        },
+        "prefetch_submitted": {
+          "n": 1,
+          "median": 259.0,
+          "iqr": 0.0,
+          "min": 259.0,
+          "max": 259.0
+        },
+        "lookahead_cold_hit_rate": {
+          "n": 1,
+          "median": 0.0042,
+          "iqr": 0.0,
+          "min": 0.0042,
+          "max": 0.0042
+        },
+        "bypass_skips": {
+          "n": 1,
+          "median": 34699.0,
+          "iqr": 0.0,
+          "min": 34699.0,
+          "max": 34699.0
+        },
+        "spec_alpha": {
+          "n": 1,
+          "median": 0.4013,
+          "iqr": 0.0,
+          "min": 0.4013,
+          "max": 0.4013
+        },
+        "spec_tau": {
+          "n": 1,
+          "median": 2.0,
+          "iqr": 0.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "wall_s": {
+          "n": 1,
+          "median": 38.081,
+          "iqr": 0.0,
+          "min": 38.081,
+          "max": 38.081
+        }
+      },
+      "trials": [
+        {
+          "trial": 1,
+          "wall_s": 38.081,
+          "decode_tps": 3.7,
+          "prefill_tps": 12.0,
+          "ttft_ms": 4168.8,
+          "peak_gb": 2.486,
+          "prompt_tokens": 50,
+          "moe_layer_major_prefill": false,
+          "cold_sync_loads": 42490,
+          "ssd_read_gib": 38.8898,
+          "trial_hit_rate": 0.0354,
+          "prefetch_hits": 197,
+          "prefetch_submitted": 259,
+          "lookahead_cold_hit_rate": 0.0042,
+          "bypass_skips": 34699,
+          "spec_mode": "external_draft",
+          "spec_alpha": 0.4013,
+          "spec_tau": 2.0,
+          "text_preview": "Pascal's triangle encodes the same combinatorial structure as finite differences: each entry $\\binom{n}{k}$ counts the number of ways to select $k$ items from $n$, which mirrors ho"
+        }
+      ]
+    }
+  }
+}

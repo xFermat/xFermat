@@ -1,0 +1,125 @@
+{
+  "benchmark": "v2212_public_qwen35_rrd_agent_and_48k_m2_8gb",
+  "timestamp_iso": "2026-12-21T06:22:12+0100",
+  "hardware": "Apple Silicon M2 Unified Memory (8 GB, mlx 0.32.4)",
+  "vm_swap_used_before_mb": 9068.94,
+  "qwen35_rrd_live_agent_loops": {
+    "model": "Qwen3.5-35B-A3B-rrd-2.125bit-moe",
+    "boot_s": 4.091,
+    "boot_resident_mb": 409.5,
+    "swap_before_mb": 9068.94,
+    "swap_after_mb": 10524.12,
+    "openai_tool_loop": {
+      "turn1_emitted_tool_calls": true,
+      "turn1_tool_calls": [
+        {
+          "id": "call_43d28506fb24",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Athens\"}"
+          }
+        }
+      ],
+      "turn1_finish_reason": "tool_calls",
+      "turn1_headers_present": true,
+      "turn1_decode_tok_s": 4.24,
+      "turn1_peak_gpu_gb": 1.9629,
+      "turn2_reply": "The weather in Athens is currently sunny with a temperature of 21\u00b0C.",
+      "turn2_contains_21": true,
+      "turn2_headers_present": true,
+      "turn2_decode_tok_s": 4.34,
+      "turn2_peak_gpu_gb": 1.9302
+    },
+    "anthropic_tool_loop": {
+      "turn1_emitted_tool_use": true,
+      "turn1_tool_use": [
+        {
+          "type": "tool_use",
+          "id": "toolu_a158a868d582",
+          "name": "get_weather",
+          "input": {
+            "city": "Berlin"
+          }
+        }
+      ],
+      "turn1_stop_reason": "tool_use",
+      "turn1_decode_tok_s": 4.83,
+      "turn1_peak_gpu_gb": 1.9533,
+      "turn2_sse_events": [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop"
+      ],
+      "turn2_sse_order_ok": true,
+      "turn2_reply": "The current weather in Berlin is 14\u00b0C and clear.",
+      "turn2_contains_14": true,
+      "turn2_peak_gpu_gb": 1.9431
+    },
+    "response_format_json_object": {
+      "reply": "{\"answer\": 42}",
+      "valid_json_answer_42": true,
+      "decode_tok_s": 4.43,
+      "peak_gpu_gb": 1.925
+    },
+    "max_peak_gpu_gb": 1.9629,
+    "all_under_2_45_gb": true,
+    "all_under_2_50_gb": true
+  },
+  "qwen35_rrd_48k_ultra_1_85b": {
+    "kv_preset": "ultra_1_85b",
+    "boot_s": 2.712,
+    "boot_resident_mb": 409.5,
+    "swap_before_mb": 10412.12,
+    "swap_after_mb": 10773.56,
+    "cold_48k": {
+      "ttft_ms": 504975.32,
+      "wall_ms": 507317.97,
+      "prefill_ms": 504832.05,
+      "prefill_tok_s": 95.27,
+      "prompt_tokens": 48093,
+      "cached_tokens": 0,
+      "completion_tokens": 6,
+      "server_decode_tok_s": 2.53,
+      "client_decode_tok_s": 2.52,
+      "kv_mb": 209.549,
+      "peak_gpu_gb": 2.4101,
+      "prefix_hit": false,
+      "doc_cache_hit": false,
+      "reply": "904217",
+      "passkey_hit": true
+    },
+    "turn2_48k": {
+      "ttft_ms": 4711.98,
+      "wall_ms": 6804.23,
+      "prefill_ms": 4488.44,
+      "prefill_tok_s": 6.46,
+      "prompt_tokens": 48118,
+      "cached_tokens": 48089,
+      "completion_tokens": 6,
+      "server_decode_tok_s": 2.89,
+      "client_decode_tok_s": 2.93,
+      "kv_mb": 210.037,
+      "peak_gpu_gb": 2.0083,
+      "prefix_hit": true,
+      "doc_cache_hit": false,
+      "reply": "904217",
+      "passkey_hit": true
+    },
+    "max_peak_gpu_gb": 2.4101,
+    "all_under_2_45_gb": true,
+    "all_under_2_50_gb": true
+  },
+  "optional_qwen35_rrd_64k": {
+    "attempted": false,
+    "reason": "48K gate not met (cold_peak=2.4101GB > 2.30GB or prefill_s=504.8s > 450s)"
+  },
+  "elapsed_s": 573.91,
+  "vm_swap_used_after_mb": 10669.56,
+  "fermat_max_peak_gpu_gb": 2.4101,
+  "all_under_2_45_gb": true,
+  "all_under_2_50_gb": true
+}

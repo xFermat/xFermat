@@ -1,0 +1,724 @@
+{
+  "benchmark": "v221_public_moe_serve_m2_8gb",
+  "timestamp_iso": "2026-12-21T01:39:50+0100",
+  "hardware": "Apple Silicon M2 Unified Memory (8 GB, mlx 0.32.4)",
+  "elapsed_s": 650.91,
+  "vm_swap_used_before_mb": 9211.31,
+  "vm_swap_used_after_mb": 11312.25,
+  "max_peak_gpu_gb": 2.4133,
+  "all_under_2_50_gb": true,
+  "qwen4_35b_rrd_2_125bit": {
+    "bundle": "/Users/aris/.fermat/models/Qwen4-35B-A3B-rrd-2.125bit-moe",
+    "moe_cache_mb": 512.0,
+    "boot_s": 5.006,
+    "health_status": 200,
+    "health": {
+      "status": "ok",
+      "version": "2.2.0",
+      "kv_preset": "balanced_3_16b",
+      "kv_bits": 4,
+      "compressed_layers": 0,
+      "moe_streaming": true,
+      "prefix_cache": true
+    },
+    "models_status": 200,
+    "model_entry": {
+      "id": "/Users/aris/.fermat/models/Qwen4-35B-A3B-rrd-2.125bit-moe",
+      "object": "model",
+      "created": 1797812939,
+      "owned_by": "xfermat",
+      "x_fermat": {
+        "source_model": "/Users/aris/.fermat/models/Qwen4-35B-A3B-rrd-2.125bit-moe",
+        "kv_preset": "balanced_3_16b",
+        "kv_bits": 4,
+        "prefix_cache": true,
+        "doc_cache": false,
+        "moe_streaming": true
+      }
+    },
+    "chat_4k_layer_major": {
+      "trials_cold": [
+        {
+          "ttft_ms": 31010.48,
+          "wall_ms": 35623.89,
+          "prefill_ms": 30969.5,
+          "prefill_tok_s": 131.77,
+          "prompt_tokens": 4081,
+          "cached_tokens": 0,
+          "completion_tokens": 24,
+          "token_events": 24,
+          "server_decode_tok_s": 5.2,
+          "client_decode_tok_s": 4.99,
+          "kv_mb": 167.797,
+          "peak_gpu_gb": 2.2023,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "**Write-ahead logging** guarantees crash durability by flushing sequential redo "
+        },
+        {
+          "ttft_ms": 28173.81,
+          "wall_ms": 31972.38,
+          "prefill_ms": 28164.97,
+          "prefill_tok_s": 145.64,
+          "prompt_tokens": 4102,
+          "cached_tokens": 0,
+          "completion_tokens": 24,
+          "token_events": 24,
+          "server_decode_tok_s": 6.33,
+          "client_decode_tok_s": 6.06,
+          "kv_mb": 167.797,
+          "peak_gpu_gb": 2.1979,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "**Write-ahead logging** guarantees crash durability by flushing sequential redo "
+        },
+        {
+          "ttft_ms": 28003.13,
+          "wall_ms": 32166.55,
+          "prefill_ms": 27987.4,
+          "prefill_tok_s": 145.89,
+          "prompt_tokens": 4083,
+          "cached_tokens": 0,
+          "completion_tokens": 24,
+          "token_events": 24,
+          "server_decode_tok_s": 5.76,
+          "client_decode_tok_s": 5.52,
+          "kv_mb": 167.797,
+          "peak_gpu_gb": 2.2,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "Based on the document, **write-ahead logging** guarantees crash durability by fl"
+        }
+      ],
+      "trials_turn2_reuse": [
+        {
+          "ttft_ms": 3612.77,
+          "wall_ms": 6452.3,
+          "prefill_ms": 3590.48,
+          "prefill_tok_s": 6.96,
+          "prompt_tokens": 4129,
+          "cached_tokens": 4104,
+          "completion_tokens": 17,
+          "token_events": 17,
+          "server_decode_tok_s": 5.99,
+          "client_decode_tok_s": 6.09,
+          "kv_mb": 167.797,
+          "peak_gpu_gb": 2.2193,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": "MVCC avoids blocking concurrent transactional writers by allowing analytical rea"
+        },
+        {
+          "ttft_ms": 3443.66,
+          "wall_ms": 6299.69,
+          "prefill_ms": 3425.91,
+          "prefill_tok_s": 7.3,
+          "prompt_tokens": 4150,
+          "cached_tokens": 4125,
+          "completion_tokens": 17,
+          "token_events": 17,
+          "server_decode_tok_s": 5.96,
+          "client_decode_tok_s": 6.01,
+          "kv_mb": 167.797,
+          "peak_gpu_gb": 2.218,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": "MVCC avoids blocking concurrent transactional writers by allowing analytical rea"
+        },
+        {
+          "ttft_ms": 3589.65,
+          "wall_ms": 6662.03,
+          "prefill_ms": 3570.77,
+          "prefill_tok_s": 7.0,
+          "prompt_tokens": 4131,
+          "cached_tokens": 4106,
+          "completion_tokens": 19,
+          "token_events": 19,
+          "server_decode_tok_s": 6.19,
+          "client_decode_tok_s": 6.27,
+          "kv_mb": 167.797,
+          "peak_gpu_gb": 2.2163,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": "MVCC avoids blocking concurrent transactional writers, allowing analytical reade"
+        }
+      ],
+      "summary_cold": {
+        "prefill_tok_s": {
+          "n": 3,
+          "median": 145.64,
+          "iqr": 14.12,
+          "min": 131.77,
+          "max": 145.89,
+          "samples": [
+            131.77,
+            145.64,
+            145.89
+          ]
+        },
+        "ttft_ms": {
+          "n": 3,
+          "median": 28173.81,
+          "iqr": 3007.35,
+          "min": 28003.13,
+          "max": 31010.48,
+          "samples": [
+            31010.48,
+            28173.81,
+            28003.13
+          ]
+        },
+        "client_decode_tok_s": {
+          "n": 3,
+          "median": 5.52,
+          "iqr": 1.07,
+          "min": 4.99,
+          "max": 6.06,
+          "samples": [
+            4.99,
+            6.06,
+            5.52
+          ]
+        },
+        "server_decode_tok_s": {
+          "n": 3,
+          "median": 5.76,
+          "iqr": 1.13,
+          "min": 5.2,
+          "max": 6.33,
+          "samples": [
+            5.2,
+            6.33,
+            5.76
+          ]
+        },
+        "peak_gpu_gb": {
+          "n": 3,
+          "median": 2.2,
+          "iqr": 0.004,
+          "min": 2.198,
+          "max": 2.202,
+          "samples": [
+            2.202,
+            2.198,
+            2.2
+          ]
+        },
+        "kv_mb": {
+          "n": 3,
+          "median": 167.797,
+          "iqr": 0.0,
+          "min": 167.797,
+          "max": 167.797,
+          "samples": [
+            167.797,
+            167.797,
+            167.797
+          ]
+        }
+      },
+      "summary_turn2_reuse": {
+        "ttft_ms": {
+          "n": 3,
+          "median": 3589.65,
+          "iqr": 169.11,
+          "min": 3443.66,
+          "max": 3612.77,
+          "samples": [
+            3612.77,
+            3443.66,
+            3589.65
+          ]
+        },
+        "client_decode_tok_s": {
+          "n": 3,
+          "median": 6.09,
+          "iqr": 0.26,
+          "min": 6.01,
+          "max": 6.27,
+          "samples": [
+            6.09,
+            6.01,
+            6.27
+          ]
+        },
+        "server_decode_tok_s": {
+          "n": 3,
+          "median": 5.99,
+          "iqr": 0.23,
+          "min": 5.96,
+          "max": 6.19,
+          "samples": [
+            5.99,
+            5.96,
+            6.19
+          ]
+        },
+        "peak_gpu_gb": {
+          "n": 3,
+          "median": 2.218,
+          "iqr": 0.003,
+          "min": 2.216,
+          "max": 2.219,
+          "samples": [
+            2.219,
+            2.218,
+            2.216
+          ]
+        },
+        "all_prefix_hits": true,
+        "cached_tokens_median": 4106.0
+      }
+    },
+    "chat_8k_layer_major": {
+      "trials_cold": [
+        {
+          "ttft_ms": 58348.99,
+          "wall_ms": 62267.17,
+          "prefill_ms": 58324.94,
+          "prefill_tok_s": 137.97,
+          "prompt_tokens": 8047,
+          "cached_tokens": 0,
+          "completion_tokens": 20,
+          "token_events": 20,
+          "server_decode_tok_s": 5.12,
+          "client_decode_tok_s": 4.85,
+          "kv_mb": 261.547,
+          "peak_gpu_gb": 2.4132,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "**Write-ahead logging** guarantees crash durability by flushing sequential redo "
+        },
+        {
+          "ttft_ms": 74198.56,
+          "wall_ms": 78995.13,
+          "prefill_ms": 74167.97,
+          "prefill_tok_s": 108.5,
+          "prompt_tokens": 8047,
+          "cached_tokens": 0,
+          "completion_tokens": 20,
+          "token_events": 20,
+          "server_decode_tok_s": 4.16,
+          "client_decode_tok_s": 3.96,
+          "kv_mb": 261.547,
+          "peak_gpu_gb": 2.4133,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "**Write-ahead logging** guarantees crash durability in relational databases by f"
+        }
+      ],
+      "trials_turn2_reuse": [
+        {
+          "ttft_ms": 3876.99,
+          "wall_ms": 7264.63,
+          "prefill_ms": 3804.0,
+          "prefill_tok_s": 6.05,
+          "prompt_tokens": 8089,
+          "cached_tokens": 8066,
+          "completion_tokens": 19,
+          "token_events": 19,
+          "server_decode_tok_s": 5.62,
+          "client_decode_tok_s": 5.65,
+          "kv_mb": 261.547,
+          "peak_gpu_gb": 2.3122,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": "Sparse routed MoE experts stay streamed on demand from NVMe SSD over aligned pre"
+        },
+        {
+          "ttft_ms": 4318.79,
+          "wall_ms": 8142.21,
+          "prefill_ms": 4274.01,
+          "prefill_tok_s": 5.38,
+          "prompt_tokens": 8089,
+          "cached_tokens": 8066,
+          "completion_tokens": 19,
+          "token_events": 19,
+          "server_decode_tok_s": 4.97,
+          "client_decode_tok_s": 4.96,
+          "kv_mb": 261.547,
+          "peak_gpu_gb": 2.3072,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": "Sparse routed MoE experts stay streamed on demand from NVMe SSD over aligned pre"
+        }
+      ],
+      "summary_cold": {
+        "prefill_tok_s": {
+          "n": 2,
+          "median": 123.235,
+          "iqr": 44.205,
+          "min": 108.5,
+          "max": 137.97,
+          "samples": [
+            137.97,
+            108.5
+          ]
+        },
+        "ttft_ms": {
+          "n": 2,
+          "median": 66273.775,
+          "iqr": 23774.355,
+          "min": 58348.99,
+          "max": 74198.56,
+          "samples": [
+            58348.99,
+            74198.56
+          ]
+        },
+        "client_decode_tok_s": {
+          "n": 2,
+          "median": 4.405,
+          "iqr": 1.335,
+          "min": 3.96,
+          "max": 4.85,
+          "samples": [
+            4.85,
+            3.96
+          ]
+        },
+        "server_decode_tok_s": {
+          "n": 2,
+          "median": 4.64,
+          "iqr": 1.44,
+          "min": 4.16,
+          "max": 5.12,
+          "samples": [
+            5.12,
+            4.16
+          ]
+        },
+        "peak_gpu_gb": {
+          "n": 2,
+          "median": 2.413,
+          "iqr": 0.0,
+          "min": 2.413,
+          "max": 2.413,
+          "samples": [
+            2.413,
+            2.413
+          ]
+        },
+        "kv_mb": {
+          "n": 2,
+          "median": 261.547,
+          "iqr": 0.0,
+          "min": 261.547,
+          "max": 261.547,
+          "samples": [
+            261.547,
+            261.547
+          ]
+        }
+      },
+      "summary_turn2_reuse": {
+        "ttft_ms": {
+          "n": 2,
+          "median": 4097.89,
+          "iqr": 662.7,
+          "min": 3876.99,
+          "max": 4318.79,
+          "samples": [
+            3876.99,
+            4318.79
+          ]
+        },
+        "client_decode_tok_s": {
+          "n": 2,
+          "median": 5.305,
+          "iqr": 1.035,
+          "min": 4.96,
+          "max": 5.65,
+          "samples": [
+            5.65,
+            4.96
+          ]
+        },
+        "peak_gpu_gb": {
+          "n": 2,
+          "median": 2.31,
+          "iqr": 0.007,
+          "min": 2.307,
+          "max": 2.312,
+          "samples": [
+            2.312,
+            2.307
+          ]
+        },
+        "all_prefix_hits": true
+      }
+    },
+    "chat_4k_baseline_chunked_512": {
+      "ttft_ms": 194060.98,
+      "wall_ms": 197120.35,
+      "prefill_ms": 194013.44,
+      "prefill_tok_s": 21.15,
+      "prompt_tokens": 4103,
+      "cached_tokens": 0,
+      "completion_tokens": 16,
+      "token_events": 16,
+      "server_decode_tok_s": 5.2,
+      "client_decode_tok_s": 4.91,
+      "kv_mb": 167.797,
+      "peak_gpu_gb": 2.3592,
+      "prefix_hit": false,
+      "moe_layer_major_prefill": false,
+      "text_preview": "**Write-ahead logging** guarantees crash durability by flushing sequential redo "
+    },
+    "speedups": {
+      "layer_major_vs_chunked_512_4k_ttft_x": 6.888,
+      "layer_major_vs_chunked_512_4k_prefill_tps_x": 6.886,
+      "turn2_reuse_vs_cold_4k_ttft_x": 7.849
+    },
+    "anthropic_tool_use": {
+      "json_status": 200,
+      "json_stop_reason": "tool_use",
+      "json_content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_4dc490e379ff",
+          "name": "read_file",
+          "input": {
+            "path": "README.md"
+          }
+        }
+      ],
+      "json_x_fermat": {
+        "kv_mb": 67.797,
+        "prefix_hit": false,
+        "doc_hit": false,
+        "moe_layer_major_prefill": true,
+        "cached_tokens": 0,
+        "prefill_ms": 9605.08,
+        "decode_tok_s": 4.76,
+        "peak_gpu_gb": 2.0965
+      },
+      "sse": {
+        "ttft_ms": 11923.24,
+        "wall_ms": 11923.67,
+        "events": [
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop"
+        ],
+        "has_tool_use": true,
+        "has_input_json_delta": true,
+        "has_stop_reason_tool_use": true,
+        "has_message_stop": true
+      }
+    },
+    "final_engine_stats": {
+      "requests": 13,
+      "prefix_hits": 5,
+      "doc_cache_hits": 0,
+      "layer_major_prefills": 7,
+      "total_prompt_tokens": 61433,
+      "total_cached_tokens": 28467,
+      "total_completion_tokens": 269,
+      "last_kv_mb": 67.797,
+      "last_prefill_ms": 7649.61,
+      "last_decode_tok_s": 5.91,
+      "peak_gpu_gb": 2.4133
+    }
+  },
+  "qwen35_35b_2_5bit": {
+    "bundle": "/Users/aris/.fermat/models/Qwen3.5-35B-A3B-2.5bit-moe",
+    "moe_cache_mb": 512.0,
+    "boot_s": 2.881,
+    "health_status": 200,
+    "health": {
+      "status": "ok",
+      "version": "2.2.0",
+      "kv_preset": "balanced_3_16b",
+      "kv_bits": 4,
+      "compressed_layers": 10,
+      "moe_streaming": true,
+      "prefix_cache": true
+    },
+    "completions_4k_layer_major": {
+      "trials_cold": [
+        {
+          "ttft_ms": 57219.43,
+          "wall_ms": 62851.82,
+          "prefill_ms": 57193.75,
+          "prefill_tok_s": 71.34,
+          "prompt_tokens": 4080,
+          "cached_tokens": 0,
+          "completion_tokens": 16,
+          "token_events": 16,
+          "server_decode_tok_s": 2.84,
+          "client_decode_tok_s": 2.66,
+          "kv_mb": 79.306,
+          "peak_gpu_gb": 1.9863,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "\n\n<think>\n\n</think>\n\nBased on the document:\n\n*   **Write-ahead"
+        },
+        {
+          "ttft_ms": 34201.25,
+          "wall_ms": 40270.62,
+          "prefill_ms": 34183.83,
+          "prefill_tok_s": 119.35,
+          "prompt_tokens": 4080,
+          "cached_tokens": 0,
+          "completion_tokens": 16,
+          "token_events": 16,
+          "server_decode_tok_s": 2.64,
+          "client_decode_tok_s": 2.47,
+          "kv_mb": 79.306,
+          "peak_gpu_gb": 1.9852,
+          "prefix_hit": false,
+          "moe_layer_major_prefill": true,
+          "text_preview": "\n\n<think>\n\n</think>\n\nBased on the document:\n\n*   **Write-ahead"
+        }
+      ],
+      "trials_turn2_reuse": [
+        {
+          "ttft_ms": 2058.65,
+          "wall_ms": 7961.5,
+          "prefill_ms": 1931.42,
+          "prefill_tok_s": 2.07,
+          "prompt_tokens": 4099,
+          "cached_tokens": 4095,
+          "completion_tokens": 16,
+          "token_events": 16,
+          "server_decode_tok_s": 2.71,
+          "client_decode_tok_s": 2.54,
+          "kv_mb": 78.692,
+          "peak_gpu_gb": 1.9892,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": " Write-ahead logging guarantees crash durability by flushing redo records to non"
+        },
+        {
+          "ttft_ms": 1047.27,
+          "wall_ms": 7138.82,
+          "prefill_ms": 1023.99,
+          "prefill_tok_s": 3.91,
+          "prompt_tokens": 4099,
+          "cached_tokens": 4095,
+          "completion_tokens": 16,
+          "token_events": 16,
+          "server_decode_tok_s": 2.63,
+          "client_decode_tok_s": 2.46,
+          "kv_mb": 78.692,
+          "peak_gpu_gb": 1.9892,
+          "prefix_hit": true,
+          "moe_layer_major_prefill": false,
+          "text_preview": " Write-ahead logging guarantees crash durability by flushing redo records to non"
+        }
+      ],
+      "summary_cold": {
+        "prefill_tok_s": {
+          "n": 2,
+          "median": 95.345,
+          "iqr": 72.015,
+          "min": 71.34,
+          "max": 119.35,
+          "samples": [
+            71.34,
+            119.35
+          ]
+        },
+        "ttft_ms": {
+          "n": 2,
+          "median": 45710.34,
+          "iqr": 34527.27,
+          "min": 34201.25,
+          "max": 57219.43,
+          "samples": [
+            57219.43,
+            34201.25
+          ]
+        },
+        "client_decode_tok_s": {
+          "n": 2,
+          "median": 2.565,
+          "iqr": 0.285,
+          "min": 2.47,
+          "max": 2.66,
+          "samples": [
+            2.66,
+            2.47
+          ]
+        },
+        "peak_gpu_gb": {
+          "n": 2,
+          "median": 1.986,
+          "iqr": 0.002,
+          "min": 1.985,
+          "max": 1.986,
+          "samples": [
+            1.986,
+            1.985
+          ]
+        },
+        "kv_mb": {
+          "n": 2,
+          "median": 79.306,
+          "iqr": 0.0,
+          "min": 79.306,
+          "max": 79.306,
+          "samples": [
+            79.306,
+            79.306
+          ]
+        }
+      },
+      "summary_turn2_reuse": {
+        "ttft_ms": {
+          "n": 2,
+          "median": 1552.96,
+          "iqr": 1517.07,
+          "min": 1047.27,
+          "max": 2058.65,
+          "samples": [
+            2058.65,
+            1047.27
+          ]
+        },
+        "all_prefix_hits": true
+      }
+    },
+    "anthropic_tool_use": {
+      "json_status": 200,
+      "json_stop_reason": "tool_use",
+      "json_content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_f40358bf6df4",
+          "name": "read_file",
+          "input": {
+            "path": "README.md"
+          }
+        }
+      ],
+      "json_x_fermat": {
+        "kv_mb": 63.324,
+        "prefix_hit": false,
+        "doc_hit": false,
+        "moe_layer_major_prefill": true,
+        "cached_tokens": 0,
+        "prefill_ms": 11615.69,
+        "decode_tok_s": 2.3,
+        "peak_gpu_gb": 1.9579
+      }
+    },
+    "final_engine_stats": {
+      "requests": 5,
+      "prefix_hits": 2,
+      "doc_cache_hits": 0,
+      "layer_major_prefills": 3,
+      "total_prompt_tokens": 16633,
+      "total_cached_tokens": 8190,
+      "total_completion_tokens": 89,
+      "last_kv_mb": 63.324,
+      "last_prefill_ms": 11615.69,
+      "last_decode_tok_s": 2.3,
+      "peak_gpu_gb": 1.9892
+    }
+  }
+}

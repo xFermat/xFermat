@@ -1,0 +1,739 @@
+{
+  "benchmark": "v2215_public_moe_compute_overlap_opt_m2_8gb",
+  "timestamp_iso": "2026-12-21T07:42:27+0100",
+  "hardware": "Apple Silicon M2 Unified Memory (8 GB, mlx 0.32.4)",
+  "elapsed_s": 781.7,
+  "vm_swap_used_before_mb": 9165.0,
+  "vm_swap_used_after_mb": 11918.25,
+  "changes": "Pure Apache-2.0 src/fermat/moe_stream.py: (1) _build_qmm_args + _unpack_qmm_args prepare worker-thread-safe zero-copy uint32 views for MLX native mx.quantized_matmul (2-bit decode m<=8, 2/3/4-bit prefill m>8, plus exact gs=256->128 scale/min repeat for Qwen4); (2) StreamingSwitchGLU non-HC decode streams arriving cold spans via concurrent.futures.as_completed (without extra per-span mx.async_eval flush stalls).",
+  "fine_profile_v2214_baseline_ms_per_tok": {
+    "total_ms_per_tok": 156.94,
+    "decode_tok_s": 6.37,
+    "idx_np_gpu_stall_ms": 64.26,
+    "finish_cold_io_wait_ms": 70.31,
+    "hot_fwd_py_ms": 2.84,
+    "hot_async_ms": 3.45,
+    "cold_fwd_py_ms": 4.03,
+    "split_cold_ms": 2.0,
+    "non_moe_py_ms": 9.82,
+    "isolated_30x_gdn_ms": 17.72,
+    "isolated_10x_attn_ms": 2.93,
+    "isolated_40x_router_ms": 0.75,
+    "isolated_40x_shared_ms": 1.81,
+    "isolated_lm_head_ms": 3.87,
+    "isolated_b2_64dist_fermat_vs_qmm_ms": {
+      "rep0_fermat": 51.68,
+      "rep0_qmm": 19.32,
+      "rep1_fermat": 26.42,
+      "rep1_qmm": 17.12
+    },
+    "isolated_q4_b2_64dist_fermat_vs_qmm_pre_ms": {
+      "rep0_fermat": 29.1,
+      "rep0_qmm_pre": 11.23,
+      "rep1_fermat": 16.33,
+      "rep1_qmm_pre": 11.74
+    },
+    "raw_m2_fp16_gemv_bw_gb_s": 30.5,
+    "worker_threads_os_pread_sum_ms_per_tok": 234.53,
+    "worker_threads_parse_mx_array_sum_ms_per_tok": 13.88,
+    "spans_per_tok": 193.9
+  },
+  "interleaved_ab_qwen35_4k_30tok_n3": {
+    "parity_exact_all_trials": true,
+    "A_custom_kernel": {
+      "rows": [
+        {
+          "pf_tok_s": 179.47,
+          "dec_tok_s": 6.156,
+          "ms_per_tok": 162.43,
+          "rd_dec_mb_tok": 186.25,
+          "hit_rate": 0.1808,
+          "peak_gpu_gb": 2.2998
+        },
+        {
+          "pf_tok_s": 173.16,
+          "dec_tok_s": 6.275,
+          "ms_per_tok": 159.36,
+          "rd_dec_mb_tok": 182.88,
+          "hit_rate": 0.1889,
+          "peak_gpu_gb": 2.2186
+        },
+        {
+          "pf_tok_s": 180.44,
+          "dec_tok_s": 6.433,
+          "ms_per_tok": 155.45,
+          "rd_dec_mb_tok": 181.83,
+          "hit_rate": 0.1907,
+          "peak_gpu_gb": 2.2422
+        }
+      ],
+      "dec_tok_s": {
+        "n": 3,
+        "median": 6.275,
+        "iqr": 0.277,
+        "min": 6.156,
+        "max": 6.433,
+        "samples": [
+          6.156,
+          6.275,
+          6.433
+        ]
+      },
+      "pf_tok_s": {
+        "n": 3,
+        "median": 179.47,
+        "iqr": 7.28,
+        "min": 173.16,
+        "max": 180.44,
+        "samples": [
+          179.47,
+          173.16,
+          180.44
+        ]
+      },
+      "rd_dec_mb_tok": {
+        "n": 3,
+        "median": 182.88,
+        "iqr": 4.42,
+        "min": 181.83,
+        "max": 186.25,
+        "samples": [
+          186.25,
+          182.88,
+          181.83
+        ]
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 2.242,
+        "iqr": 0.081,
+        "min": 2.219,
+        "max": 2.3,
+        "samples": [
+          2.3,
+          2.219,
+          2.242
+        ]
+      }
+    },
+    "B_v2215_qmm_as_completed": {
+      "rows": [
+        {
+          "pf_tok_s": 179.82,
+          "dec_tok_s": 6.288,
+          "ms_per_tok": 159.03,
+          "rd_dec_mb_tok": 186.68,
+          "hit_rate": 0.1798,
+          "peak_gpu_gb": 2.2584
+        },
+        {
+          "pf_tok_s": 192.38,
+          "dec_tok_s": 6.719,
+          "ms_per_tok": 148.83,
+          "rd_dec_mb_tok": 186.06,
+          "hit_rate": 0.1809,
+          "peak_gpu_gb": 2.1973
+        },
+        {
+          "pf_tok_s": 147.19,
+          "dec_tok_s": 6.292,
+          "ms_per_tok": 158.93,
+          "rd_dec_mb_tok": 185.74,
+          "hit_rate": 0.1814,
+          "peak_gpu_gb": 2.258
+        }
+      ],
+      "dec_tok_s": {
+        "n": 3,
+        "median": 6.292,
+        "iqr": 0.431,
+        "min": 6.288,
+        "max": 6.719,
+        "samples": [
+          6.288,
+          6.719,
+          6.292
+        ]
+      },
+      "pf_tok_s": {
+        "n": 3,
+        "median": 179.82,
+        "iqr": 45.19,
+        "min": 147.19,
+        "max": 192.38,
+        "samples": [
+          179.82,
+          192.38,
+          147.19
+        ]
+      },
+      "rd_dec_mb_tok": {
+        "n": 3,
+        "median": 186.06,
+        "iqr": 0.94,
+        "min": 185.74,
+        "max": 186.68,
+        "samples": [
+          186.68,
+          186.06,
+          185.74
+        ]
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 2.258,
+        "iqr": 0.061,
+        "min": 2.197,
+        "max": 2.258,
+        "samples": [
+          2.258,
+          2.197,
+          2.258
+        ]
+      }
+    },
+    "decode_speedup_pct": 0.27,
+    "prefill_speedup_pct": 0.2
+  },
+  "live_http_qwen35_512mb_default": {
+    "boot_s": 2.582,
+    "post_close_active_gpu_mb": 0.4,
+    "trials_4k_cold": [
+      {
+        "ttft_ms": 29461.56,
+        "wall_ms": 33411.08,
+        "prefill_ms": 29408.04,
+        "prefill_tok_s": 138.4,
+        "prompt_tokens": 4070,
+        "cached_tokens": 0,
+        "completion_tokens": 24,
+        "client_decode_tok_s": 5.82,
+        "server_decode_tok_s": 6.07,
+        "kv_mb": 79.267,
+        "peak_gpu_gb": 2.207,
+        "prefix_hit": false
+      },
+      {
+        "ttft_ms": 27791.21,
+        "wall_ms": 31429.73,
+        "prefill_ms": 27780.29,
+        "prefill_tok_s": 147.3,
+        "prompt_tokens": 4092,
+        "cached_tokens": 0,
+        "completion_tokens": 24,
+        "client_decode_tok_s": 6.32,
+        "server_decode_tok_s": 6.6,
+        "kv_mb": 78.711,
+        "peak_gpu_gb": 2.1881,
+        "prefix_hit": false
+      },
+      {
+        "ttft_ms": 47630.69,
+        "wall_ms": 52376.69,
+        "prefill_ms": 47615.41,
+        "prefill_tok_s": 85.94,
+        "prompt_tokens": 4092,
+        "cached_tokens": 0,
+        "completion_tokens": 24,
+        "client_decode_tok_s": 4.85,
+        "server_decode_tok_s": 5.06,
+        "kv_mb": 78.711,
+        "peak_gpu_gb": 2.2244,
+        "prefix_hit": false
+      }
+    ],
+    "trials_4k_turn2": [
+      {
+        "ttft_ms": 4919.53,
+        "wall_ms": 6348.48,
+        "prefill_ms": 4899.79,
+        "prefill_tok_s": 9.8,
+        "prompt_tokens": 4114,
+        "cached_tokens": 4066,
+        "completion_tokens": 9,
+        "client_decode_tok_s": 6.44,
+        "server_decode_tok_s": 6.3,
+        "kv_mb": 78.868,
+        "peak_gpu_gb": 1.9558,
+        "prefix_hit": true
+      },
+      {
+        "ttft_ms": 4927.33,
+        "wall_ms": 6414.03,
+        "prefill_ms": 4915.12,
+        "prefill_tok_s": 9.77,
+        "prompt_tokens": 4136,
+        "cached_tokens": 4088,
+        "completion_tokens": 9,
+        "client_decode_tok_s": 6.12,
+        "server_decode_tok_s": 6.06,
+        "kv_mb": 79.297,
+        "peak_gpu_gb": 1.9566,
+        "prefix_hit": true
+      },
+      {
+        "ttft_ms": 7874.6,
+        "wall_ms": 9656.2,
+        "prefill_ms": 7844.98,
+        "prefill_tok_s": 6.12,
+        "prompt_tokens": 4136,
+        "cached_tokens": 4088,
+        "completion_tokens": 9,
+        "client_decode_tok_s": 5.14,
+        "server_decode_tok_s": 5.06,
+        "kv_mb": 79.297,
+        "peak_gpu_gb": 1.9556,
+        "prefix_hit": true
+      }
+    ],
+    "summary_4k_cold": {
+      "prefill_tok_s": {
+        "n": 3,
+        "median": 138.4,
+        "iqr": 61.36,
+        "min": 85.94,
+        "max": 147.3,
+        "samples": [
+          138.4,
+          147.3,
+          85.94
+        ]
+      },
+      "ttft_ms": {
+        "n": 3,
+        "median": 29461.56,
+        "iqr": 19839.48,
+        "min": 27791.21,
+        "max": 47630.69,
+        "samples": [
+          29461.56,
+          27791.21,
+          47630.69
+        ]
+      },
+      "client_decode_tok_s": {
+        "n": 3,
+        "median": 5.82,
+        "iqr": 1.47,
+        "min": 4.85,
+        "max": 6.32,
+        "samples": [
+          5.82,
+          6.32,
+          4.85
+        ]
+      },
+      "server_decode_tok_s": {
+        "n": 3,
+        "median": 6.07,
+        "iqr": 1.54,
+        "min": 5.06,
+        "max": 6.6,
+        "samples": [
+          6.07,
+          6.6,
+          5.06
+        ]
+      },
+      "kv_mb": {
+        "n": 3,
+        "median": 78.711,
+        "iqr": 0.556,
+        "min": 78.711,
+        "max": 79.267,
+        "samples": [
+          79.267,
+          78.711,
+          78.711
+        ]
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 2.207,
+        "iqr": 0.036,
+        "min": 2.188,
+        "max": 2.224,
+        "samples": [
+          2.207,
+          2.188,
+          2.224
+        ]
+      }
+    },
+    "summary_4k_turn2": {
+      "ttft_ms": {
+        "n": 3,
+        "median": 4927.33,
+        "iqr": 2955.07,
+        "min": 4919.53,
+        "max": 7874.6,
+        "samples": [
+          4919.53,
+          4927.33,
+          7874.6
+        ]
+      },
+      "client_decode_tok_s": {
+        "n": 3,
+        "median": 6.12,
+        "iqr": 1.3,
+        "min": 5.14,
+        "max": 6.44,
+        "samples": [
+          6.44,
+          6.12,
+          5.14
+        ]
+      },
+      "kv_mb": {
+        "n": 3,
+        "median": 79.297,
+        "iqr": 0.429,
+        "min": 78.868,
+        "max": 79.297,
+        "samples": [
+          78.868,
+          79.297,
+          79.297
+        ]
+      },
+      "peak_gpu_gb": {
+        "n": 3,
+        "median": 1.956,
+        "iqr": 0.001,
+        "min": 1.956,
+        "max": 1.957,
+        "samples": [
+          1.956,
+          1.957,
+          1.956
+        ]
+      }
+    },
+    "spotcheck_16k_cold": {
+      "ttft_ms": 168443.45,
+      "wall_ms": 169960.07,
+      "prefill_ms": 168338.56,
+      "prefill_tok_s": 95.5,
+      "prompt_tokens": 16077,
+      "cached_tokens": 0,
+      "completion_tokens": 6,
+      "client_decode_tok_s": 3.75,
+      "server_decode_tok_s": 3.95,
+      "kv_mb": 128.191,
+      "peak_gpu_gb": 2.1744,
+      "prefix_hit": false,
+      "reply": "846273",
+      "passkey_hit": true
+    },
+    "spotcheck_16k_turn2": {
+      "ttft_ms": 4099.72,
+      "wall_ms": 5027.25,
+      "prefill_ms": 4015.72,
+      "prefill_tok_s": 7.22,
+      "prompt_tokens": 16102,
+      "cached_tokens": 16073,
+      "completion_tokens": 6,
+      "client_decode_tok_s": 6.59,
+      "server_decode_tok_s": 6.48,
+      "kv_mb": 128.679,
+      "peak_gpu_gb": 1.9843,
+      "prefix_hit": true,
+      "reply": "846273",
+      "passkey_hit": true
+    },
+    "prefetch_wasted": 0,
+    "hit_rate_cumulative": 0.1182
+  },
+  "live_http_qwen35_896mb_optin": {
+    "boot_s": 3.144,
+    "post_close_active_gpu_mb": 0.4,
+    "cold_4k": {
+      "ttft_ms": 32195.8,
+      "wall_ms": 35791.17,
+      "prefill_ms": 32179.87,
+      "prefill_tok_s": 126.48,
+      "prompt_tokens": 4070,
+      "cached_tokens": 0,
+      "completion_tokens": 24,
+      "client_decode_tok_s": 6.4,
+      "server_decode_tok_s": 6.68,
+      "kv_mb": 79.267,
+      "peak_gpu_gb": 2.1999,
+      "prefix_hit": false
+    },
+    "cold_16k": {
+      "ttft_ms": 137256.38,
+      "wall_ms": 138712.58,
+      "prefill_ms": 137180.57,
+      "prefill_tok_s": 117.2,
+      "prompt_tokens": 16077,
+      "cached_tokens": 0,
+      "completion_tokens": 6,
+      "client_decode_tok_s": 3.81,
+      "server_decode_tok_s": 4.11,
+      "kv_mb": 128.191,
+      "peak_gpu_gb": 2.0942,
+      "prefix_hit": false,
+      "reply": "846273",
+      "passkey_hit": true
+    },
+    "hit_rate_cumulative": 0.0765,
+    "prefetch_wasted": 0
+  },
+  "live_http_qwen4_512mb_standalone": {
+    "boot_s": 2.754,
+    "post_close_active_gpu_mb": 0.4,
+    "trials_4k_cold": [
+      {
+        "ttft_ms": 37466.95,
+        "wall_ms": 41447.43,
+        "prefill_ms": 37434.16,
+        "prefill_tok_s": 109.02,
+        "prompt_tokens": 4081,
+        "cached_tokens": 0,
+        "completion_tokens": 24,
+        "client_decode_tok_s": 5.78,
+        "server_decode_tok_s": 6.03,
+        "kv_mb": 167.797,
+        "peak_gpu_gb": 2.2882,
+        "prefix_hit": false
+      },
+      {
+        "ttft_ms": 39607.09,
+        "wall_ms": 43635.71,
+        "prefill_ms": 39595.3,
+        "prefill_tok_s": 103.62,
+        "prompt_tokens": 4103,
+        "cached_tokens": 0,
+        "completion_tokens": 24,
+        "client_decode_tok_s": 5.71,
+        "server_decode_tok_s": 5.96,
+        "kv_mb": 167.797,
+        "peak_gpu_gb": 2.2964,
+        "prefix_hit": false
+      }
+    ],
+    "trials_4k_turn2": [
+      {
+        "ttft_ms": 3272.99,
+        "wall_ms": 6008.45,
+        "prefill_ms": 3261.11,
+        "prefill_tok_s": 7.05,
+        "prompt_tokens": 4127,
+        "cached_tokens": 4104,
+        "completion_tokens": 17,
+        "client_decode_tok_s": 6.29,
+        "server_decode_tok_s": 6.22,
+        "kv_mb": 167.797,
+        "peak_gpu_gb": 2.2003,
+        "prefix_hit": true
+      },
+      {
+        "ttft_ms": 3400.59,
+        "wall_ms": 6573.51,
+        "prefill_ms": 3383.36,
+        "prefill_tok_s": 6.8,
+        "prompt_tokens": 4149,
+        "cached_tokens": 4126,
+        "completion_tokens": 19,
+        "client_decode_tok_s": 6.04,
+        "server_decode_tok_s": 5.99,
+        "kv_mb": 167.797,
+        "peak_gpu_gb": 2.2001,
+        "prefix_hit": true
+      }
+    ],
+    "summary_4k_cold": {
+      "prefill_tok_s": {
+        "n": 2,
+        "median": 106.32,
+        "iqr": 8.1,
+        "min": 103.62,
+        "max": 109.02,
+        "samples": [
+          109.02,
+          103.62
+        ]
+      },
+      "ttft_ms": {
+        "n": 2,
+        "median": 38537.02,
+        "iqr": 3210.21,
+        "min": 37466.95,
+        "max": 39607.09,
+        "samples": [
+          37466.95,
+          39607.09
+        ]
+      },
+      "client_decode_tok_s": {
+        "n": 2,
+        "median": 5.745,
+        "iqr": 0.105,
+        "min": 5.71,
+        "max": 5.78,
+        "samples": [
+          5.78,
+          5.71
+        ]
+      },
+      "server_decode_tok_s": {
+        "n": 2,
+        "median": 5.995,
+        "iqr": 0.105,
+        "min": 5.96,
+        "max": 6.03,
+        "samples": [
+          6.03,
+          5.96
+        ]
+      },
+      "kv_mb": {
+        "n": 2,
+        "median": 167.797,
+        "iqr": 0.0,
+        "min": 167.797,
+        "max": 167.797,
+        "samples": [
+          167.797,
+          167.797
+        ]
+      },
+      "peak_gpu_gb": {
+        "n": 2,
+        "median": 2.292,
+        "iqr": 0.012,
+        "min": 2.288,
+        "max": 2.296,
+        "samples": [
+          2.288,
+          2.296
+        ]
+      }
+    },
+    "summary_4k_turn2": {
+      "ttft_ms": {
+        "n": 2,
+        "median": 3336.79,
+        "iqr": 191.4,
+        "min": 3272.99,
+        "max": 3400.59,
+        "samples": [
+          3272.99,
+          3400.59
+        ]
+      },
+      "client_decode_tok_s": {
+        "n": 2,
+        "median": 6.165,
+        "iqr": 0.375,
+        "min": 6.04,
+        "max": 6.29,
+        "samples": [
+          6.29,
+          6.04
+        ]
+      },
+      "kv_mb": {
+        "n": 2,
+        "median": 167.797,
+        "iqr": 0.0,
+        "min": 167.797,
+        "max": 167.797,
+        "samples": [
+          167.797,
+          167.797
+        ]
+      },
+      "peak_gpu_gb": {
+        "n": 2,
+        "median": 2.2,
+        "iqr": 0.0,
+        "min": 2.2,
+        "max": 2.2,
+        "samples": [
+          2.2,
+          2.2
+        ]
+      }
+    },
+    "prefetch_submitted": 18365,
+    "prefetch_hits": 11702,
+    "prefetch_wasted": 0,
+    "hc_lookahead_preserved": true
+  },
+  "fermat_max_peak_gpu_gb": 2.2998,
+  "all_under_2_40_gb": true,
+  "all_under_2_45_gb": true,
+  "all_under_2_50_gb": true,
+  "prototype_1200tok_low_swap_30tok": {
+    "parity_exact_all": true,
+    "run1_task899": {
+      "1_baseline_512": {
+        "pf_tok_s": 100.1,
+        "dec_tok_s": 6.28,
+        "hit_rate": 0.242,
+        "peak_gpu_gb": 2.0831
+      },
+      "2_qmm_b2_512": {
+        "pf_tok_s": 115.9,
+        "dec_tok_s": 7.27,
+        "hit_rate": 0.242,
+        "peak_gpu_gb": 2.0501
+      },
+      "3_qmm_b2_ac_inner_async_512": {
+        "pf_tok_s": 87.0,
+        "dec_tok_s": 6.14,
+        "hit_rate": 0.241,
+        "peak_gpu_gb": 2.043
+      },
+      "4_qmm_b2_ac_sh_512": {
+        "pf_tok_s": 121.5,
+        "dec_tok_s": 7.32,
+        "hit_rate": 0.244,
+        "peak_gpu_gb": 2.071
+      },
+      "7_qmm_b2_ac_sh_896": {
+        "pf_tok_s": 118.6,
+        "dec_tok_s": 7.78,
+        "hit_rate": 0.324,
+        "peak_gpu_gb": 2.2444
+      }
+    },
+    "run2_task905": {
+      "Q35_base_512": {
+        "pf_tok_s": 104.6,
+        "dec_tok_s": 6.55,
+        "hit_rate": 0.241,
+        "peak_gpu_gb": 2.0896
+      },
+      "Q35_qmm_only_512": {
+        "pf_tok_s": 119.2,
+        "dec_tok_s": 7.22,
+        "hit_rate": 0.242,
+        "peak_gpu_gb": 2.0431
+      },
+      "Q35_qmm_sh_ac_noinner_896": {
+        "pf_tok_s": 101.7,
+        "dec_tok_s": 8.37,
+        "hit_rate": 0.321,
+        "peak_gpu_gb": 2.2486
+      }
+    }
+  },
+  "qwen4_4k_ab_sanity_task950": {
+    "Q4_OFF": {
+      "pf_tok_s": 172.43,
+      "dec_tok_s": 6.35,
+      "peak_gpu_gb": 2.2404
+    },
+    "Q4_ON": {
+      "pf_tok_s": 170.38,
+      "dec_tok_s": 6.22,
+      "peak_gpu_gb": 2.2491
+    },
+    "note": "Confirms lower Q4 HTTP prefill (106.32 tok/s) in task-941 was host swap climbing 9.16 -> 11.92 GB, not a qmm regression."
+  },
+  "honest_conclusion": "Root cause of v2.2.14 78.6 ms/tok bucket was GPU execution stalling synchronously on np.asarray(indices) (64.26 ms/tok: 30x GDN 17.72ms, 10x Attn 2.93ms, 40x Router 0.75ms, 40x Shared 1.81ms, lm_head 3.87ms, cold 2b MoE) serialized against 70.31 ms/tok NVMe os.pread (186-190 MB/tok at ~2.7 GB/s M2 SSD ceiling). Zero-copy mx.quantized_matmul is 1.54-2.68x faster on isolated 64-expert 2-bit workloads (0.0 max_abs_diff) and lifted 1.2K decode +10.2-15.8% (6.28->7.27, 6.55->7.22; 896 MB -> 7.78-8.37 tok/s), while 4K n=3 median under 9.16->11.92 GB swap was flat (+0.27%, 6.275->6.292 tok/s, r2=6.719) because 4K with 512 MB cache (hit_rate=0.181) is NVMe/swap-bound. Lower peak GPU (-35 to -103 MB on Qwen3.5 4K/16K) and 16K T2 jumped 5.32->6.59 tok/s (1.9843 GB). Next lever for >7.5 tok/s: reduce SSD bytes/tok or hide the 40x serial np.asarray(indices) barrier."
+}
