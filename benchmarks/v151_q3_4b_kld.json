@@ -1,0 +1,55 @@
+{
+  "version": "1.5.1-colab",
+  "suite": "q3_4b_kld",
+  "gpu": "Tesla T4, 15360 MiB",
+  "mlx": "0.32.5",
+  "passkey": {},
+  "kld_ppl": {
+    "qwen3_4b": {
+      "fp16_teacher": {
+        "eval_tokens": 1024,
+        "ppl": 12.7242,
+        "kv_mb": 288.0
+      },
+      "ultra_1_81b": {
+        "eval_tokens": 1024,
+        "ppl": 16.5814,
+        "kv_mb": 40.61,
+        "kld_n1024": 0.45595
+      },
+      "mid12_k125_v1": {
+        "eval_tokens": 1024,
+        "ppl": 16.775,
+        "kv_mb": 41.38,
+        "kld_n1024": 0.45637
+      },
+      "ultra_1_85b": {
+        "eval_tokens": 1024,
+        "ppl": 15.9357,
+        "kv_mb": 42.8,
+        "kld_n1024": 0.35078
+      },
+      "ret6_k125_v2": {
+        "eval_tokens": 1024,
+        "ppl": 15.5985,
+        "kv_mb": 42.44,
+        "kld_n1024": 0.35167
+      },
+      "balanced_3_16b": {
+        "eval_tokens": 1024,
+        "ppl": 13.3427,
+        "kv_mb": 64.79,
+        "kld_n1024": 0.03595
+      }
+    }
+  },
+  "qwen3_4b_fp16_sanity": {
+    "casted_bf16": true,
+    "ok": true,
+    "out": "The passkey is provided directly in the text: **82991",
+    "plen": 507,
+    "pref_s": 33.619,
+    "kv_mb": 108.0
+  },
+  "elapsed_s": 173.8
+}

@@ -1,0 +1,42 @@
+{
+  "hardware": "Colab-T4-CUDA",
+  "results": {
+    "granite_tiny": {
+      "model_id": "mlx-community/granite-4.0-h-tiny-4bit",
+      "bf16_cast_fp16": true,
+      "load_s": 87.55,
+      "ctx_len": 4096,
+      "report": {
+        "model_type": "granitemoehybrid",
+        "architecture": "hybrid-moe",
+        "n_layers": 40,
+        "n_fermat_kv": 4,
+        "n_moe_layers": 40,
+        "summary": "granitemoehybrid [hybrid-moe] 40 layers: 4 full-attn 36 recurrent 40 MoE -> 4 Fermat KV caches | linear[register] wrapped=168",
+        "linear_wrapped": 168,
+        "linear_skipped_moe": 40,
+        "linear_skipped_router": 40,
+        "attach_warnings": [
+          "fused decode skipped for GraniteMoeHybridAttention: missing_rope (stock mlx-lm attention path kept)"
+        ]
+      },
+      "stock": {
+        "ttft_s_med": 32.818,
+        "decode_tps_med": 17.89,
+        "kv_mb": 86.69,
+        "peak_gib": 5.0749,
+        "passkey_hits": "3/3"
+      },
+      "fermat": {
+        "preset": "ultra_1_85b",
+        "ttft_s_med": 34.18,
+        "decode_tps_med": 14.45,
+        "kv_mb": 58.92,
+        "kv_compression": 1.47,
+        "peak_gib": 4.1357,
+        "passkey_hits": "1/3",
+        "doc_reopen_ms": 88.29
+      }
+    }
+  }
+}

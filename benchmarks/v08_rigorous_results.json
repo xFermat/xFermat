@@ -1,0 +1,2059 @@
+{
+  "benchmark_version": "0.8.0",
+  "system_info": {
+    "architecture": "applegpu_g14g",
+    "unified_memory_gb": 8.0,
+    "max_recommended_working_set_gb": 5.33,
+    "device": "Device(gpu, 0)",
+    "device_info": {
+      "device_name": "Apple M2",
+      "max_recommended_working_set_size": 5726633984,
+      "memory_size": 8589934592,
+      "architecture": "applegpu_g14g",
+      "max_buffer_length": 4294967296,
+      "resource_limit": 499000
+    },
+    "mlx_version": "0.32.4",
+    "mlx_lm_version": "0.32.2",
+    "xfermat_benchmark_target": "0.8.0",
+    "installed_xfermat_version": "1.0.0",
+    "python_version": "3.12.16",
+    "os": "macOS-26.2-arm64-arm-64bit"
+  },
+  "protocol": {
+    "warmup_passes": 2,
+    "timed_passes": 5,
+    "statistics": [
+      "median",
+      "iqr",
+      "min",
+      "max"
+    ],
+    "wikitext2_ctx": 2048,
+    "gpu_memory_budget_mb": 2500.0,
+    "isolated_from_v09_register_gemv": true
+  },
+  "section1_kivi_microbench": {
+    "G6_D128_L4096": {
+      "G": 6,
+      "H_q": 12,
+      "H_kv": 2,
+      "D": 128,
+      "L": 4096,
+      "fp16_apple_sdpa": {
+        "ms": {
+          "median": 0.1124,
+          "iqr": 0.0109,
+          "min": 0.0993,
+          "max": 0.3541,
+          "n_trials": 5,
+          "samples": [
+            0.1128,
+            0.3541,
+            0.1124,
+            0.1019,
+            0.0993
+          ]
+        },
+        "peak_mem_mb": 6.36,
+        "kv_mb": 4.0
+      },
+      "v07_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.1627,
+          "iqr": 0.0022,
+          "min": 0.1605,
+          "max": 0.2101,
+          "n_trials": 5,
+          "samples": [
+            0.1627,
+            0.1627,
+            0.2101,
+            0.1605,
+            0.1605
+          ]
+        },
+        "peak_mem_mb": 6.75,
+        "kv_mb": 0.79,
+        "effective_bpw": 3.164
+      },
+      "v08_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.094,
+          "iqr": 0.0064,
+          "min": 0.0897,
+          "max": 0.1876,
+          "n_trials": 5,
+          "samples": [
+            0.094,
+            0.0914,
+            0.1876,
+            0.0978,
+            0.0897
+          ]
+        },
+        "peak_mem_mb": 7.9,
+        "kv_mb": 0.79,
+        "effective_bpw": 3.164,
+        "speedup_vs_v07_x": 1.73,
+        "speedup_vs_sdpa_x": 1.2,
+        "mem_reduction_vs_fp16_x": 5.06
+      },
+      "v08_kivi_4bit": {
+        "ms": {
+          "median": 0.0879,
+          "iqr": 0.0208,
+          "min": 0.0794,
+          "max": 0.1663,
+          "n_trials": 5,
+          "samples": [
+            0.0794,
+            0.0875,
+            0.1082,
+            0.1663,
+            0.0879
+          ]
+        },
+        "peak_mem_mb": 10.15,
+        "kv_mb": 1.12,
+        "effective_bpw": 4.5,
+        "speedup_vs_sdpa_x": 1.28,
+        "mem_reduction_vs_fp16_x": 3.56
+      }
+    },
+    "G6_D128_L8192": {
+      "G": 6,
+      "H_q": 12,
+      "H_kv": 2,
+      "D": 128,
+      "L": 8192,
+      "fp16_apple_sdpa": {
+        "ms": {
+          "median": 0.1422,
+          "iqr": 0.0615,
+          "min": 0.1342,
+          "max": 0.2199,
+          "n_trials": 5,
+          "samples": [
+            0.1342,
+            0.1343,
+            0.1422,
+            0.1958,
+            0.2199
+          ]
+        },
+        "peak_mem_mb": 10.36,
+        "kv_mb": 8.0
+      },
+      "v07_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.2686,
+          "iqr": 0.0333,
+          "min": 0.26,
+          "max": 0.3288,
+          "n_trials": 5,
+          "samples": [
+            0.2639,
+            0.2973,
+            0.3288,
+            0.26,
+            0.2686
+          ]
+        },
+        "peak_mem_mb": 11.73,
+        "kv_mb": 1.58,
+        "effective_bpw": 3.164
+      },
+      "v08_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.1396,
+          "iqr": 0.0082,
+          "min": 0.1348,
+          "max": 0.1532,
+          "n_trials": 5,
+          "samples": [
+            0.1348,
+            0.1442,
+            0.136,
+            0.1396,
+            0.1532
+          ]
+        },
+        "peak_mem_mb": 13.45,
+        "kv_mb": 1.58,
+        "effective_bpw": 3.164,
+        "speedup_vs_v07_x": 1.92,
+        "speedup_vs_sdpa_x": 1.02,
+        "mem_reduction_vs_fp16_x": 5.06
+      },
+      "v08_kivi_4bit": {
+        "ms": {
+          "median": 0.1242,
+          "iqr": 0.0053,
+          "min": 0.1195,
+          "max": 0.1261,
+          "n_trials": 5,
+          "samples": [
+            0.1258,
+            0.1242,
+            0.1261,
+            0.1195,
+            0.1205
+          ]
+        },
+        "peak_mem_mb": 17.92,
+        "kv_mb": 2.25,
+        "effective_bpw": 4.5,
+        "speedup_vs_sdpa_x": 1.14,
+        "mem_reduction_vs_fp16_x": 3.56
+      }
+    },
+    "G6_D128_L16384": {
+      "G": 6,
+      "H_q": 12,
+      "H_kv": 2,
+      "D": 128,
+      "L": 16384,
+      "fp16_apple_sdpa": {
+        "ms": {
+          "median": 0.2587,
+          "iqr": 0.0218,
+          "min": 0.2544,
+          "max": 0.3679,
+          "n_trials": 5,
+          "samples": [
+            0.2586,
+            0.2803,
+            0.3679,
+            0.2544,
+            0.2587
+          ]
+        },
+        "peak_mem_mb": 18.36,
+        "kv_mb": 16.0
+      },
+      "v07_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.5421,
+          "iqr": 0.0423,
+          "min": 0.5096,
+          "max": 0.5908,
+          "n_trials": 5,
+          "samples": [
+            0.552,
+            0.5096,
+            0.5908,
+            0.5098,
+            0.5421
+          ]
+        },
+        "peak_mem_mb": 22.72,
+        "kv_mb": 3.16,
+        "effective_bpw": 3.164
+      },
+      "v08_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.2359,
+          "iqr": 0.0045,
+          "min": 0.2313,
+          "max": 0.242,
+          "n_trials": 5,
+          "samples": [
+            0.2378,
+            0.2332,
+            0.2359,
+            0.2313,
+            0.242
+          ]
+        },
+        "peak_mem_mb": 24.43,
+        "kv_mb": 3.16,
+        "effective_bpw": 3.164,
+        "speedup_vs_v07_x": 2.3,
+        "speedup_vs_sdpa_x": 1.1,
+        "mem_reduction_vs_fp16_x": 5.06
+      },
+      "v08_kivi_4bit": {
+        "ms": {
+          "median": 0.1997,
+          "iqr": 0.0048,
+          "min": 0.1975,
+          "max": 0.2549,
+          "n_trials": 5,
+          "samples": [
+            0.1975,
+            0.1981,
+            0.1997,
+            0.2029,
+            0.2549
+          ]
+        },
+        "peak_mem_mb": 33.28,
+        "kv_mb": 4.5,
+        "effective_bpw": 4.5,
+        "speedup_vs_sdpa_x": 1.3,
+        "mem_reduction_vs_fp16_x": 3.56
+      }
+    },
+    "G7_D64_L4096": {
+      "G": 7,
+      "H_q": 14,
+      "H_kv": 2,
+      "D": 64,
+      "L": 4096,
+      "fp16_apple_sdpa": {
+        "ms": {
+          "median": 0.0844,
+          "iqr": 0.0095,
+          "min": 0.0756,
+          "max": 0.1454,
+          "n_trials": 5,
+          "samples": [
+            0.1454,
+            0.0889,
+            0.0794,
+            0.0756,
+            0.0844
+          ]
+        },
+        "peak_mem_mb": 3.42,
+        "kv_mb": 2.0
+      },
+      "v07_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.1452,
+          "iqr": 0.0241,
+          "min": 0.136,
+          "max": 0.2357,
+          "n_trials": 5,
+          "samples": [
+            0.1452,
+            0.1626,
+            0.2357,
+            0.136,
+            0.1385
+          ]
+        },
+        "peak_mem_mb": 3.42,
+        "kv_mb": 0.4,
+        "effective_bpw": 3.164
+      },
+      "v08_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.0997,
+          "iqr": 0.0058,
+          "min": 0.0934,
+          "max": 0.108,
+          "n_trials": 5,
+          "samples": [
+            0.1006,
+            0.0997,
+            0.108,
+            0.0934,
+            0.0948
+          ]
+        },
+        "peak_mem_mb": 4.01,
+        "kv_mb": 0.4,
+        "effective_bpw": 3.164,
+        "speedup_vs_v07_x": 1.46,
+        "speedup_vs_sdpa_x": 0.85,
+        "mem_reduction_vs_fp16_x": 5.06
+      },
+      "v08_kivi_4bit": {
+        "ms": {
+          "median": 0.0793,
+          "iqr": 0.0091,
+          "min": 0.0706,
+          "max": 0.1743,
+          "n_trials": 5,
+          "samples": [
+            0.0793,
+            0.1743,
+            0.0859,
+            0.0706,
+            0.0767
+          ]
+        },
+        "peak_mem_mb": 4.85,
+        "kv_mb": 0.56,
+        "effective_bpw": 4.5,
+        "speedup_vs_sdpa_x": 1.06,
+        "mem_reduction_vs_fp16_x": 3.56
+      }
+    },
+    "G7_D64_L8192": {
+      "G": 7,
+      "H_q": 14,
+      "H_kv": 2,
+      "D": 64,
+      "L": 8192,
+      "fp16_apple_sdpa": {
+        "ms": {
+          "median": 0.1217,
+          "iqr": 0.0014,
+          "min": 0.1202,
+          "max": 0.1232,
+          "n_trials": 5,
+          "samples": [
+            0.1227,
+            0.1232,
+            0.1202,
+            0.1217,
+            0.1213
+          ]
+        },
+        "peak_mem_mb": 5.42,
+        "kv_mb": 4.0
+      },
+      "v07_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.1918,
+          "iqr": 0.021,
+          "min": 0.1886,
+          "max": 0.3082,
+          "n_trials": 5,
+          "samples": [
+            0.1902,
+            0.1886,
+            0.1918,
+            0.2112,
+            0.3082
+          ]
+        },
+        "peak_mem_mb": 5.64,
+        "kv_mb": 0.79,
+        "effective_bpw": 3.164
+      },
+      "v08_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.1104,
+          "iqr": 0.0012,
+          "min": 0.1069,
+          "max": 0.1117,
+          "n_trials": 5,
+          "samples": [
+            0.1111,
+            0.1069,
+            0.11,
+            0.1104,
+            0.1117
+          ]
+        },
+        "peak_mem_mb": 6.6,
+        "kv_mb": 0.79,
+        "effective_bpw": 3.164,
+        "speedup_vs_v07_x": 1.74,
+        "speedup_vs_sdpa_x": 1.1,
+        "mem_reduction_vs_fp16_x": 5.06
+      },
+      "v08_kivi_4bit": {
+        "ms": {
+          "median": 0.0986,
+          "iqr": 0.0081,
+          "min": 0.0918,
+          "max": 0.103,
+          "n_trials": 5,
+          "samples": [
+            0.0918,
+            0.103,
+            0.0919,
+            0.0986,
+            0.1
+          ]
+        },
+        "peak_mem_mb": 8.26,
+        "kv_mb": 1.12,
+        "effective_bpw": 4.5,
+        "speedup_vs_sdpa_x": 1.23,
+        "mem_reduction_vs_fp16_x": 3.56
+      }
+    },
+    "G7_D64_L16384": {
+      "G": 7,
+      "H_q": 14,
+      "H_kv": 2,
+      "D": 64,
+      "L": 16384,
+      "fp16_apple_sdpa": {
+        "ms": {
+          "median": 0.2189,
+          "iqr": 0.0348,
+          "min": 0.2125,
+          "max": 0.3192,
+          "n_trials": 5,
+          "samples": [
+            0.2125,
+            0.2189,
+            0.2133,
+            0.2481,
+            0.3192
+          ]
+        },
+        "peak_mem_mb": 9.42,
+        "kv_mb": 8.0
+      },
+      "v07_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.3628,
+          "iqr": 0.0952,
+          "min": 0.3376,
+          "max": 0.5467,
+          "n_trials": 5,
+          "samples": [
+            0.3376,
+            0.3628,
+            0.4332,
+            0.3379,
+            0.5467
+          ]
+        },
+        "peak_mem_mb": 10.94,
+        "kv_mb": 1.58,
+        "effective_bpw": 3.164
+      },
+      "v08_mixed_3_16bpw": {
+        "ms": {
+          "median": 0.1785,
+          "iqr": 0.0053,
+          "min": 0.1746,
+          "max": 0.1811,
+          "n_trials": 5,
+          "samples": [
+            0.1801,
+            0.1746,
+            0.1811,
+            0.1748,
+            0.1785
+          ]
+        },
+        "peak_mem_mb": 11.88,
+        "kv_mb": 1.58,
+        "effective_bpw": 3.164,
+        "speedup_vs_v07_x": 2.03,
+        "speedup_vs_sdpa_x": 1.23,
+        "mem_reduction_vs_fp16_x": 5.06
+      },
+      "v08_kivi_4bit": {
+        "ms": {
+          "median": 0.1505,
+          "iqr": 0.0067,
+          "min": 0.1413,
+          "max": 0.2431,
+          "n_trials": 5,
+          "samples": [
+            0.1513,
+            0.1505,
+            0.2431,
+            0.1413,
+            0.1445
+          ]
+        },
+        "peak_mem_mb": 15.19,
+        "kv_mb": 2.25,
+        "effective_bpw": 4.5,
+        "speedup_vs_sdpa_x": 1.45,
+        "mem_reduction_vs_fp16_x": 3.56
+      }
+    }
+  },
+  "section2_kivi_e2e": {
+    "Qwen/Qwen2.5-1.5B-Instruct": {
+      "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+      "contexts": {
+        "ctx_4096": {
+          "fp16_kv": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 44.05,
+              "iqr": 3.97,
+              "min": 43.07,
+              "max": 49.58,
+              "n_trials": 5,
+              "samples": [
+                49.58,
+                47.45,
+                44.05,
+                43.48,
+                43.07
+              ]
+            },
+            "ms_per_tok": {
+              "median": 22.7,
+              "iqr": 1.92,
+              "min": 20.17,
+              "max": 23.22,
+              "n_trials": 5,
+              "samples": [
+                20.17,
+                21.07,
+                22.7,
+                23.0,
+                23.22
+              ]
+            },
+            "prefill_tps": 360.34,
+            "kv_mb": 126.0,
+            "effective_bpw": 16.696,
+            "peak_mem_mb": 1149.12
+          },
+          "v07_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 34.21,
+              "iqr": 1.99,
+              "min": 33.54,
+              "max": 38.95,
+              "n_trials": 5,
+              "samples": [
+                38.95,
+                35.73,
+                34.21,
+                33.73,
+                33.54
+              ]
+            },
+            "ms_per_tok": {
+              "median": 29.23,
+              "iqr": 1.65,
+              "min": 25.68,
+              "max": 29.81,
+              "n_trials": 5,
+              "samples": [
+                25.68,
+                27.99,
+                29.23,
+                29.64,
+                29.81
+              ]
+            },
+            "prefill_tps": 273.83,
+            "kv_mb": 23.88,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 977.4
+          },
+          "v08_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 40.54,
+              "iqr": 2.62,
+              "min": 37.96,
+              "max": 42.62,
+              "n_trials": 5,
+              "samples": [
+                42.62,
+                40.54,
+                40.84,
+                37.96,
+                38.22
+              ]
+            },
+            "ms_per_tok": {
+              "median": 24.67,
+              "iqr": 1.68,
+              "min": 23.46,
+              "max": 26.34,
+              "n_trials": 5,
+              "samples": [
+                23.46,
+                24.67,
+                24.49,
+                26.34,
+                26.16
+              ]
+            },
+            "prefill_tps": 265.08,
+            "kv_mb": 23.88,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 977.66
+          },
+          "v08_kivi_4bit": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 42.8,
+              "iqr": 2.84,
+              "min": 41.21,
+              "max": 46.14,
+              "n_trials": 5,
+              "samples": [
+                46.14,
+                45.47,
+                42.8,
+                42.63,
+                41.21
+              ]
+            },
+            "ms_per_tok": {
+              "median": 23.37,
+              "iqr": 1.47,
+              "min": 21.67,
+              "max": 24.27,
+              "n_trials": 5,
+              "samples": [
+                21.67,
+                21.99,
+                23.37,
+                23.46,
+                24.27
+              ]
+            },
+            "prefill_tps": 294.01,
+            "kv_mb": 33.96,
+            "effective_bpw": 4.5,
+            "peak_mem_mb": 996.45
+          },
+          "v08_vs_v07_mixed_speedup_x": 1.185,
+          "v08_vs_fp16_mixed_speedup_x": 0.92,
+          "v08_mixed_kv_reduction_x": 5.28
+        },
+        "ctx_8192": {
+          "fp16_kv": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 38.75,
+              "iqr": 2.09,
+              "min": 37.76,
+              "max": 44.15,
+              "n_trials": 5,
+              "samples": [
+                44.15,
+                40.17,
+                38.75,
+                38.08,
+                37.76
+              ]
+            },
+            "ms_per_tok": {
+              "median": 25.81,
+              "iqr": 1.37,
+              "min": 22.65,
+              "max": 26.48,
+              "n_trials": 5,
+              "samples": [
+                22.65,
+                24.9,
+                25.81,
+                26.26,
+                26.48
+              ]
+            },
+            "prefill_tps": 296.86,
+            "kv_mb": 238.0,
+            "effective_bpw": 16.361,
+            "peak_mem_mb": 1329.14
+          },
+          "v07_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 29.81,
+              "iqr": 2.41,
+              "min": 28.26,
+              "max": 32.88,
+              "n_trials": 5,
+              "samples": [
+                32.88,
+                31.43,
+                29.81,
+                28.26,
+                29.02
+              ]
+            },
+            "ms_per_tok": {
+              "median": 33.55,
+              "iqr": 2.64,
+              "min": 30.41,
+              "max": 35.39,
+              "n_trials": 5,
+              "samples": [
+                30.41,
+                31.81,
+                33.55,
+                35.39,
+                34.45
+              ]
+            },
+            "prefill_tps": 250.55,
+            "kv_mb": 46.03,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 998.59
+          },
+          "v08_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 33.77,
+              "iqr": 0.83,
+              "min": 33.21,
+              "max": 37.77,
+              "n_trials": 5,
+              "samples": [
+                37.77,
+                33.77,
+                33.21,
+                33.38,
+                34.21
+              ]
+            },
+            "ms_per_tok": {
+              "median": 29.61,
+              "iqr": 0.73,
+              "min": 26.48,
+              "max": 30.11,
+              "n_trials": 5,
+              "samples": [
+                26.48,
+                29.61,
+                30.11,
+                29.96,
+                29.23
+              ]
+            },
+            "prefill_tps": 252.15,
+            "kv_mb": 46.03,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 999.41
+          },
+          "v08_kivi_4bit": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 36.78,
+              "iqr": 4.57,
+              "min": 35.52,
+              "max": 42.61,
+              "n_trials": 5,
+              "samples": [
+                42.61,
+                40.53,
+                36.78,
+                35.96,
+                35.52
+              ]
+            },
+            "ms_per_tok": {
+              "median": 27.19,
+              "iqr": 3.13,
+              "min": 23.47,
+              "max": 28.16,
+              "n_trials": 5,
+              "samples": [
+                23.47,
+                24.68,
+                27.19,
+                27.81,
+                28.16
+              ]
+            },
+            "prefill_tps": 266.06,
+            "kv_mb": 65.46,
+            "effective_bpw": 4.5,
+            "peak_mem_mb": 1038.02
+          },
+          "v08_vs_v07_mixed_speedup_x": 1.133,
+          "v08_vs_fp16_mixed_speedup_x": 0.871,
+          "v08_mixed_kv_reduction_x": 5.17
+        },
+        "ctx_16384": {
+          "fp16_kv": {
+            "status": "ok",
+            "ctx_len": 16384,
+            "decode_tps": {
+              "median": 23.02,
+              "iqr": 5.43,
+              "min": 21.93,
+              "max": 30.68,
+              "n_trials": 5,
+              "samples": [
+                30.68,
+                27.48,
+                21.93,
+                23.02,
+                22.05
+              ]
+            },
+            "ms_per_tok": {
+              "median": 43.45,
+              "iqr": 8.97,
+              "min": 32.6,
+              "max": 45.6,
+              "n_trials": 5,
+              "samples": [
+                32.6,
+                36.39,
+                45.6,
+                43.45,
+                45.36
+              ]
+            },
+            "prefill_tps": 227.82,
+            "kv_mb": 462.0,
+            "effective_bpw": 16.184,
+            "peak_mem_mb": 1689.13
+          },
+          "v07_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 16384,
+            "decode_tps": {
+              "median": 18.13,
+              "iqr": 2.89,
+              "min": 15.22,
+              "max": 18.75,
+              "n_trials": 5,
+              "samples": [
+                15.22,
+                15.35,
+                18.13,
+                18.23,
+                18.75
+              ]
+            },
+            "ms_per_tok": {
+              "median": 55.15,
+              "iqr": 10.31,
+              "min": 53.33,
+              "max": 65.69,
+              "n_trials": 5,
+              "samples": [
+                65.69,
+                65.16,
+                55.15,
+                54.85,
+                53.33
+              ]
+            },
+            "prefill_tps": 182.48,
+            "kv_mb": 90.32,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 1043.13
+          },
+          "v08_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 16384,
+            "decode_tps": {
+              "median": 27.64,
+              "iqr": 0.58,
+              "min": 25.28,
+              "max": 27.94,
+              "n_trials": 5,
+              "samples": [
+                25.28,
+                27.34,
+                27.91,
+                27.94,
+                27.64
+              ]
+            },
+            "ms_per_tok": {
+              "median": 36.18,
+              "iqr": 0.75,
+              "min": 35.8,
+              "max": 39.55,
+              "n_trials": 5,
+              "samples": [
+                39.55,
+                36.58,
+                35.82,
+                35.8,
+                36.18
+              ]
+            },
+            "prefill_tps": 183.5,
+            "kv_mb": 90.32,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 1043.57
+          },
+          "v08_kivi_4bit": {
+            "status": "ok",
+            "ctx_len": 16384,
+            "decode_tps": {
+              "median": 30.19,
+              "iqr": 1.52,
+              "min": 29.11,
+              "max": 32.79,
+              "n_trials": 5,
+              "samples": [
+                32.79,
+                31.54,
+                30.19,
+                29.11,
+                30.02
+              ]
+            },
+            "ms_per_tok": {
+              "median": 33.13,
+              "iqr": 1.61,
+              "min": 30.5,
+              "max": 34.35,
+              "n_trials": 5,
+              "samples": [
+                30.5,
+                31.71,
+                33.13,
+                34.35,
+                33.32
+              ]
+            },
+            "prefill_tps": 207.0,
+            "kv_mb": 128.46,
+            "effective_bpw": 4.5,
+            "peak_mem_mb": 1122.3
+          },
+          "v08_vs_v07_mixed_speedup_x": 1.525,
+          "v08_vs_fp16_mixed_speedup_x": 1.201,
+          "v08_mixed_kv_reduction_x": 5.12
+        }
+      },
+      "passkey_16k_v08_mixed": {
+        "passkey_passed": 5,
+        "passkey_total": 5,
+        "passkey_acc": 1.0,
+        "kv_mb": 88.59,
+        "effective_bpw": 3.164,
+        "peak_mem_mb": 1561.3
+      }
+    },
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+      "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "contexts": {
+        "ctx_4096": {
+          "fp16_kv": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 95.9,
+              "iqr": 2.05,
+              "min": 91.2,
+              "max": 100.29,
+              "n_trials": 5,
+              "samples": [
+                100.29,
+                95.54,
+                95.9,
+                97.59,
+                91.2
+              ]
+            },
+            "ms_per_tok": {
+              "median": 10.43,
+              "iqr": 0.22,
+              "min": 9.97,
+              "max": 10.96,
+              "n_trials": 5,
+              "samples": [
+                9.97,
+                10.47,
+                10.43,
+                10.25,
+                10.96
+              ]
+            },
+            "prefill_tps": 850.57,
+            "kv_mb": 54.0,
+            "effective_bpw": 16.696,
+            "peak_mem_mb": 427.78
+          },
+          "v07_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 76.77,
+              "iqr": 1.36,
+              "min": 74.07,
+              "max": 81.53,
+              "n_trials": 5,
+              "samples": [
+                81.53,
+                76.78,
+                75.42,
+                74.07,
+                76.77
+              ]
+            },
+            "ms_per_tok": {
+              "median": 13.03,
+              "iqr": 0.23,
+              "min": 12.27,
+              "max": 13.5,
+              "n_trials": 5,
+              "samples": [
+                12.27,
+                13.02,
+                13.26,
+                13.5,
+                13.03
+              ]
+            },
+            "prefill_tps": 709.49,
+            "kv_mb": 10.23,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 348.32
+          },
+          "v08_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 84.11,
+              "iqr": 10.16,
+              "min": 71.84,
+              "max": 93.37,
+              "n_trials": 5,
+              "samples": [
+                93.37,
+                85.19,
+                75.03,
+                84.11,
+                71.84
+              ]
+            },
+            "ms_per_tok": {
+              "median": 11.89,
+              "iqr": 1.59,
+              "min": 10.71,
+              "max": 13.92,
+              "n_trials": 5,
+              "samples": [
+                10.71,
+                11.74,
+                13.33,
+                11.89,
+                13.92
+              ]
+            },
+            "prefill_tps": 731.71,
+            "kv_mb": 10.23,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 349.89
+          },
+          "v08_kivi_4bit": {
+            "status": "ok",
+            "ctx_len": 4096,
+            "decode_tps": {
+              "median": 86.53,
+              "iqr": 0.5,
+              "min": 85.45,
+              "max": 90.95,
+              "n_trials": 5,
+              "samples": [
+                90.95,
+                85.45,
+                86.95,
+                86.46,
+                86.53
+              ]
+            },
+            "ms_per_tok": {
+              "median": 11.56,
+              "iqr": 0.07,
+              "min": 11.0,
+              "max": 11.7,
+              "n_trials": 5,
+              "samples": [
+                11.0,
+                11.7,
+                11.5,
+                11.57,
+                11.56
+              ]
+            },
+            "prefill_tps": 769.47,
+            "kv_mb": 14.55,
+            "effective_bpw": 4.5,
+            "peak_mem_mb": 357.84
+          },
+          "v08_vs_v07_mixed_speedup_x": 1.096,
+          "v08_vs_fp16_mixed_speedup_x": 0.877,
+          "v08_mixed_kv_reduction_x": 5.28
+        },
+        "ctx_8192": {
+          "fp16_kv": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 79.95,
+              "iqr": 5.11,
+              "min": 76.4,
+              "max": 84.22,
+              "n_trials": 5,
+              "samples": [
+                83.36,
+                84.22,
+                79.95,
+                78.25,
+                76.4
+              ]
+            },
+            "ms_per_tok": {
+              "median": 12.51,
+              "iqr": 0.78,
+              "min": 11.87,
+              "max": 13.09,
+              "n_trials": 5,
+              "samples": [
+                12.0,
+                11.87,
+                12.51,
+                12.78,
+                13.09
+              ]
+            },
+            "prefill_tps": 792.53,
+            "kv_mb": 102.0,
+            "effective_bpw": 16.361,
+            "peak_mem_mb": 509.68
+          },
+          "v07_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 63.37,
+              "iqr": 2.64,
+              "min": 61.05,
+              "max": 66.67,
+              "n_trials": 5,
+              "samples": [
+                66.67,
+                63.37,
+                64.61,
+                61.97,
+                61.05
+              ]
+            },
+            "ms_per_tok": {
+              "median": 15.78,
+              "iqr": 0.66,
+              "min": 15.0,
+              "max": 16.38,
+              "n_trials": 5,
+              "samples": [
+                15.0,
+                15.78,
+                15.48,
+                16.14,
+                16.38
+              ]
+            },
+            "prefill_tps": 625.04,
+            "kv_mb": 19.73,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 357.58
+          },
+          "v08_mixed_kivi_3_16bpw": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 73.42,
+              "iqr": 4.06,
+              "min": 69.44,
+              "max": 81.13,
+              "n_trials": 5,
+              "samples": [
+                81.13,
+                73.42,
+                69.66,
+                73.72,
+                69.44
+              ]
+            },
+            "ms_per_tok": {
+              "median": 13.62,
+              "iqr": 0.79,
+              "min": 12.33,
+              "max": 14.4,
+              "n_trials": 5,
+              "samples": [
+                12.33,
+                13.62,
+                14.36,
+                13.57,
+                14.4
+              ]
+            },
+            "prefill_tps": 660.32,
+            "kv_mb": 19.73,
+            "effective_bpw": 3.164,
+            "peak_mem_mb": 358.68
+          },
+          "v08_kivi_4bit": {
+            "status": "ok",
+            "ctx_len": 8192,
+            "decode_tps": {
+              "median": 76.82,
+              "iqr": 1.81,
+              "min": 74.99,
+              "max": 79.95,
+              "n_trials": 5,
+              "samples": [
+                79.95,
+                76.82,
+                76.93,
+                75.12,
+                74.99
+              ]
+            },
+            "ms_per_tok": {
+              "median": 13.02,
+              "iqr": 0.31,
+              "min": 12.51,
+              "max": 13.34,
+              "n_trials": 5,
+              "samples": [
+                12.51,
+                13.02,
+                13.0,
+                13.31,
+                13.34
+              ]
+            },
+            "prefill_tps": 663.33,
+            "kv_mb": 28.05,
+            "effective_bpw": 4.5,
+            "peak_mem_mb": 376.44
+          },
+          "v08_vs_v07_mixed_speedup_x": 1.159,
+          "v08_vs_fp16_mixed_speedup_x": 0.918,
+          "v08_mixed_kv_reduction_x": 5.17
+        }
+      }
+    }
+  },
+  "section3_cayley_qat": {
+    "Qwen/Qwen2.5-0.5B-Instruct": {
+      "vptq_2bit_cayley_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+        "variant": "vptq_2bit_cayley_qat",
+        "method": "vptq_2bit",
+        "cayley_steps": 15,
+        "qat_steps": 18,
+        "calib_tokens_config": 8192,
+        "max_linear_in_features": 4864,
+        "n_gt_d_verified": true,
+        "linear_bpw": 2.264,
+        "model_bpw": 3.9836,
+        "base_weight_mb": 942.29,
+        "weight_mb": 237.67,
+        "compression_ratio_vs_bf16": 3.965,
+        "compress_s": 201.057,
+        "compress_peak_mem_mb": 1709.58,
+        "peak_mem_mb": 392.6,
+        "full_wt2_ppl": 29.3566,
+        "full_wt2_test_tokens": 301680,
+        "heldout_ppl": 574.702,
+        "heldout_kl": 1.60359,
+        "prompt_logit_cos_pct": 68.245,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.42,
+            "stderr": 0.0494,
+            "correct": 42,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.25,
+            "stderr": 0.0433,
+            "correct": 25,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.61,
+            "stderr": 0.0488,
+            "correct": 61,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.43,
+            "stderr": 0.0495,
+            "correct": 43,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 237.74,
+        "reload_s": {
+          "median": 0.6366,
+          "iqr": 0.0278,
+          "min": 0.6155,
+          "max": 0.6473,
+          "n_trials": 5,
+          "samples": [
+            0.6155,
+            0.6473,
+            0.6366,
+            0.6461,
+            0.6183
+          ]
+        },
+        "reload_peak_mem_mb": 481.42,
+        "prompt_tps": {
+          "median": 485.68,
+          "iqr": 22.95,
+          "min": 452.94,
+          "max": 519.06,
+          "n_trials": 5,
+          "samples": [
+            486.15,
+            519.06,
+            485.68,
+            463.2,
+            452.94
+          ]
+        },
+        "decode_tps": {
+          "median": 93.0,
+          "iqr": 5.86,
+          "min": 89.71,
+          "max": 101.84,
+          "n_trials": 5,
+          "samples": [
+            101.84,
+            97.61,
+            93.0,
+            91.75,
+            89.71
+          ]
+        },
+        "eff_bw_gbs": 23.18,
+        "sample_output": "The ocean thermal circulation is a fascinating concept, where the heat from the ocean is distributed across the planet. The atmospheric jet streams are the atmospheric circulation, which is the heat from the ocean. The ocean thermal circula"
+      },
+      "mixed_2_3bit_cayley_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+        "variant": "mixed_2_3bit_cayley_qat",
+        "method": "mixed_2_3bit",
+        "cayley_steps": 15,
+        "qat_steps": 16,
+        "calib_tokens_config": 8192,
+        "max_linear_in_features": 4864,
+        "n_gt_d_verified": true,
+        "linear_bpw": 2.651,
+        "model_bpw": 4.264,
+        "base_weight_mb": 942.29,
+        "weight_mb": 254.41,
+        "compression_ratio_vs_bf16": 3.704,
+        "compress_s": 182.177,
+        "compress_peak_mem_mb": 1709.58,
+        "peak_mem_mb": 354.72,
+        "full_wt2_ppl": 35.0536,
+        "full_wt2_test_tokens": 301680,
+        "heldout_ppl": 1033.9744,
+        "heldout_kl": 2.1207,
+        "prompt_logit_cos_pct": 67.911,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.35,
+            "stderr": 0.0477,
+            "correct": 35,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.29,
+            "stderr": 0.0454,
+            "correct": 29,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.55,
+            "stderr": 0.0497,
+            "correct": 55,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.32,
+            "stderr": 0.0466,
+            "correct": 32,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 254.47,
+        "reload_s": {
+          "median": 1.0905,
+          "iqr": 0.1295,
+          "min": 1.0125,
+          "max": 1.1895,
+          "n_trials": 5,
+          "samples": [
+            1.0905,
+            1.0527,
+            1.1821,
+            1.1895,
+            1.0125
+          ]
+        },
+        "reload_peak_mem_mb": 517.58,
+        "prompt_tps": {
+          "median": 868.12,
+          "iqr": 67.39,
+          "min": 725.25,
+          "max": 921.56,
+          "n_trials": 5,
+          "samples": [
+            868.12,
+            921.56,
+            872.88,
+            725.25,
+            805.49
+          ]
+        },
+        "decode_tps": {
+          "median": 122.21,
+          "iqr": 5.42,
+          "min": 117.0,
+          "max": 127.67,
+          "n_trials": 5,
+          "samples": [
+            127.67,
+            125.59,
+            122.21,
+            120.17,
+            117.0
+          ]
+        },
+        "eff_bw_gbs": 32.6,
+        "sample_output": "I don't know the answers to these great questions.\nThe answer about the ocean's thermatic circulation and atmospheric jet streams\nThe answer is provided in the format of \"Ocean's ocean's ocean's ocean's ocean's ocean's ocean's ocean's ocean"
+      },
+      "hadamard_3bit_cayley_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+        "variant": "hadamard_3bit_cayley_qat",
+        "method": "hadamard_3bit",
+        "cayley_steps": 15,
+        "qat_steps": 16,
+        "calib_tokens_config": 8192,
+        "max_linear_in_features": 4864,
+        "n_gt_d_verified": true,
+        "linear_bpw": 3.501,
+        "model_bpw": 4.8797,
+        "base_weight_mb": 942.29,
+        "weight_mb": 290.66,
+        "compression_ratio_vs_bf16": 3.242,
+        "compress_s": 256.16,
+        "compress_peak_mem_mb": 1709.58,
+        "peak_mem_mb": 390.97,
+        "full_wt2_ppl": 17.594,
+        "full_wt2_test_tokens": 301680,
+        "heldout_ppl": 205.11,
+        "heldout_kl": 0.55435,
+        "prompt_logit_cos_pct": 91.779,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.5,
+            "stderr": 0.05,
+            "correct": 50,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.29,
+            "stderr": 0.0454,
+            "correct": 29,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.7,
+            "stderr": 0.0458,
+            "correct": 70,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.52,
+            "stderr": 0.05,
+            "correct": 52,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 290.73,
+        "reload_s": {
+          "median": 0.6251,
+          "iqr": 0.0958,
+          "min": 0.5855,
+          "max": 0.7143,
+          "n_trials": 5,
+          "samples": [
+            0.5855,
+            0.6251,
+            0.6092,
+            0.705,
+            0.7143
+          ]
+        },
+        "reload_peak_mem_mb": 589.8,
+        "prompt_tps": {
+          "median": 896.98,
+          "iqr": 22.64,
+          "min": 848.63,
+          "max": 927.09,
+          "n_trials": 5,
+          "samples": [
+            848.63,
+            916.55,
+            893.91,
+            927.09,
+            896.98
+          ]
+        },
+        "decode_tps": {
+          "median": 129.91,
+          "iqr": 2.92,
+          "min": 127.71,
+          "max": 130.94,
+          "n_trials": 5,
+          "samples": [
+            130.81,
+            129.91,
+            127.89,
+            130.94,
+            127.71
+          ]
+        },
+        "eff_bw_gbs": 39.59,
+        "sample_output": "Ocean thermohaline circulation and atmospheric jet streams are two distinct processes that play a crucial role in the redistribution of heat across latitudes on Earth. Ocean thermohaline circulation is the movement of water in the ocean, dr"
+      },
+      "hadamard_4bit_cayley_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+        "variant": "hadamard_4bit_cayley_qat",
+        "method": "hadamard_4bit",
+        "cayley_steps": 12,
+        "qat_steps": 12,
+        "calib_tokens_config": 8192,
+        "max_linear_in_features": 4864,
+        "n_gt_d_verified": true,
+        "linear_bpw": 4.5009,
+        "model_bpw": 5.604,
+        "base_weight_mb": 942.29,
+        "weight_mb": 333.1,
+        "compression_ratio_vs_bf16": 2.829,
+        "compress_s": 132.247,
+        "compress_peak_mem_mb": 1709.58,
+        "peak_mem_mb": 427.21,
+        "full_wt2_ppl": 15.1827,
+        "full_wt2_test_tokens": 301680,
+        "heldout_ppl": 146.8009,
+        "heldout_kl": 0.14952,
+        "prompt_logit_cos_pct": 97.477,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.61,
+            "stderr": 0.0488,
+            "correct": 61,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.35,
+            "stderr": 0.0477,
+            "correct": 35,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.77,
+            "stderr": 0.0421,
+            "correct": 77,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.58,
+            "stderr": 0.0494,
+            "correct": 58,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 333.16,
+        "reload_s": {
+          "median": 1.3985,
+          "iqr": 0.7739,
+          "min": 0.8665,
+          "max": 2.0084,
+          "n_trials": 5,
+          "samples": [
+            2.0084,
+            1.3985,
+            1.1032,
+            0.8665,
+            1.8771
+          ]
+        },
+        "reload_peak_mem_mb": 673.4,
+        "prompt_tps": {
+          "median": 743.79,
+          "iqr": 43.53,
+          "min": 704.5,
+          "max": 761.1,
+          "n_trials": 5,
+          "samples": [
+            743.79,
+            704.5,
+            713.25,
+            756.78,
+            761.1
+          ]
+        },
+        "decode_tps": {
+          "median": 120.75,
+          "iqr": 9.78,
+          "min": 100.6,
+          "max": 122.74,
+          "n_trials": 5,
+          "samples": [
+            122.74,
+            111.29,
+            120.75,
+            121.07,
+            100.6
+          ]
+        },
+        "eff_bw_gbs": 42.18,
+        "sample_output": "Ocean thermohaline circulation (THC) and atmospheric jet streams are two distinct processes that play crucial roles in the redistribution of planetary heat across latitudes. Understanding these processes is essential for climate science and"
+      },
+      "hadamard_4bit_ste_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+        "variant": "hadamard_4bit_ste_qat",
+        "method": "hadamard_4bit",
+        "cayley_steps": 0,
+        "qat_steps": 12,
+        "calib_tokens_config": 8192,
+        "max_linear_in_features": 4864,
+        "n_gt_d_verified": true,
+        "linear_bpw": 4.5009,
+        "model_bpw": 5.604,
+        "base_weight_mb": 942.29,
+        "weight_mb": 330.04,
+        "compression_ratio_vs_bf16": 2.855,
+        "compress_s": 147.673,
+        "compress_peak_mem_mb": 1679.66,
+        "peak_mem_mb": 424.16,
+        "full_wt2_ppl": 15.195,
+        "full_wt2_test_tokens": 301680,
+        "heldout_ppl": 135.8929,
+        "heldout_kl": 0.14824,
+        "prompt_logit_cos_pct": 96.137,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.59,
+            "stderr": 0.0492,
+            "correct": 59,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.35,
+            "stderr": 0.0477,
+            "correct": 35,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.69,
+            "stderr": 0.0462,
+            "correct": 69,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.55,
+            "stderr": 0.0497,
+            "correct": 55,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 330.1,
+        "reload_s": {
+          "median": 0.5542,
+          "iqr": 0.0115,
+          "min": 0.5407,
+          "max": 0.5644,
+          "n_trials": 5,
+          "samples": [
+            0.5644,
+            0.5595,
+            0.548,
+            0.5407,
+            0.5542
+          ]
+        },
+        "reload_peak_mem_mb": 667.29,
+        "prompt_tps": {
+          "median": 1187.81,
+          "iqr": 19.98,
+          "min": 1134.58,
+          "max": 1203.37,
+          "n_trials": 5,
+          "samples": [
+            1187.81,
+            1188.69,
+            1203.37,
+            1168.71,
+            1134.58
+          ]
+        },
+        "decode_tps": {
+          "median": 166.9,
+          "iqr": 7.92,
+          "min": 163.57,
+          "max": 175.63,
+          "n_trials": 5,
+          "samples": [
+            172.8,
+            175.63,
+            166.9,
+            164.88,
+            163.57
+          ]
+        },
+        "eff_bw_gbs": 57.76,
+        "sample_output": "Ocean thermohaline circulation and atmospheric jet streams are two distinct processes that play crucial roles in the redistribution of planetary heat across latitudes. Let's compare these two processes in detail:\n\n1. Ocean Thermohaline Circ"
+      }
+    },
+    "Qwen/Qwen2.5-1.5B-Instruct": {
+      "mixed_2_3bit_cayley_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+        "variant": "mixed_2_3bit_cayley_qat",
+        "method": "mixed_2_3bit",
+        "cayley_steps": 12,
+        "qat_steps": 10,
+        "calib_tokens_config": 10240,
+        "max_linear_in_features": 8960,
+        "n_gt_d_verified": true,
+        "linear_bpw": 2.6503,
+        "model_bpw": 3.5355,
+        "base_weight_mb": 2944.4,
+        "weight_mb": 660.09,
+        "compression_ratio_vs_bf16": 4.461,
+        "compress_s": 788.184,
+        "compress_peak_mem_mb": 4639.03,
+        "peak_mem_mb": 826.41,
+        "full_wt2_ppl": 18.8537,
+        "full_wt2_test_tokens": 65504,
+        "heldout_ppl": 405.7765,
+        "heldout_kl": 1.825,
+        "prompt_logit_cos_pct": 76.94,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.53,
+            "stderr": 0.0499,
+            "correct": 53,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.27,
+            "stderr": 0.0444,
+            "correct": 27,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.67,
+            "stderr": 0.047,
+            "correct": 67,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.45,
+            "stderr": 0.0497,
+            "correct": 45,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 660.17,
+        "reload_s": {
+          "median": 0.9234,
+          "iqr": 0.0505,
+          "min": 0.8138,
+          "max": 1.4333,
+          "n_trials": 5,
+          "samples": [
+            1.4333,
+            0.9234,
+            0.9557,
+            0.9051,
+            0.8138
+          ]
+        },
+        "reload_peak_mem_mb": 1327.41,
+        "prompt_tps": {
+          "median": 246.41,
+          "iqr": 12.88,
+          "min": 238.75,
+          "max": 258.49,
+          "n_trials": 5,
+          "samples": [
+            258.49,
+            246.41,
+            254.43,
+            241.55,
+            238.75
+          ]
+        },
+        "decode_tps": {
+          "median": 66.91,
+          "iqr": 0.45,
+          "min": 66.1,
+          "max": 67.49,
+          "n_trials": 5,
+          "samples": [
+            67.49,
+            67.12,
+            66.1,
+            66.67,
+            66.91
+          ]
+        },
+        "eff_bw_gbs": 46.31,
+        "sample_output": "Ocean thermohaline circulation is a term that refers to the circulation of heat energy in the ocean. It refers to the circulation of heat energy in the ocean. It is a term that refers to the circulation of heat energy in the ocean. It is a "
+      },
+      "hadamard_3bit_cayley_qat": {
+        "status": "ok",
+        "model_id": "Qwen/Qwen2.5-1.5B-Instruct",
+        "variant": "hadamard_3bit_cayley_qat",
+        "method": "hadamard_3bit",
+        "cayley_steps": 12,
+        "qat_steps": 10,
+        "calib_tokens_config": 10240,
+        "max_linear_in_features": 8960,
+        "n_gt_d_verified": true,
+        "linear_bpw": 3.5005,
+        "model_bpw": 4.2571,
+        "base_weight_mb": 2944.4,
+        "weight_mb": 792.89,
+        "compression_ratio_vs_bf16": 3.714,
+        "compress_s": 762.373,
+        "compress_peak_mem_mb": 4645.6,
+        "peak_mem_mb": 959.16,
+        "full_wt2_ppl": 11.554,
+        "full_wt2_test_tokens": 65504,
+        "heldout_ppl": 126.0928,
+        "heldout_kl": 0.55885,
+        "prompt_logit_cos_pct": 94.639,
+        "downstream": {
+          "arc_easy": {
+            "acc_norm": 0.65,
+            "stderr": 0.0477,
+            "correct": 65,
+            "n": 100
+          },
+          "arc_challenge": {
+            "acc_norm": 0.4,
+            "stderr": 0.049,
+            "correct": 40,
+            "n": 100
+          },
+          "piqa": {
+            "acc_norm": 0.75,
+            "stderr": 0.0433,
+            "correct": 75,
+            "n": 100
+          },
+          "hellaswag": {
+            "acc_norm": 0.67,
+            "stderr": 0.047,
+            "correct": 67,
+            "n": 100
+          }
+        },
+        "safetensors_mb": 792.97,
+        "reload_s": {
+          "median": 0.8747,
+          "iqr": 0.0698,
+          "min": 0.8143,
+          "max": 0.9435,
+          "n_trials": 5,
+          "samples": [
+            0.8747,
+            0.8847,
+            0.8149,
+            0.8143,
+            0.9435
+          ]
+        },
+        "reload_peak_mem_mb": 1593.01,
+        "prompt_tps": {
+          "median": 369.46,
+          "iqr": 24.41,
+          "min": 363.9,
+          "max": 400.3,
+          "n_trials": 5,
+          "samples": [
+            369.46,
+            393.14,
+            368.73,
+            400.3,
+            363.9
+          ]
+        },
+        "decode_tps": {
+          "median": 75.34,
+          "iqr": 4.95,
+          "min": 61.15,
+          "max": 78.3,
+          "n_trials": 5,
+          "samples": [
+            78.3,
+            75.65,
+            70.7,
+            75.34,
+            61.15
+          ]
+        },
+        "eff_bw_gbs": 62.64,
+        "sample_output": "Ocean thermohaline circulation and atmospheric jet streams both play significant roles in redistributing planetary heat across latitudes, but they operate on different scales and mechanisms.\n\nOcean Thermohaline Circulation:\n\n1. Scale: Ocean"
+      }
+    }
+  },
+  "section4_speculative": {
+    "status": "ok",
+    "tier": "Pro/Enterprise",
+    "workload": "structured_python_code_continuation_max96",
+    "target_model": "Qwen/Qwen2.5-1.5B-Instruct (hadamard_4bit)",
+    "draft_model": "Qwen/Qwen2.5-0.5B-Instruct (hadamard_4bit)",
+    "draft_steps_k": 5,
+    "lossless_greedy_parity": true,
+    "vanilla_1_5b_4b_tps": {
+      "median": 71.19,
+      "iqr": 2.78,
+      "min": 61.44,
+      "max": 74.29,
+      "n_trials": 5,
+      "samples": [
+        71.19,
+        72.6,
+        69.82,
+        74.29,
+        61.44
+      ]
+    },
+    "self_speculative_tps": {
+      "median": 16.65,
+      "iqr": 0.24,
+      "min": 16.39,
+      "max": 16.82,
+      "n_trials": 5,
+      "samples": [
+        16.39,
+        16.54,
+        16.78,
+        16.82,
+        16.65
+      ]
+    },
+    "speculative_k5_tps": {
+      "median": 53.28,
+      "iqr": 1.46,
+      "min": 53.01,
+      "max": 55.02,
+      "n_trials": 5,
+      "samples": [
+        53.01,
+        54.54,
+        53.08,
+        55.02,
+        53.28
+      ]
+    },
+    "speedup_vs_vanilla_x": 0.748,
+    "speedup_vs_self_spec_x": 3.2,
+    "median_acceptance_rate": 0.8,
+    "median_tokens_per_step": 5.0,
+    "peak_mem_mb": 1517.09
+  }
+}

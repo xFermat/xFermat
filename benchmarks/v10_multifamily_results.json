@@ -1,0 +1,124 @@
+{
+  "version": "1.0.0",
+  "device": {
+    "device_name": "Apple M2",
+    "max_recommended_working_set_size": 5726633984,
+    "memory_size": 8589934592,
+    "architecture": "applegpu_g14g",
+    "max_buffer_length": 4294967296,
+    "resource_limit": 499000
+  },
+  "mlx_version": "0.32.4",
+  "persistent_autotune": {
+    "shapes": [
+      "2048->2048",
+      "2048->5504",
+      "5504->2048"
+    ],
+    "cold_first_call_ms": {
+      "median": 675.9082,
+      "iqr": 43.1563,
+      "n": 5
+    },
+    "warm_reload_plus_call_ms": {
+      "median": 1.1006,
+      "iqr": 0.0537,
+      "n": 5
+    },
+    "cold_start_speedup_x": 614.13,
+    "winners": {
+      "r4:3b:2048x2048:m1": "native",
+      "r4:3b:2048x5504:m1": "native",
+      "r4:3b:5504x2048:m1": "native"
+    },
+    "peak_gpu_gb": 0.284
+  },
+  "live_hf_checkpoints": [
+    {
+      "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "family": "qwen2",
+      "is_synthetic": false,
+      "kv_bits": 2,
+      "prefill_tokens": 254,
+      "decode_steps": 32,
+      "prefill_last_logit_cosine": 0.922959,
+      "next_token_greedy_match": true,
+      "decode_tps": {
+        "median": 56.6961,
+        "iqr": 2.406,
+        "n": 3
+      },
+      "peak_gpu_gb": 1.0523,
+      "under_2_5gb_budget": true
+    },
+    {
+      "model_id": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+      "family": "llama",
+      "is_synthetic": false,
+      "kv_bits": 4,
+      "prefill_tokens": 256,
+      "decode_steps": 32,
+      "prefill_last_logit_cosine": 0.99952,
+      "next_token_greedy_match": true,
+      "decode_tps": {
+        "median": 33.2203,
+        "iqr": 2.9069,
+        "n": 3
+      },
+      "peak_gpu_gb": 2.1388,
+      "under_2_5gb_budget": true
+    },
+    {
+      "model_id": "mlx-community/Qwen3-4B-4bit",
+      "family": "qwen3",
+      "is_synthetic": false,
+      "kv_bits": 4,
+      "prefill_tokens": 254,
+      "decode_steps": 32,
+      "prefill_last_logit_cosine": 0.998884,
+      "next_token_greedy_match": true,
+      "decode_tps": {
+        "median": 26.9379,
+        "iqr": 1.0532,
+        "n": 3
+      },
+      "peak_gpu_gb": 2.4132,
+      "under_2_5gb_budget": true
+    }
+  ],
+  "synthetic_mistral_sliding_window": {
+    "is_synthetic": true,
+    "architecture": "mistral_sliding_window",
+    "hidden_size": 1024,
+    "num_layers": 4,
+    "sliding_window": 256,
+    "prompt_tokens": 384,
+    "decode_steps": 32,
+    "kivi_4bit": {
+      "prefill_last_logit_cosine": 0.998243,
+      "decode_tps": {
+        "median": 287.6967,
+        "iqr": 68.7728,
+        "n": 4
+      }
+    },
+    "kivi_2bit": {
+      "prefill_last_logit_cosine": 0.976775,
+      "decode_tps": {
+        "median": 277.5756,
+        "iqr": 34.8644,
+        "n": 4
+      }
+    },
+    "hadamard_4bit_compressed": {
+      "layers_replaced": 28,
+      "compression_ratio": 3.463,
+      "linear_bpw": 7.298,
+      "speculative_accept_rate": 0.0,
+      "speculative_mean_tokens_per_step": 1.0,
+      "speculative_tps": 230.23
+    },
+    "peak_gpu_gb": 0.1616,
+    "under_2_5gb_budget": true
+  }
+}

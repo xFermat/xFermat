@@ -1,0 +1,121 @@
+{
+  "version": "1.5.0-colab-quality",
+  "timestamp_utc": "2026-12-07T02:09:39Z",
+  "gpu": "Tesla T4, 15360 MiB",
+  "mlx_version": "0.32.2",
+  "device": "Device(gpu, 0)",
+  "kld_n1024": {
+    "qwen25_1_5b": {
+      "repo": "Qwen/Qwen2.5-1.5B-Instruct",
+      "arms": {
+        "fp16_teacher": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 10.6853,
+          "avg_nll": 2.368869,
+          "kv_mb": 112.0,
+          "effective_bpw": 16.0
+        },
+        "mlx_lm_kv4": {
+          "error": "RuntimeError: [quantized_matmul] No implementation for problem shape: 128x3200x128x12, transpose: true, activation: bfloat16, bits: 4, group size: 64, mode: \"affine\".",
+          "trace": "Traceback (most recent call last):\n  File \"/tmp/ipykernel_710/1970883038.py\", line 349, in main\n    r, _ = _eval_kld_1024(model, wt2, cache_factory=fn, is_fermat=is_f, teacher_logprobs=teacher_lp)\n           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/ipykernel_710/1970883038.py\", line 139, in _eval_kld_1024\n    mx.eval(logp, nll)\n    ~~~~~~~^^^^^^^^^^^\nRuntimeError: [quantized_matmul] No implementation for problem shape: 128x3200x128x12, transpose: true, activation: bfloat16, bits: 4, group size: 64, mode: \"affine\".\n"
+        },
+        "fermat_kivi_v14": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 13.5582,
+          "avg_nll": 2.60699,
+          "kv_mb": 23.55,
+          "effective_bpw": 3.3646,
+          "mean_kl_nats": 0.238598,
+          "median_kl_nats": 0.125001,
+          "p95_kl_nats": 0.70093
+        },
+        "fermat_rht_lm_v15": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 11.7491,
+          "avg_nll": 2.463777,
+          "kv_mb": 19.51,
+          "effective_bpw": 2.7878,
+          "mean_kl_nats": 0.092581,
+          "median_kl_nats": 0.053366,
+          "p95_kl_nats": 0.26379
+        },
+        "fermat_kvtuner_balanced": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 11.0523,
+          "avg_nll": 2.40264,
+          "kv_mb": 23.55,
+          "effective_bpw": 3.3641,
+          "mean_kl_nats": 0.037669,
+          "median_kl_nats": 0.020115,
+          "p95_kl_nats": 0.114451
+        }
+      }
+    },
+    "qwen25_3b": {
+      "repo": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+      "arms": {
+        "fp16_teacher": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 10.0411,
+          "avg_nll": 2.306689,
+          "kv_mb": 144.0,
+          "effective_bpw": 16.0
+        },
+        "mlx_lm_kv4": {
+          "error": "RuntimeError: [quantized_matmul] No implementation for problem shape: 128x3200x128x16, transpose: true, activation: float16, bits: 4, group size: 64, mode: \"affine\".",
+          "trace": "Traceback (most recent call last):\n  File \"/tmp/ipykernel_710/1970883038.py\", line 349, in main\n    r, _ = _eval_kld_1024(model, wt2, cache_factory=fn, is_fermat=is_f, teacher_logprobs=teacher_lp)\n           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/ipykernel_710/1970883038.py\", line 139, in _eval_kld_1024\n    mx.eval(logp, nll)\n    ~~~~~~~^^^^^^^^^^^\nRuntimeError: [quantized_matmul] No implementation for problem shape: 128x3200x128x16, transpose: true, activation: float16, bits: 4, group size: 64, mode: \"affine\".\n"
+        },
+        "fermat_kivi_v14": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 12.2645,
+          "avg_nll": 2.506705,
+          "kv_mb": 30.28,
+          "effective_bpw": 3.3646,
+          "mean_kl_nats": 0.152646,
+          "median_kl_nats": 0.084191,
+          "p95_kl_nats": 0.466929
+        },
+        "fermat_rht_lm_v15": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 11.0507,
+          "avg_nll": 2.402491,
+          "kv_mb": 25.09,
+          "effective_bpw": 2.7878,
+          "mean_kl_nats": 0.07746,
+          "median_kl_nats": 0.041428,
+          "p95_kl_nats": 0.236949
+        },
+        "fermat_kvtuner_balanced": {
+          "n_eval_tokens": 1024,
+          "warmup_tokens": 3072,
+          "ppl": 10.3477,
+          "avg_nll": 2.336769,
+          "kv_mb": 30.24,
+          "effective_bpw": 3.3599,
+          "mean_kl_nats": 0.032176,
+          "median_kl_nats": 0.016272,
+          "p95_kl_nats": 0.118268
+        }
+      }
+    }
+  },
+  "passkey_n25": {
+    "qwen3_4b_8k": {
+      "repo": "mlx-community/Qwen3-4B-4bit",
+      "ctx_len": 8192,
+      "regimes": {
+        "mlx_lm_kv4": {
+          "error": "RuntimeError: [quantized_matmul] No implementation for problem shape: 507x8187x128x32, transpose: true, activation: bfloat16, bits: 4, group size: 64, mode: \"affine\".",
+          "trace": "ack (most recent call last):\n  File \"/tmp/ipykernel_710/1970883038.py\", line 398, in main\n    job_res[\"regimes\"][rname] = _run_passkey_n25(model, tok, ctx_len=ctx_len, cache_factory=fn, is_fermat=is_f)\n                                ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/ipykernel_710/1970883038.py\", line 237, in _run_passkey_n25\n    logits = _chunked_prefill_any(model, prompt, caches, is_fermat=is_fermat, chunk_size=chunk_size)\n  File \"/tmp/ipykernel_710/1970883038.py\", line 106, in _chunked_prefill_any\n    mx.eval(last_lg, *cache_arrs)\n    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: [quantized_matmul] No implementation for problem shape: 507x8187x128x32, transpose: true, activation: bfloat16, bits: 4, group size: 64, mode: \"affine\".\n"
+        }
+      }
+    }
+  }
+}

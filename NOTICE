@@ -1,0 +1,44 @@
+xFermat Open Inference Runtime
+Copyright 2026 aopas software development (Aris Nikolaou)
+
+This product includes software developed by aopas software development
+(https://xfermat.com).
+
+--------------------------------------------------------------------------------
+Open Inference Runtime — Apache License 2.0
+--------------------------------------------------------------------------------
+
+The xFermat Open Inference Runtime, as published at
+https://github.com/xFermat/xFermat and distributed on PyPI as `xfermat`
+(`pip install xfermat`), is licensed under the Apache License, Version 2.0
+(see the accompanying LICENSE file or http://www.apache.org/licenses/LICENSE-2.0).
+
+You may use, modify, and redistribute the Open Inference Runtime free of
+charge, including for personal, academic, internal corporate evaluation, and
+commercial use, subject to the terms of the Apache License 2.0.
+
+--------------------------------------------------------------------------------
+Proprietary Commercial Software — NOT covered by the Apache License 2.0
+--------------------------------------------------------------------------------
+
+The following products and components are NOT part of the Open Inference
+Runtime, are NOT distributed in the public GitHub repository or the PyPI
+`xfermat` package, and remain proprietary commercial software of
+aopas software development. All rights reserved.
+
+  * xFermat Studio (the `xFermat Studio.app` macOS desktop application and
+    its installers, Studio server, specialist router, and workspace index).
+  * The offline weight compression, calibration, distillation, and
+    speculative decoding compiler modules (`surgery`, `codebook`, `distill`,
+    `speculative`).
+  * Private Document Appliance and Site Fleet deployments, including their
+    LAN serving, audit-log, and fleet-management features.
+
+These components are licensed separately under xFermat Studio Pro and
+Private Document Appliance commercial terms. See https://xfermat.com/pricing
+or contact ask@xfermat.com.
+
+Nothing in the Apache License 2.0 grant for the Open Inference Runtime grants
+any license to the proprietary components listed above, nor any right to use
+the "xFermat" name, logos, or trademarks except as required for reasonable and
+customary use in describing the origin of the Work.

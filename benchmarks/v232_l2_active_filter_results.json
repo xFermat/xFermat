@@ -1,0 +1,81 @@
+{
+  "benchmark": "v232_l2_active_slot_filter_m2_8gb",
+  "timestamp_iso": "2026-12-23T02:41:27+0100",
+  "hardware": "Apple Silicon M2 Unified Memory (8 GB)",
+  "bundle": "/Users/aris/.fermat/models/Qwen3.5-35B-A3B-rrd-2.375bit-moe-standalone",
+  "vm_swap_used_before_mb": 7066.75,
+  "vm_swap_used_after_mb": 10346.88,
+  "elapsed_s": 198.59,
+  "prompt_short": {
+    "prompt_tokens": 242,
+    "n_pairs": 5,
+    "l2_off_s": {
+      "n": 5,
+      "median": 8.2318,
+      "iqr": 0.1069,
+      "p25": 8.186,
+      "p75": 8.2929,
+      "mean": 8.5141,
+      "min": 8.1835,
+      "max": 9.6764
+    },
+    "l2_on_s": {
+      "n": 5,
+      "median": 7.1088,
+      "iqr": 0.2281,
+      "p25": 7.0185,
+      "p75": 7.2466,
+      "mean": 7.1186,
+      "min": 6.7847,
+      "max": 7.4343
+    },
+    "l2_on_tok_s_med": 34.04,
+    "speedup": 1.158,
+    "delta_pct": -13.64,
+    "wins_l2_of_n": 5,
+    "all_pairs_identical_8tok": true,
+    "max_peak_off_gb": 1.9327,
+    "max_peak_on_gb": 2.3426
+  },
+  "prompt_1k": {
+    "prompt_tokens": 712,
+    "n_pairs": 5,
+    "l2_off_s": {
+      "n": 5,
+      "median": 10.8339,
+      "iqr": 0.2128,
+      "p25": 10.7766,
+      "p75": 10.9894,
+      "mean": 11.0271,
+      "min": 10.7002,
+      "max": 11.8352
+    },
+    "l2_on_s": {
+      "n": 5,
+      "median": 6.684,
+      "iqr": 0.5475,
+      "p25": 6.4898,
+      "p75": 7.0373,
+      "mean": 6.8413,
+      "min": 6.4544,
+      "max": 7.541
+    },
+    "l2_on_tok_s_med": 106.52,
+    "speedup": 1.621,
+    "delta_pct": -38.3,
+    "wins_l2_of_n": 5,
+    "all_pairs_identical_8tok": false,
+    "max_peak_off_gb": 2.0499,
+    "max_peak_on_gb": 2.3681
+  },
+  "all_under_2_45_gb": true,
+  "isolated_1layer_1024tok_rrd_n10_ab": {
+    "old_dummy_padded_ms_med": 56.76,
+    "old_dummy_padded_ms_iqr": 1.3,
+    "new_active_filtered_ms_med": 30.25,
+    "new_active_filtered_ms_iqr": 1.87,
+    "speedup": 1.88,
+    "delta_pct": -46.7,
+    "max_abs_diff": 0.0
+  }
+}
